@@ -3,8 +3,11 @@
 Target versions: Claude Code 2.1.161+ (requires `--bare`, `--effort` and stream JSON),
 DeepSeek Harness `0.1.0-rc.8`, Node 22+ and Linux systemd with `DynamicUser` and
 `LoadCredential` support. Install DSH in its own prefix; do not reuse an interactive
-user's DSH profile or plugins. For npm peer-resolution loops use
-`npm install --prefix /opt/qq-native @deepseek-ai/dsh@0.1.0-rc.8 --legacy-peer-deps --ignore-scripts`.
+user's DSH profile or plugins. Copy the supplied `runtime/package.json` and
+`runtime/package-lock.json` into `/opt/qq-native`, then run
+`npm ci --prefix /opt/qq-native --legacy-peer-deps --ignore-scripts --omit=dev`.
+The lock includes DSH's required peer packages explicitly; installing only the
+CLI with `--legacy-peer-deps` omits required Cordis services.
 The worker uses no native shell/PTY tools. Test your pinned dependency graph before
 publishing an adapter as ready.
 

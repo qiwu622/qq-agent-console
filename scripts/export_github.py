@@ -24,10 +24,11 @@ for tree in trees:
         if path.suffix in allowed_suffixes or path.name in ('LICENSE','qq-context'):sources.append(path)
 for name in ('package.json','package-lock.json','index.html','tsconfig.json','tsconfig.node.json','vite.config.ts','postcss.config.js','tailwind.config.js'):
     sources.append(root/'web/admin'/name)
-for name in ('check.py','export_github.py','package_native_harness.py','prepare_native_validation.py','verify_native_runtime.py','verify_group_runtime.py'):
+for name in ('check.py','export_github.py','package_native_harness.py','prepare_native_validation.py','verify_native_runtime.py','verify_group_runtime.py','select_native_validation.py','deploy_native_harness.py','verify_native_deployment.py','verify_panel_runtime.py'):
     sources.append(root/'scripts'/name)
 sources.append(root/'web/admin/qa/panel-regression.cjs')
 sources.extend((root/'docs/adr').glob('*.md'))
+sources.append(root/'docs/native-harness-acceptance.md')
 sources.append(root/'CONTEXT.md')
 sources.append(root/'install_plugin.py')
 findings=[]

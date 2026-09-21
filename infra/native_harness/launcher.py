@@ -33,7 +33,8 @@ def command(job, directory):
                 '--output-format', 'stream-json', '--verbose', '--model', profile['modelId'],
                 '--effort', profile.get('reasoningEffort') or 'high', '-p'], env
     env.update(DEEPSEEK_API_KEY=job['apiKey'], DEEPSEEK_BASE_URL=job['baseUrl'],
-               DSH_HOME=str(directory / 'dsh'), QQ_DSH_ROOT=str(Path(job['dsh']).parent.parent),
+               DSH_HOME=str(directory / 'dsh'), DSH_TELEMETRY_DISABLED='1',
+               QQ_DSH_ROOT=str(Path(job['dsh']).parent.parent),
                QQ_JOB_FILE=str(directory / 'job.json'))
     # An explicit provider catalog is required for native MCP image projection.
     # Never infer vision support from a model name.
@@ -43,15 +44,18 @@ def command(job, directory):
                 'tool-goal', 'tool-ralph', 'tool-str-replace-editor', 'tool-web',
                 'agent-instructions', 'skill-filesystem', 'session-title-llm']
     patch = [{'id': item, 'disabled': True} for item in disabled]
+    patch += [dict(id='tools',config=dict(mode='native'))]
     patch += [dict(id='agent-default-model', config=dict(provider='deepseek-official', model=profile['modelId'])),
               dict(id='llm-deepseek', config=dict(apiKeyEnv='DEEPSEEK_API_KEY', baseURL=job['baseUrl'],
                    thinking='enabled' if profile.get('enableReasoning', True) else 'disabled',
                    reasoningEffort=profile.get('reasoningEffort') or 'high', maxTokens=8192,
                    models=[dict(id=profile['modelId'], contextWindow=131072, maxTokens=8192,
                                 inputModalities=['text', 'image'] if job.get('supportsImages') else ['text'])])),
-              dict(id='headless-runner', name=str(Path(__file__).with_name('dsh_driver.mjs')),
-                   inject=['headlessStartup'], config={}),
-              {'insert': [dict(id='qq-mcp', name='@deepseek-ai/dsh-mcp-client', config=dict(
+              # Cordis patch `name` is a match guard, not a replacement field.
+              dict(id='headless-runner', disabled=True),
+              {'insert': [dict(id='qq-headless-runner', name=str(Path(__file__).with_name('dsh_driver.mjs')),
+                              inject=['headlessStartup'], config={}),
+                         dict(id='qq-mcp', name='@deepseek-ai/dsh-mcp-client', config=dict(
                   serverName='qq_context', transport='stdio', failOnStartupError=True,
                   toolCallTimeoutMs=125000, **mcp))]}]
     config = directory / 'qq.patch.yml'

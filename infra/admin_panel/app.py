@@ -241,7 +241,7 @@ class Panel:
         if draft.get('harnessId')=='claude-code' and draft.get('reasoningEffort') not in (None,'low','medium','high','xhigh','max'):
             errors['reasoningEffort']='Claude Code 支持 low / medium / high / xhigh / max'
         if draft.get('harnessId')!='deepseek-harness' and draft.get('enableReasoning') is False:
-            errors['reasoningEffort']='当前 Codex 适配器需要明确推理等级，暂不支持此关闭选项'
+            errors['reasoningEffort']='该执行器需要明确推理等级，暂不支持此关闭选项'
         return dict(compatible=not errors, warnings=['配置仅作用于新轮次；已有任务使用开始时的配置快照'], fieldErrors=errors)
 
     async def profiles(self, request):

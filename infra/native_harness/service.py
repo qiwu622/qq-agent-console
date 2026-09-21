@@ -51,7 +51,7 @@ class Broker:
         self.tasks = {}
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, fingerprint TEXT, scope TEXT, umo TEXT, state TEXT, body TEXT, updated REAL)')
-            self.recovered = [r[0] for r in db.execute("SELECT id FROM jobs WHERE state IN ('queued','running')")]
+            self.known_jobs = {r[0] for r in db.execute('SELECT id FROM jobs')}
             db.execute("UPDATE jobs SET state='blocked',body=?,updated=? WHERE state IN ('queued','running')",
                        (json.dumps({'error': '执行服务重启；旧操作未重放，请核对任务记录'}), time.time()))
 
@@ -141,6 +141,7 @@ class Broker:
                       'CapabilityBoundingSet=', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK',
                       'InaccessiblePaths=-/srv/qqcodex -/var/lib/docker -/run/docker.sock -/opt/1panel -/www',
                       'MemoryHigh=350M', 'MemoryMax=550M', 'TasksMax=80', 'RuntimeMaxSec=1800',
+                      'TimeoutStopSec=10s', 'KillMode=control-group',
                       'UMask=0077']
         args = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--unit=qq-native-' + job['id'],
                 '--property=LoadCredential=job:' + str(credential)]
@@ -165,9 +166,15 @@ class Broker:
                     output=bytearray()
                     while chunk:=await process.stderr.read(8192):
                         if len(output)<32768:output.extend(chunk[:32768-len(output)])
+                        diagnostic=output.decode('utf8','replace')
+                        for secret in (job['contextToken'],job['apiKey']):
+                            if secret:diagnostic=diagnostic.replace(secret,'[redacted]')
+                        log=self.directory/(job_id+'.diagnostic.log')
+                        log.write_text(diagnostic,encoding='utf8');log.chmod(0o600)
                     return output.decode('utf8','replace')
                 stderr_task=asyncio.create_task(collect_stderr())
                 last = time.monotonic()
+                startup_output = ''
                 while True:
                     line = await asyncio.wait_for(process.stdout.readline(), timeout=max(1, 300-(time.monotonic()-last)))
                     if not line:
@@ -175,6 +182,12 @@ class Broker:
                     try:
                         event = json.loads(line)
                     except (ValueError, UnicodeError):
+                        if len(startup_output)<32768:
+                            startup_output += line.decode('utf8','replace')[:32768-len(startup_output)]
+                            for secret in (job['contextToken'],job['apiKey']):
+                                if secret:startup_output=startup_output.replace(secret,'[redacted]')
+                            log=self.directory/(job_id+'.startup.log')
+                            log.write_text(startup_output,encoding='utf8');log.chmod(0o600)
                         continue
                     if not isinstance(event, dict):
                         continue
@@ -204,13 +217,22 @@ class Broker:
             message = str(exc) if isinstance(exc, RuntimeError) else '执行器启动失败；任务未完成'
             self.save(job_id, 'failed', {'error': message})
         finally:
-            if process and process.returncode is None:
+            # systemd-run is only the client. Its exit does not prove the
+            # transient unit (and its inherited stdout/stderr pipes) is gone.
+            if process:
                 stop = await asyncio.create_subprocess_exec('systemctl', 'stop', 'qq-native-' + job_id,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                await stop.wait()
-                await process.wait()
+                try:await asyncio.wait_for(stop.wait(),15)
+                except TimeoutError:
+                    kill=await asyncio.create_subprocess_exec('systemctl','kill','--signal=KILL','qq-native-'+job_id,
+                        stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
+                    await kill.wait()
+                try:await asyncio.wait_for(process.wait(),5)
+                except TimeoutError:
+                    process.kill();await process.wait()
             if stderr_task:
-                diagnostic=await stderr_task
+                try:diagnostic=await asyncio.wait_for(stderr_task,5)
+                except TimeoutError:diagnostic='stderr channel did not close after cancellation'
                 for secret in (job['contextToken'],job['apiKey']):
                     if secret:diagnostic=diagnostic.replace(secret,'[redacted]')
                 if diagnostic:
@@ -224,9 +246,9 @@ class Broker:
 
     async def cancel(self, request):
         job_id = request.match_info['id']
-        self.get(job_id)
+        snapshot = self.get(job_id)
         task = self.tasks.get(job_id)
-        if task:
+        if task and snapshot['status'] not in TERMINAL:
             task.cancel()
             await task
         return web.json_response(self.get(job_id))
@@ -253,7 +275,12 @@ def create_app(config):
     app.router.add_get('/v1/runs/{id}', broker.status)
     app.router.add_post('/v1/runs/{id}/cancel', broker.cancel)
     async def start(app):
-        for job_id in broker.recovered:
+        if not broker.known_jobs:return
+        process=await asyncio.create_subprocess_exec('systemctl','list-units','--all','--plain','--no-legend','qq-native-*.service',
+            stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+        output,_=await process.communicate()
+        active_ids=set(re.findall(r'qq-native-([a-f0-9]{32})\.service',output.decode()))
+        for job_id in broker.known_jobs & active_ids:
             if re.fullmatch(r'[a-f0-9]{32}', job_id):
                 process = await asyncio.create_subprocess_exec('systemctl','stop','qq-native-'+job_id,
                     stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL)
@@ -262,8 +289,9 @@ def create_app(config):
     app.on_startup.append(start)
     async def close(app):
         tasks = list(broker.tasks.values())
-        for task in tasks:
-            task.cancel()
+        for job_id, task in list(broker.tasks.items()):
+            if broker.get(job_id)['status'] not in TERMINAL:
+                task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     app.on_cleanup.append(close)
     return app

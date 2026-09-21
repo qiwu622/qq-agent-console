@@ -8,7 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch,AsyncMock
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aiohttp.test_utils import TestClient, TestServer
@@ -95,6 +96,23 @@ class NativeBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(terminal(dict(type='result',subtype='success',result='42',modelUsage={'model':{}}),'claude-code','model')['terminal'])
         self.assertTrue(terminal(dict(type='result',subtype='success',result='42',model='model'),'deepseek-harness','model')['terminal'])
 
+    async def test_late_cancel_does_not_interrupt_terminal_cleanup(self):
+        cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event()
+        cleaned = []
+        async def execute(job):
+            self.broker.save(job['id'],'completed',dict(terminal=True,text='42'))
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleaned.append(job['id'])
+        self.broker.execute=execute
+        await self.submit()
+        await cleanup_started.wait()
+        response=await self.client.post('/v1/runs/'+'a'*32+'/cancel',headers=self.headers)
+        self.assertEqual((await response.json())['status'],'completed')
+        release_cleanup.set()
+        await self.broker.tasks['a'*32]
+        self.assertEqual(cleaned,['a'*32])
+
     def test_credentials_never_go_into_argv_and_no_user_hooks(self):
         job={**self.draft,**self.config,'apiKey':'provider-secret','baseUrl':'https://example.test'}
         args,env=command(job,self.root)
@@ -102,6 +120,10 @@ class NativeBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('context-token',json.dumps(args))
         patch_data=json.loads((self.root/'qq.patch.yml').read_text())
         self.assertIn({'id':'tool-bash','disabled':True},patch_data)
+        self.assertIn({'id':'headless-runner','disabled':True},patch_data)
+        inserted=[row for part in patch_data for row in part.get('insert',[])]
+        self.assertTrue(any(row['id']=='qq-headless-runner' and row['name'].endswith('dsh_driver.mjs') for row in inserted))
+        self.assertFalse(any(row.get('id')=='headless-runner' and 'name' in row for row in patch_data))
         self.assertEqual(env['DEEPSEEK_API_KEY'],'provider-secret')
         job['profile']={**self.profile,'harnessId':'claude-code'}
         args,env=command(job,self.root)
@@ -115,6 +137,21 @@ class NativeBrokerTests(unittest.IsolatedAsyncioTestCase):
         for property in ('DynamicUser=yes','ProtectHome=yes','PrivateTmp=yes','NoNewPrivileges=yes','ProtectSystem=strict'):
             self.assertIn('--property='+property,args)
         self.assertNotIn('--uid=root',args)
+
+    async def test_dead_launcher_client_still_stops_unit_and_redacts_diagnostics(self):
+        job={**self.draft,'apiKey':'provider-secret'}
+        with self.broker.db() as db:
+            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',(job['id'],'fingerprint','public','group','queued','{}',time.time()))
+        process=SimpleNamespace(returncode=1,stdout=SimpleNamespace(readline=AsyncMock(return_value=b'')),
+            stderr=SimpleNamespace(read=AsyncMock(side_effect=[b'provider-secret context-token',b''])),wait=AsyncMock(return_value=1))
+        stop=SimpleNamespace(wait=AsyncMock(return_value=0))
+        with patch('asyncio.create_subprocess_exec',new=AsyncMock(side_effect=[process,stop])) as spawn:
+            await Broker.execute(self.broker,job)
+            self.assertEqual(spawn.await_args_list[1].args,('systemctl','stop','qq-native-'+job['id']))
+        self.assertEqual(self.broker.get(job['id'])['status'],'failed')
+        log=(self.broker.directory/(job['id']+'.diagnostic.log')).read_text()
+        self.assertNotIn('provider-secret',log);self.assertNotIn('context-token',log)
+        self.assertFalse((self.broker.directory/(job['id']+'.json')).exists())
 
     def test_mcp_binding_and_unsupported_image_do_not_write_receipt(self):
         spec=importlib.util.spec_from_file_location('native_test_mcp',Path(__file__).resolve().parents[1]/'infra/qq-context-mcp.py')

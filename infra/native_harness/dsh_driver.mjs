@@ -14,16 +14,18 @@ export const name = 'qq-headless-runner';
 export const inject = ['agentDefaultModel', 'agents', 'sessions'];
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 export function apply(ctx) {
+  emit({ type: 'qq_progress', event: 'driver_initialized' });
   const exit = ctx.get('appExit');
   async function run() {
     await ctx.get('loader')?.await();
+    emit({ type: 'qq_progress', event: 'plugins_ready' });
     if (!ctx.get('tools')?.get('mcp__qq_context__request')) throw new Error('QQ MCP unavailable');
     const selection = ctx.get('agentDefaultModel').currentSelection();
     const id = `qq-${randomUUID()}`;
     const { agent } = await ctx.get('agents').create({
       sessionId: SessionId(id), meta: { cwd: process.cwd() },
       agentOptions: { provider: selection.provider, model: selection.model },
-      setup: child => installModelSelection(child, { current: selection, assembled: undefined }),
+      setup: child => { installModelSelection(child, { current: selection, assembled: undefined }); },
     });
     await agent.whenIdle();
     const baseline = agent.session.seq;
@@ -53,5 +55,9 @@ export function apply(ctx) {
       exit(ok ? 0 : 1);
     } finally { clearInterval(timer); }
   }
-  run().catch(() => { emit({ type: 'result', subtype: 'error', is_error: true, error: 'DSH driver failed' }); exit(1); });
+  run().catch(error => {
+    process.stderr.write(`DSH driver: ${String(error?.message || error).slice(0, 1000)}\n`);
+    process.stderr.write(String(error?.stack || '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 8).join('\n') + '\n');
+    emit({ type: 'result', subtype: 'error', is_error: true, error: 'DSH driver failed' }); exit(1);
+  });
 }
