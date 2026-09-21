@@ -1,0 +1,277 @@
+"""Durable ingress, task membership, bounded follow-up watches and delivery receipts.
+
+The live inbox is a view of these records, never the source of completion truth.
+No method here automatically replays a tool or an uncertain delivery.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+import uuid
+
+from .task_ledger import TaskLedger, safe_text
+
+FOLLOWUP = re.compile(r'^(?:继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|对|是的)')
+NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)')
+
+
+class ConversationState(TaskLedger):
+    def __init__(self, path, clock=time.time):
+        super().__init__(path, clock)
+        with self.db() as db:
+            db.executescript('''
+            CREATE TABLE IF NOT EXISTS conversation_inbox (
+              message_row_id INTEGER PRIMARY KEY, umo TEXT NOT NULL, sender_id TEXT NOT NULL,
+              task_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', read_at REAL,
+              created_at REAL NOT NULL, error TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS conversation_inbox_scope ON conversation_inbox(umo,state,message_row_id);
+            CREATE TABLE IF NOT EXISTS followup_watches (
+              id TEXT PRIMARY KEY, umo TEXT NOT NULL, sender_id TEXT NOT NULL, task_id TEXT NOT NULL,
+              origin_row INTEGER NOT NULL, expires_at REAL NOT NULL, max_messages INTEGER NOT NULL,
+              received INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'active',
+              UNIQUE(umo,task_id));
+            CREATE TABLE IF NOT EXISTS followup_consumed (
+              watch_id TEXT NOT NULL, message_row_id INTEGER NOT NULL, PRIMARY KEY(watch_id,message_row_id));
+            CREATE TABLE IF NOT EXISTS qq_reply_outbox (
+              umo TEXT NOT NULL, task_id TEXT NOT NULL, message_id TEXT NOT NULL, reply_id TEXT NOT NULL,
+              identity TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '',
+              created_at REAL NOT NULL, PRIMARY KEY(umo,task_id,message_id,reply_id));
+            CREATE TABLE IF NOT EXISTS task_receipts (
+              task_id TEXT NOT NULL, kind TEXT NOT NULL, reference TEXT NOT NULL, detail TEXT NOT NULL,
+              created_at REAL NOT NULL, PRIMARY KEY(task_id,kind,reference));
+            CREATE TABLE IF NOT EXISTS task_view_tokens (
+              token_hash TEXT PRIMARY KEY, umo TEXT, expires_at REAL NOT NULL);
+            ''')
+
+    def item(self, row_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM conversation_inbox WHERE message_row_id=?', (row_id,)).fetchone()
+        return dict(row) if row else None
+
+    def issue_view(self,umo):
+        import secrets
+        token=secrets.token_urlsafe(32)
+        with self.db() as db:
+            db.execute('DELETE FROM task_view_tokens WHERE expires_at<=?',(self.clock(),))
+            db.execute('INSERT INTO task_view_tokens VALUES(?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),umo,self.clock()+900))
+        return token
+
+    def view_tasks(self,token):
+        with self.db() as db:
+            scope=db.execute('SELECT umo FROM task_view_tokens WHERE token_hash=? AND expires_at>?',
+                (hashlib.sha256(token.encode()).hexdigest(),self.clock())).fetchone()
+        if scope is None:raise PermissionError('任务页链接已过期，请在原 QQ 窗口发送“任务面板”重新打开')
+        return self.list(scope['umo'],limit=200)
+
+    def admit(self, row_id, *, task_id=None):
+        previous = self.item(row_id)
+        if previous:
+            return previous
+        with self.db() as db:
+            msg = dict(db.execute('SELECT * FROM messages WHERE id=?', (row_id,)).fetchone())
+            has_files = bool(db.execute('SELECT 1 FROM attachments WHERE message_row_id=?', (row_id,)).fetchone())
+            candidates = [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE umo=? AND owner=? AND external=0 AND status IN ('queued','running','waiting','blocked','recovering') ORDER BY updated_at DESC", (msg['umo'], msg['sender_id']))]
+            selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',msg['text'],re.I)
+            if selected:task_id=selected.group(1).lower()
+            if task_id and not any(t['id'] == task_id for t in candidates):
+                raise ValueError('follow-up task is not active in this sender/window')
+            if not task_id and not NEW_TASK.search(msg['text']):
+                continuation = bool(FOLLOWUP.search(msg['text']) or has_files)
+                if len(candidates) == 1:
+                    last = candidates[0]
+                    # A caption following an attachment burst belongs to that task.
+                    files = db.execute('SELECT 1 FROM conversation_inbox i JOIN attachments a ON a.message_row_id=i.message_row_id WHERE i.task_id=? LIMIT 1', (last['id'],)).fetchone()
+                    if continuation or (files and self.clock()-last['updated_at'] <= 30):
+                        task_id = last['id']
+                elif len(candidates) > 1 and continuation:
+                    raise ValueError('存在多个未完成任务，请引用目标任务的消息或说明任务编号：' + '、'.join(t['id'] for t in candidates[:5]))
+        if task_id is None:
+            task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=msg['text'] or '处理附件', mode='normal')
+            task_id = task['id']
+        with self.db() as db:
+            db.execute('INSERT OR IGNORE INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,msg['umo'],msg['sender_id'],task_id,self.clock()))
+            db.execute("UPDATE tracked_tasks SET status='queued',updated_at=? WHERE id=?", (self.clock(),task_id))
+        self.event(task_id,'received',f"message_id={msg['message_id']}")
+        return self.item(row_id)
+
+    def rows(self, umo, states=('queued',)):
+        with self.db() as db:
+            rows = db.execute('SELECT m.*,i.task_id,i.state FROM conversation_inbox i JOIN messages m ON m.id=i.message_row_id WHERE i.umo=? AND i.state IN ('+','.join('?' for _ in states)+') ORDER BY m.id', (umo,*states)).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark(self, row_id, state, error=''):
+        if state not in ('queued','running','waiting','blocked','completed','failed','cancelled'):
+            raise ValueError('invalid inbox state')
+        item = self.item(row_id)
+        if not item: return
+        with self.db() as db:
+            db.execute('UPDATE conversation_inbox SET state=?,error=? WHERE message_row_id=?', (state,error[:500],row_id))
+            states = {r[0] for r in db.execute('SELECT state FROM conversation_inbox WHERE task_id=?', (item['task_id'],))}
+        task_state = next((s for s in ('running','queued','blocked','waiting','failed','cancelled') if s in states), 'completed')
+        children=self.children(item['task_id'])
+        if task_state=='completed' and children:
+            failed=[c for c in children if c['status'] in ('blocked','failed','cancelled','interrupted')]
+            if failed:
+                task_state='blocked';error='；'.join(c['error'] or c['status'] for c in failed)
+            elif any(c['status']!='completed' for c in children):task_state='waiting'
+        self.update(item['task_id'], status=task_state, activity=True, error=error)
+        if task_state in ('completed','cancelled','failed'):
+            self.stop_watch(item['umo'],item['task_id'])
+
+    def track_external(self,parent_id,backend,session_id,turn_id='',baseline=0,title='执行子任务'):
+        parent=self.get(parent_id)
+        previous=next((c for c in self.children(parent_id) if c['session_id']==session_id and c['turn_id']==turn_id and c['baseline']==baseline),None)
+        if previous:return previous
+        child=self.create(umo=parent['umo'],owner=parent['owner'],title=title,mode=parent['mode'],backend=backend,
+            parent_id=parent_id,external=True,session_id=session_id,turn_id=turn_id)
+        return self.update(child['id'],baseline=baseline,progress='已提交给执行端，等待实际完成结果')
+
+    def reconcile_parent(self,parent_id):
+        with self.db() as db:
+            row=db.execute('SELECT message_row_id,state FROM conversation_inbox WHERE task_id=? ORDER BY message_row_id DESC LIMIT 1',(parent_id,)).fetchone()
+        if row:
+            self.mark(row['message_row_id'],row['state'])
+            children=self.children(parent_id)
+            if children and all(c['status']=='completed' for c in children):
+                self.update(parent_id,result='\n'.join(c['result'] for c in children if c['result']),progress='执行端已完成并返回结果')
+
+    def read(self, row_id):
+        with self.db() as db:
+            db.execute('UPDATE conversation_inbox SET read_at=? WHERE message_row_id=?', (self.clock(),row_id))
+
+    def receipts(self, task_id, kind=None):
+        with self.db() as db:
+            rows = db.execute('SELECT * FROM task_receipts WHERE task_id=?'+(' AND kind=?' if kind else ''), (task_id,kind) if kind else (task_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def receipt(self, task_id, kind, reference, detail=''):
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO task_receipts VALUES(?,?,?,?,?)', (task_id,kind,str(reference),str(detail)[:2000],self.clock()))
+
+    def begin_tool(self, task_id, name, arguments):
+        key=hashlib.sha256(json.dumps([name,arguments],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        readonly = any(part in name for part in ('_list','_get','_search','_status','_read','_detail')) or name in ('get_message_detail','search_messages')
+        if readonly: key=uuid.uuid4().hex
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old=db.execute("SELECT detail FROM task_receipts WHERE task_id=? AND kind='tool_started' AND reference=?",(task_id,key)).fetchone()
+            if old:
+                result=db.execute("SELECT detail FROM task_receipts WHERE task_id=? AND kind='tool_result' AND reference=?",(task_id,key)).fetchone()
+                if result: return key,json.loads(result['detail'])
+                raise RuntimeError('同一操作已有执行记录但结果未确认；请先查询执行状态，不要重复操作')
+            db.execute('INSERT INTO task_receipts VALUES(?,?,?,?,?)',(task_id,'tool_started',key,name,self.clock()))
+        return key,None
+
+    def tool_result(self, task_id, key, result):
+        # Store the compact tool receipt, never credentials or binary image data.
+        compact={k:v for k,v in result.items() if k not in ('image_urls','_image_bytes')}
+        raw=json.dumps(compact,ensure_ascii=False)
+        if len(raw)>16000:
+            compact={'text':'该操作已执行，结果过长；请查询原操作状态，不能自动重发。'}
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO task_receipts VALUES(?,?,?,?,?)',(task_id,'tool_result',key,json.dumps(compact,ensure_ascii=False),self.clock()))
+
+    def required_attachments(self, task_id):
+        with self.db() as db:
+            rows=db.execute('SELECT a.id,a.source_json FROM attachments a JOIN conversation_inbox i ON i.message_row_id=a.message_row_id WHERE i.task_id=?',(task_id,)).fetchall()
+        return [r['id'] for r in rows if not json.loads(r['source_json']).get('_tool_result')]
+
+    def missing_attachments(self, task_id):
+        receipts=self.receipts(task_id)
+        covered={r['reference'] for r in receipts if r['kind'] in ('attachment_native','attachment_read')}
+        return [aid for aid in self.required_attachments(task_id) if aid not in covered]
+
+    def uncertain_operations(self,task_id):
+        receipts=self.receipts(task_id)
+        finished={r['reference'] for r in receipts if r['kind']=='tool_result'}
+        return [r['detail'] for r in receipts if r['kind']=='tool_started' and r['reference'] not in finished
+                and not any(part in r['detail'] for part in ('_list','_get','_search','_status','_read','_detail'))]
+
+    def reserve_reply(self, umo, task_id, message_id, reply_id, identity, kind):
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            key=(umo,task_id,message_id,reply_id)
+            row=db.execute('SELECT * FROM qq_reply_outbox WHERE umo=? AND task_id=? AND message_id=? AND reply_id=?',key).fetchone()
+            if row:
+                if row['identity'] != digest: raise ValueError('相同 reply_id 不能更换内容')
+                if row['state'] != 'sent': raise RuntimeError('此发送结果未知，请先核对 QQ 回执，不要自动重发')
+                return False
+            uncertain=db.execute("SELECT 1 FROM qq_reply_outbox WHERE umo=? AND task_id=? AND state='sending'",(umo,task_id)).fetchone()
+            if uncertain:raise RuntimeError('此任务存在未确认的 QQ 发送；更换 reply_id 也不能重发，请先核对回执')
+            db.execute('INSERT INTO qq_reply_outbox(umo,task_id,message_id,reply_id,identity,kind,state,created_at) VALUES(?,?,?,?,?,?,?,?)', (*key,digest,kind,'sending',self.clock()))
+        return True
+
+    def sent_reply(self, umo, task_id, message_id, reply_id, receipt=''):
+        with self.db() as db:
+            db.execute("UPDATE qq_reply_outbox SET state='sent',receipt=? WHERE umo=? AND task_id=? AND message_id=? AND reply_id=?", (str(receipt)[:1000],umo,task_id,message_id,reply_id))
+
+    def start_watch(self, umo, task_id, origin_row, seconds=300, count=12):
+        task = self.get(task_id,umo)
+        item = self.item(origin_row)
+        if not task or not item or item['task_id'] != task_id or task['status'] in ('completed','cancelled','failed'):
+            raise ValueError('监听只能绑定本窗口当前未完成任务')
+        seconds, count = max(1,min(int(seconds),300)), max(1,min(int(count),12))
+        with self.db() as db:
+            db.execute('INSERT OR IGNORE INTO followup_watches(id,umo,sender_id,task_id,origin_row,expires_at,max_messages) VALUES(?,?,?,?,?,?,?)', (uuid.uuid4().hex,umo,task['owner'],task_id,origin_row,self.clock()+seconds,count))
+        # A duplicate start never extends time or resets the message budget.
+        self.update(task_id,status='waiting',progress='等待用户后续材料')
+        return self.watch_status(umo,task_id)
+
+    def stop_watch(self, umo, task_id):
+        with self.db() as db:
+            db.execute("UPDATE followup_watches SET state='stopped' WHERE umo=? AND task_id=? AND state='active'", (umo,task_id))
+
+    def expire_watches(self):
+        with self.db() as db:
+            rows = db.execute("SELECT task_id FROM followup_watches WHERE state='active' AND expires_at<=?", (self.clock(),)).fetchall()
+            db.execute("UPDATE followup_watches SET state='expired' WHERE state='active' AND expires_at<=?", (self.clock(),))
+            for row in rows:
+                db.execute("UPDATE tracked_tasks SET status='blocked',error='后续监听已到期，任务仍缺少材料',updated_at=? WHERE id=? AND status='waiting'",(self.clock(),row['task_id']))
+
+    def watch_status(self, umo, task_id=None):
+        self.expire_watches()
+        with self.db() as db:
+            rows=db.execute('SELECT * FROM followup_watches WHERE umo=?'+(' AND task_id=?' if task_id else ''), (umo,task_id) if task_id else (umo,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def active_watch(self, umo, sender):
+        self.expire_watches()
+        with self.db() as db:
+            rows=db.execute("SELECT * FROM followup_watches WHERE umo=? AND sender_id=? AND state='active' ORDER BY origin_row DESC", (umo,sender)).fetchall()
+        # Ambiguous watches require a new explicit mention rather than guessing.
+        return dict(rows[0]) if len(rows)==1 else None
+
+    def consume_watch(self, watch, row_id):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            w=db.execute('SELECT * FROM followup_watches WHERE id=?',(watch['id'],)).fetchone()
+            m=db.execute('SELECT * FROM messages WHERE id=?',(row_id,)).fetchone()
+            if not w or not m or w['state']!='active' or self.clock()>=w['expires_at'] or w['received']>=w['max_messages']: return False
+            if m['umo']!=w['umo'] or m['sender_id']!=w['sender_id'] or row_id<=w['origin_row']: return False
+            inserted=db.execute('INSERT OR IGNORE INTO followup_consumed VALUES(?,?)',(w['id'],row_id)).rowcount
+            if not inserted: return False
+            db.execute("UPDATE followup_watches SET received=received+1,state=CASE WHEN received+1>=max_messages THEN 'limit' ELSE state END WHERE id=?",(w['id'],))
+        self.admit(row_id,task_id=w['task_id'])
+        return True
+
+    def backfill_watch(self, watch):
+        with self.db() as db:
+            rows=db.execute('SELECT id FROM messages WHERE umo=? AND sender_id=? AND id>? ORDER BY id', (watch['umo'],watch['sender_id'],watch['origin_row'])).fetchall()
+        return [r['id'] for r in rows if self.consume_watch(watch,r['id'])]
+
+    def recover(self):
+        """Uncertain executions stay inspectable; never silently replay side effects."""
+        with self.db() as db:
+            db.execute("UPDATE conversation_inbox SET state='blocked',error='执行器重启，先核对原执行结果再继续' WHERE state='running'")
+            db.execute("UPDATE tracked_tasks SET status='blocked',error='执行器重启，先核对原执行结果再继续' WHERE status IN ('running','recovering')")
+        self.expire_watches()
+
+    def task_context(self, task_id):
+        task=self.get(task_id)
+        with self.db() as db:
+            msgs=db.execute('SELECT m.message_id,m.text FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE i.task_id=? ORDER BY m.id',(task_id,)).fetchall()
+        return {'task_id':task_id,'status':task['status'],'requests':[dict(m) for m in msgs],
+                'receipts':[{**r,'detail':safe_text(r['detail'],1500)} for r in self.receipts(task_id)[-20:]],'error':task['error']}

@@ -1,0 +1,13 @@
+# Ubuntu's unprivileged_userns profile strips net_admin inside the newly
+# created namespace. Permit the installed sandbox binaries to create their
+# own user namespaces, as the distribution does for linux-sandbox.
+# Systemd/user/filesystem/seccomp isolation remains in force.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile qq-codex /usr/local/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/bin/codex flags=(unconfined) {
+  userns,
+}
+profile qq-codex-bwrap /usr/local/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap flags=(unconfined) {
+  userns,
+}

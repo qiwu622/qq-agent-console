@@ -1,0 +1,23 @@
+diff --git a/tests/test_bridge.py b/tests/test_bridge.py
+--- a/tests/test_bridge.py
++++ b/tests/test_bridge.py
+@@ -124,6 +124,6 @@ class MachineSelectionTests(unittest.IsolatedAsyncioTestCase):
+         runtime = object.__new__(CodexBridgeRuntime)
+         runtime.config = config
+-        original = runtime_mod.session_ops.fetch_machines
++        original = getattr(runtime_mod.session_ops, "fetch_machines", None)
+ 
+         async def fetch_machines(_client):
+             return machines
+@@ -134,7 +134,10 @@ class MachineSelectionTests(unittest.IsolatedAsyncioTestCase):
+         try:
+             return await runtime._select_machine(object(), mode)
+         finally:
+-            runtime_mod.session_ops.fetch_machines = original
++            if original is None:
++                delattr(runtime_mod.session_ops, "fetch_machines")
++            else:
++                runtime_mod.session_ops.fetch_machines = original
+ 
+     async def test_public_sessions_prefer_pc_even_if_server_is_listed_first(self):
+         machines = [

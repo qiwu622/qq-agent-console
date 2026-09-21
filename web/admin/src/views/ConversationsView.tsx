@@ -1,0 +1,523 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useApp } from '../context/AppContext';
+import { Conversation, ConversationMessage } from '../types/conversation';
+import {
+  Users,
+  User,
+  Clock,
+  Send,
+  StopCircle,
+  ExternalLink,
+  Loader2,
+  Info,
+} from 'lucide-react';
+import { Badge } from '../components/Badge';
+import { Button } from '../components/Button';
+import { EmptyState } from '../components/EmptyState';
+
+export const ConversationsView: React.FC = () => {
+  const { transport, openTaskDetail, addToast, mode, bootstrap } = useApp();
+
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const activeConvIdRef = useRef<string | null>(null);
+  activeConvIdRef.current = activeConvId;
+
+  const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
+  const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [msgLoading, setMsgLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Draft message state isolated per conversation (Review 2 Item 10)
+  const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
+  const [sendingDraft, setSendingDraft] = useState(false);
+  const [stoppingWatch, setStoppingWatch] = useState(false);
+  const [stopWatchOpStatus, setStopWatchOpStatus] = useState<string | null>(null);
+  const [typeFilter, setTypeFilter] = useState<'all' | 'group' | 'private'>('all');
+
+  // Dynamic ticking timer for truthful countdown calculation (Review 2 Item 10)
+  const [now, setNow] = useState<number>(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const detailReqSeqRef = useRef<number>(0);
+  const canMutate = bootstrap?.capabilities.canMutateTasks ?? false;
+
+  const currentDraft = activeConvId ? draftsByConv[activeConvId] || '' : '';
+  const setDraft = (val: string) => {
+    if (activeConvId) {
+      setDraftsByConv((prev) => ({ ...prev, [activeConvId]: val }));
+    }
+  };
+
+  const loadConversations = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await transport.getConversations();
+      setConversations(list);
+      if (list.length > 0 && !activeConvIdRef.current) {
+        setActiveConvId(list[0].id);
+      }
+    } catch (err: any) {
+      setError(err.message || '加载会话列表失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [transport]);
+
+  useEffect(() => {
+    loadConversations();
+  }, [loadConversations]);
+
+  const loadConversationDetail = useCallback(
+    async (id: string) => {
+      const seq = ++detailReqSeqRef.current;
+      setMsgLoading(true);
+      try {
+        const { conversation, messages } = await transport.getConversation(id);
+        if (detailReqSeqRef.current !== seq) return; // drop stale response!
+        setActiveConversation(conversation);
+        setMessages(messages);
+      } catch (err: any) {
+        if (detailReqSeqRef.current !== seq) return;
+        addToast({
+          type: 'error',
+          message: err.message || '获取会话详情失败',
+        });
+      } finally {
+        if (detailReqSeqRef.current === seq) {
+          setMsgLoading(false);
+        }
+      }
+    },
+    [transport, addToast]
+  );
+
+  useEffect(() => {
+    if (activeConvId) {
+      loadConversationDetail(activeConvId);
+    }
+  }, [activeConvId, loadConversationDetail]);
+
+  const handleStopWatch = async () => {
+    if (!activeConversation || !canMutate || stoppingWatch || mode === 'live') return;
+    setStoppingWatch(true);
+    try {
+      const op = await transport.stopConversationWatch(activeConversation.id);
+      setStopWatchOpStatus(op.status);
+      if (op.status === 'confirmed') {
+        addToast({
+          type: 'success',
+          message: op.message || '已终止会话追问观察窗口',
+        });
+        await loadConversationDetail(activeConversation.id);
+        await loadConversations();
+        setStoppingWatch(false);
+      } else {
+        addToast({
+          type: 'warn',
+          message: `操作已受理但回执未确认 [${op.status}]：${op.message || '等待后端回执核对中'}`,
+        });
+        // Keep stoppingWatch active/locked on non-confirmed receipt to prevent repeat mutation
+      }
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        message: err.message || '停止追问观察失败',
+      });
+      setStoppingWatch(false);
+    }
+  };
+
+  const handleExplicitSend = () => {
+    if (!currentDraft.trim() || !activeConversation) return;
+
+    if (mode === 'live') {
+      addToast({
+        type: 'warn',
+        message: '生产模式未开放 Web 控制台直接向 QQ 发送消息通道，此操作仅在 Demo 模式可用',
+      });
+      return;
+    }
+
+    const targetConvId = activeConversation.id;
+    const textToSend = currentDraft.trim();
+    setSendingDraft(true);
+
+    setTimeout(() => {
+      // Clear draft for this target conversation
+      setDraftsByConv((prev) => ({ ...prev, [targetConvId]: '' }));
+
+      const newMsg: ConversationMessage = {
+        id: `cmsg-${Date.now()}`,
+        conversationId: targetConvId,
+        senderId: 'admin-web',
+        senderName: '管理员 (Web 控制台)',
+        isBot: false,
+        isNotice: false,
+        content: textToSend,
+        timestamp: new Date().toISOString(),
+        associatedTaskId: activeConversation.activeTaskId,
+      };
+
+      // Only append if the user is still viewing the same conversation
+      if (activeConvIdRef.current === targetConvId) {
+        setMessages((prev) => [...prev, newMsg]);
+      }
+      setSendingDraft(false);
+
+      addToast({
+        type: 'success',
+        message: '消息已通过控制台下发至会话路由（仿真）',
+      });
+    }, 400);
+  };
+
+  const filteredConversations = conversations.filter((c) => {
+    if (typeFilter === 'group') return c.type === 'group';
+    if (typeFilter === 'private') return c.type === 'private';
+    return true;
+  });
+
+  // Truthful countdown calculation from expiresAt (capped at zero)
+  let watchRemainingSeconds = 0;
+  let isWatchActive = false;
+  if (activeConversation?.supplementWatch?.active) {
+    if (activeConversation.supplementWatch.expiresAt) {
+      const diffMs = new Date(activeConversation.supplementWatch.expiresAt).getTime() - now;
+      watchRemainingSeconds = Math.max(0, Math.floor(diffMs / 1000));
+    } else {
+      watchRemainingSeconds = Math.max(0, activeConversation.supplementWatch.remainingSeconds || 0);
+    }
+    isWatchActive = watchRemainingSeconds > 0;
+  }
+
+  return (
+    <div className="space-y-4 pb-12" data-testid="conversations-container">
+      {/* Header */}
+      <div className="border-b border-console-800 pb-4">
+        <h2 className="text-xl font-semibold text-console-100 tracking-tight">会话</h2>
+        <p className="text-xs text-console-400 mt-0.5">
+          审查群聊与私聊会话隔离、追问观察窗口、被动通知状态及任务路由关系
+        </p>
+      </div>
+
+      {loading ? (
+        <div className="p-12 text-center">
+          <Loader2 className="w-6 h-6 animate-spin text-accent mx-auto mb-2" />
+          <p className="text-xs text-console-400">正在同步会话通道...</p>
+        </div>
+      ) : error ? (
+        <EmptyState
+          isError
+          title="加载会话失败"
+          description={error}
+          actionLabel="重试"
+          onAction={loadConversations}
+        />
+      ) : (
+        /* Responsive Grid: natural height on mobile, full height on desktop (Review 3 Item 3) */
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 md:h-[calc(100vh-14rem)] md:min-h-[580px]">
+          {/* Conversation List (4 Cols) */}
+          <div className="md:col-span-4 lg:col-span-4 flex flex-col rounded-lg border border-console-800 bg-console-900 overflow-hidden max-h-56 md:max-h-none md:h-full shrink-0">
+            <div className="p-3 border-b border-console-800 flex items-center justify-between gap-2">
+              <div className="flex rounded bg-console-950 p-0.5 text-[11px] font-medium border border-console-800">
+                <button
+                  onClick={() => setTypeFilter('all')}
+                  className={`px-2 py-1 rounded transition-colors ${
+                    typeFilter === 'all'
+                      ? 'bg-console-800 text-console-100'
+                      : 'text-console-400 hover:text-console-200'
+                  }`}
+                >
+                  全部
+                </button>
+                <button
+                  onClick={() => setTypeFilter('group')}
+                  className={`px-2 py-1 rounded transition-colors ${
+                    typeFilter === 'group'
+                      ? 'bg-console-800 text-console-100'
+                      : 'text-console-400 hover:text-console-200'
+                  }`}
+                >
+                  群聊
+                </button>
+                <button
+                  onClick={() => setTypeFilter('private')}
+                  className={`px-2 py-1 rounded transition-colors ${
+                    typeFilter === 'private'
+                      ? 'bg-console-800 text-console-100'
+                      : 'text-console-400 hover:text-console-200'
+                  }`}
+                >
+                  私聊
+                </button>
+              </div>
+
+              <span className="text-[11px] text-console-500 font-mono">
+                {filteredConversations.length} 通道
+              </span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-console-850">
+              {filteredConversations.map((conv) => {
+                const isSelected = activeConvId === conv.id;
+                return (
+                  <div
+                    key={conv.id}
+                    onClick={() => setActiveConvId(conv.id)}
+                    className={`p-3 cursor-pointer transition-colors space-y-1 ${
+                      isSelected
+                        ? 'bg-console-850 border-l-2 border-accent text-content-strong'
+                        : 'hover:bg-console-850/50 text-console-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 font-medium text-xs truncate max-w-[170px]">
+                        {conv.type === 'group' ? (
+                          <Users className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        ) : (
+                          <User className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        )}
+                        <span className="truncate">{conv.title}</span>
+                      </div>
+                      <span className="text-[10px] text-console-500 font-mono">
+                        {new Date(conv.lastMessageTime).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-console-400 truncate">
+                      {conv.lastMessageSnippet}
+                    </div>
+
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-console-500 font-mono">ID: {conv.targetId}</span>
+                      {conv.supplementWatch?.active && (
+                        <span className="text-amber-400 flex items-center gap-1 font-mono">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          观察中 ({conv.supplementWatch.messageCount}/{conv.supplementWatch.maxMessages})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Chat Window & Detail (8 Cols, min-h-[60dvh] on mobile per Review 3 Item 3) */}
+          <div className="md:col-span-8 lg:col-span-8 flex flex-col rounded-lg border border-console-800 bg-console-900 overflow-hidden min-h-[60dvh] md:min-h-0 md:h-full">
+            {activeConversation ? (
+              <>
+                {/* Conversation Header & Supplement Watch Bar */}
+                <div className="p-3.5 border-b border-console-800 bg-console-950 flex flex-col gap-2 shrink-0">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-console-100">
+                        {activeConversation.title}
+                      </h3>
+                      <Badge variant={activeConversation.type === 'group' ? 'info' : 'success'}>
+                        {activeConversation.type === 'group' ? 'QQ 群聊' : 'QQ 私聊'}
+                      </Badge>
+                      <span className="text-xs text-console-400 font-mono">
+                        目标: {activeConversation.targetId}
+                      </span>
+                    </div>
+
+                    {activeConversation.activeTaskId && (
+                      <button
+                        onClick={() => openTaskDetail(activeConversation.activeTaskId!)}
+                        className="text-xs text-accent hover:underline flex items-center gap-1 font-mono"
+                      >
+                        关联任务: {activeConversation.activeTaskId}
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Supplement Watch Widget (Truthful countdown capped at zero) */}
+                  {isWatchActive && activeConversation.supplementWatch ? (
+                    <div className="flex items-center justify-between p-2 rounded bg-amber-950/40 border border-amber-800/60 text-xs text-amber-200 flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div>
+                          <span className="font-semibold">追问观察窗口生效中：</span>
+                          <span className="text-amber-300">
+                            原始发起人: {activeConversation.supplementWatch.originalSenderName} · 倒计时{' '}
+                            {Math.floor(watchRemainingSeconds / 60)}分
+                            {watchRemainingSeconds % 60}秒 · 追问消息数{' '}
+                            {activeConversation.supplementWatch.messageCount}/
+                            {activeConversation.supplementWatch.maxMessages}
+                          </span>
+                        </div>
+                      </div>
+
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        loading={stoppingWatch}
+                        disabled={
+                          !canMutate ||
+                          stoppingWatch ||
+                          mode === 'live' ||
+                          stopWatchOpStatus === 'pending' ||
+                          stopWatchOpStatus === 'unknown'
+                        }
+                        disabledReason={
+                          !canMutate
+                            ? '无操作权限'
+                            : mode === 'live'
+                            ? '生产环境尚未接入回执核对，当前禁用此操作'
+                            : stopWatchOpStatus
+                            ? `回执未决 [${stopWatchOpStatus}]，禁止重复提交`
+                            : undefined
+                        }
+                        onClick={handleStopWatch}
+                        className="py-1 px-2 text-xs"
+                      >
+                        <StopCircle className="w-3 h-3 mr-1" />
+                        提前结束观察
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-console-500 flex items-center gap-1.5">
+                      <Info className="w-3.5 h-3.5 text-console-400" />
+                      追问观察窗口未激活（新任务派发或回复后将自动开启 5 分钟/12 条消息观察期）
+                    </div>
+                  )}
+                </div>
+
+                {/* Messages Body (Usable height on mobile) */}
+                <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-console-950/40 min-h-[280px]">
+                  {msgLoading ? (
+                    <div className="p-8 text-center text-xs text-console-400">
+                      <Loader2 className="w-5 h-5 animate-spin mx-auto mb-1 text-accent" />
+                      加载会话历史中...
+                    </div>
+                  ) : messages.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-console-500">
+                      该会话暂无可见消息流水
+                    </div>
+                  ) : (
+                    messages.map((m) => {
+                      if (m.isNotice) {
+                        return (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-center my-2 text-[11px] text-console-500 italic"
+                          >
+                            <span className="px-2.5 py-0.5 rounded-full bg-console-850 border border-console-800">
+                              {m.noticeText}
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex flex-col max-w-[85%] rounded-lg p-3 text-xs leading-relaxed ${
+                            m.isBot
+                              ? 'bg-console-850 border border-console-750 self-start text-console-200'
+                              : 'bg-accent/15 border border-accent/30 self-end text-console-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-3 text-[10px] text-console-400 mb-1">
+                            <span className="font-semibold text-console-300">
+                              {m.senderName}
+                            </span>
+                            <span className="font-mono">
+                              {new Date(m.timestamp).toLocaleTimeString('zh-CN')}
+                            </span>
+                          </div>
+
+                          <div className="whitespace-pre-wrap">{m.content}</div>
+
+                          {m.associatedTaskId && (
+                            <div className="mt-1.5 pt-1 border-t border-console-800 flex items-center justify-between text-[10px]">
+                              <span className="text-console-500 font-mono">
+                                关联任务: {m.associatedTaskId}
+                              </span>
+                              <button
+                                onClick={() => openTaskDetail(m.associatedTaskId!)}
+                                className="text-accent hover:underline flex items-center gap-0.5"
+                              >
+                                查看 <ExternalLink className="w-2.5 h-2.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Explicit Target Draft Send (Disabled in Live, isolated drafts per conv) */}
+                <div className="p-3 border-t border-console-800 bg-console-900 shrink-0 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-console-500">
+                    <span>
+                      下发目标: <span className="text-console-300 font-medium">{activeConversation.title}</span> ({activeConversation.targetId})
+                    </span>
+                    <span className="text-amber-400">
+                      {mode === 'live'
+                        ? '生产模式未开放直接发信通道'
+                        : '需显式点击“发送”，禁止自动静默派发'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="conversation-draft-input" className="sr-only">输入下发消息</label>
+                    <input
+                      id="conversation-draft-input"
+                      type="text"
+                      value={currentDraft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      placeholder={
+                        mode === 'live'
+                          ? '生产模式控制台仅作只读审计，不支持直接向 QQ 派发消息...'
+                          : '输入以管理员身份下发至该群/私聊的指令消息...'
+                      }
+                      disabled={mode === 'live'}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleExplicitSend();
+                      }}
+                      className="flex-1 bg-console-950 border border-console-700 rounded px-3 py-2 text-xs text-console-100 placeholder:text-console-500 focus:border-accent focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={sendingDraft}
+                      disabled={mode === 'live' || !canMutate || !currentDraft.trim() || sendingDraft}
+                      disabledReason={
+                        mode === 'live'
+                          ? '生产模式未开放 Web 控制台直接投递 QQ 消息通道 (只读)'
+                          : !canMutate
+                          ? '无操作权限'
+                          : undefined
+                      }
+                      onClick={handleExplicitSend}
+                    >
+                      <Send className="w-3.5 h-3.5 mr-1" />
+                      发送消息
+                    </Button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="p-12 text-center text-xs text-console-400">
+                请选择左侧会话
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,47 @@
+[Unit]
+Description=HAPI Runner for the unique QQ administrator Windows projects
+After=network-online.target qq-pc-tunnel.service
+Wants=network-online.target
+Requires=qq-pc-tunnel.service
+
+[Service]
+Type=simple
+User=yangding
+Group=yangding
+WorkingDirectory=/mnt
+Environment=HOME=/home/yangding
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=HAPI_API_URL=http://127.0.0.1:33006
+Environment=HAPI_HOSTNAME=pc-admin
+Environment=HAPI_RUNNER_SUPERVISED=1
+EnvironmentFile=/etc/qq-pc-worker/hapi-admin.env
+ExecStart=/usr/local/bin/hapi runner start-sync --workspace-root /mnt
+ExecStopPost=/usr/local/libexec/hapi-log-sanitizer.sh /home/yangding/.hapi/logs
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/root -/home/qqcodex
+ReadWritePaths=/mnt /home/yangding/.hapi /home/yangding/.codex
+MemoryHigh=6G
+MemoryMax=8G
+TasksMax=512
+OOMScoreAdjust=100
+
+[Install]
+WantedBy=qq-pc-worker.target

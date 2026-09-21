@@ -1,0 +1,17 @@
+diff --git a/deploy/qq-pc-worker/elastic-routing.patch b/deploy/qq-pc-worker/elastic-routing.patch
+--- a/deploy/qq-pc-worker/elastic-routing.patch
++++ b/deploy/qq-pc-worker/elastic-routing.patch
+@@ -1,5 +1,5 @@
+ diff --git a/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py b/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
+ --- a/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
+ +++ b/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
+-@@ -152,20 +152,36 @@ class CodexBridgeRuntime:
++@@ -152,20 +152,35 @@ class CodexBridgeRuntime:
+      async def _select_machine(self, client, mode: str) -> dict:
+@@ -106,5 +106,5 @@
+ diff --git a/tests/test_bridge.py b/tests/test_bridge.py
+ --- a/tests/test_bridge.py
+ +++ b/tests/test_bridge.py
+-@@ -119,6 +119,45 @@ class OutputTests(unittest.TestCase):
++@@ -119,5 +119,44 @@ class OutputTests(unittest.TestCase):
+          self.assertEqual(result.files, ["/srv/qqcodex/chats/abc/report.pdf"])

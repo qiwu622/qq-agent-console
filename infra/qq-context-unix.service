@@ -1,0 +1,15 @@
+[Unit]
+Description=QQ context Unix-to-TCP proxy (authentication remains in AstrBot)
+Requires=qq-context-unix.socket
+After=network.target
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 172.21.0.2:6190
+User=qqcodex
+Group=qqcodex
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure

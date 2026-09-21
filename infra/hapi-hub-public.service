@@ -1,0 +1,42 @@
+[Unit]
+Description=Isolated HAPI Hub for public QQ Codex sessions
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qqcodex
+Group=qqcodex
+WorkingDirectory=/srv/qqcodex
+Environment=HOME=/home/qqcodex
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=HAPI_LISTEN_HOST=172.21.0.1
+Environment=HAPI_LISTEN_PORT=3007
+Environment=HAPI_PUBLIC_URL=http://172.21.0.1:3007
+EnvironmentFile=/etc/codex-qq-bridge/public-hapi.env
+ExecStart=/usr/local/bin/hapi hub --no-relay
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/srv/qqcodex /home/qqcodex/.hapi
+InaccessiblePaths=-/root -/var/lib/docker -/run/docker.sock -/opt/1panel -/www
+MemoryHigh=120M
+MemoryMax=180M
+TasksMax=64
+OOMScoreAdjust=400
+
+[Install]
+WantedBy=multi-user.target

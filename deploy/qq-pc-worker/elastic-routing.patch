@@ -1,0 +1,139 @@
+diff --git a/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py b/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
+--- a/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
++++ b/plugin/astrbot_plugin_codex_qq_bridge/bridge_runtime.py
+@@ -152,20 +152,35 @@ class CodexBridgeRuntime:
+     async def _select_machine(self, client, mode: str) -> dict:
+         machines = await session_ops.fetch_machines(client)
+-        expected = str(
+-            self.config.get("admin_machine_name" if mode == "server" else "public_machine_name", "")
+-        ).strip()
+-        for machine in machines:
+-            metadata = machine.get("metadata") or {}
+-            names = {
+-                str(machine.get("hostname") or ""),
+-                str(machine.get("name") or ""),
+-                str(metadata.get("host") or ""),
+-            }
+-            if expected and expected in names:
+-                return machine
++        configured = (
++            [self.config.get("admin_machine_name", "server-admin")]
++            if mode == "server"
++            else [
++                self.config.get("pc_machine_name", "qq-pc"),
++                self.config.get("public_machine_name", "qq-public"),
++            ]
++        )
++        expected_names = []
++        for value in configured:
++            values = value if isinstance(value, (list, tuple)) else re.split(r"[,;\s]+", str(value or ""))
++            for name in values:
++                name = str(name).strip()
++                if name and name not in expected_names:
++                    expected_names.append(name)
++
++        for expected in expected_names:
++            for machine in machines:
++                metadata = machine.get("metadata") or {}
++                names = {
++                    str(machine.get("hostname") or ""),
++                    str(machine.get("name") or ""),
++                    str(metadata.get("host") or ""),
++                }
++                if expected in names:
++                    return machine
+         if mode == "server":
+             root_machines = [m for m in machines if (m.get("metadata") or {}).get("homeDir") == "/root"]
+             if len(root_machines) == 1:
+                 return root_machines[0]
+         available = ", ".join(str((m.get("metadata") or {}).get("host") or m.get("id", "")[:8]) for m in machines)
+-        raise RuntimeError(f"找不到 {expected or mode} HAPI 运行器；在线: {available or '无'}")
++        expected_label = " / ".join(expected_names) or mode
++        raise RuntimeError(f"找不到 {expected_label} HAPI 运行器；在线: {available or '无'}")
+diff --git a/plugin/astrbot_plugin_codex_qq_bridge/_conf_schema.json b/plugin/astrbot_plugin_codex_qq_bridge/_conf_schema.json
+--- a/plugin/astrbot_plugin_codex_qq_bridge/_conf_schema.json
++++ b/plugin/astrbot_plugin_codex_qq_bridge/_conf_schema.json
+@@ -34,8 +34,13 @@
+     "type": "string",
+     "default": "3498083910"
+   },
++  "pc_machine_name": {
++    "description": "电脑在线时优先使用的公共隔离 HAPI runner 名称",
++    "type": "string",
++    "default": "qq-pc"
++  },
+   "public_machine_name": {
+-    "description": "公共隔离 HAPI runner 名称",
++    "description": "电脑离线时兜底的服务器公共隔离 HAPI runner 名称",
+     "type": "string",
+     "default": "qq-public"
+   },
+@@ -70,9 +75,9 @@
+     "default": 6190
+   },
+   "context_public_endpoint": {
+-    "description": "HAPI runner 访问 QQ 上下文服务的内网地址",
++    "description": "HAPI runner 访问 QQ 上下文服务的统一回环地址",
+     "type": "string",
+-    "default": "http://172.21.0.2:6190"
++    "default": "http://127.0.0.1:36190"
+   },
+   "recent_message_count": {
+     "description": "每次自动带入的当前窗口最近消息数",
+@@ -94,7 +99,7 @@
+     "description": "隔离 runner 自动批准非问答权限请求",
+     "type": "bool",
+     "default": true,
+-    "hint": "只适用于受 systemd 和 Unix 用户双重限制的 qq-public runner"
++    "hint": "只适用于受 systemd 和 Unix 用户双重限制的 qq-pc/qq-public runner"
+   },
+   "max_file_mb": {
+     "description": "单个收发附件大小上限（最大 10 MiB）",
+diff --git a/tests/test_bridge.py b/tests/test_bridge.py
+--- a/tests/test_bridge.py
++++ b/tests/test_bridge.py
+@@ -119,5 +119,44 @@ class OutputTests(unittest.TestCase):
+         self.assertEqual(result.files, ["/srv/qqcodex/chats/abc/report.pdf"])
+ 
+ 
++class MachineSelectionTests(unittest.IsolatedAsyncioTestCase):
++    async def _select(self, config, machines, mode="normal"):
++        runtime = object.__new__(CodexBridgeRuntime)
++        runtime.config = config
++        original = runtime_mod.session_ops.fetch_machines
++
++        async def fetch_machines(_client):
++            return machines
++
++        runtime_mod.session_ops.fetch_machines = fetch_machines
++        try:
++            return await runtime._select_machine(object(), mode)
++        finally:
++            runtime_mod.session_ops.fetch_machines = original
++
++    async def test_public_sessions_prefer_pc_even_if_server_is_listed_first(self):
++        machines = [
++            {"id": "server", "hostname": "qq-public", "metadata": {"host": "qq-public"}},
++            {"id": "pc", "hostname": "qq-pc", "metadata": {"host": "qq-pc"}},
++        ]
++        selected = await self._select({}, machines)
++        self.assertEqual(selected["id"], "pc")
++
++    async def test_public_sessions_fall_back_to_server(self):
++        machines = [
++            {"id": "server", "hostname": "qq-public", "metadata": {"host": "qq-public"}},
++        ]
++        selected = await self._select({}, machines)
++        self.assertEqual(selected["id"], "server")
++
++    async def test_server_mode_never_selects_public_workers(self):
++        machines = [
++            {"id": "pc", "hostname": "qq-pc", "metadata": {"host": "qq-pc"}},
++            {"id": "admin", "hostname": "server-admin", "metadata": {"host": "server-admin", "homeDir": "/root"}},
++        ]
++        selected = await self._select({}, machines, mode="server")
++        self.assertEqual(selected["id"], "admin")
++
++
+ if __name__ == "__main__":
+     unittest.main()

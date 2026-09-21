@@ -1,0 +1,13 @@
+[Unit]
+Description=Scoped QQ context Unix socket for sandboxed Codex tools
+
+[Socket]
+ListenStream=/run/qq-context/context.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=qqcodex
+DirectoryMode=0755
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

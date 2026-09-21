@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#ffffff" />
+    <script>
+      try {
+        document.documentElement.dataset.theme = localStorage.getItem('qq-agent-theme') === 'dark' ? 'dark' : 'light';
+      } catch (_) { document.documentElement.dataset.theme = 'light'; }
+    </script>
+    <title>QQ Agent 控制台 — 管理与执行器网关</title>
+    <meta name="description" content="QQ 智能体任务分发、模型服务与远程执行器管理控制台" />
+  </head>
+  <body class="bg-console-950 text-console-100 antialiased selection:bg-accent/30 selection:text-content-strong min-h-screen overflow-x-hidden">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

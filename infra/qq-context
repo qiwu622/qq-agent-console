@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Access the current QQ chat's scoped context and AstrBot QQ tools."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import http.client
+import socket
+import base64
+import os
+import pathlib
+import sys
+import urllib.parse
+import urllib.request
+
+
+def request(args, path: str, payload=None):
+    data = None
+    headers = {"Authorization": f"Bearer {args.token}"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if args.endpoint.startswith('unix://'):
+        socket_path = urllib.parse.unquote(args.endpoint[len('unix://'):])
+        if not socket_path.startswith('/'):
+            raise ValueError('Unix socket path must be absolute')
+        class UnixHTTPConnection(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(self.timeout)
+                self.sock.connect(socket_path)
+        conn = UnixHTTPConnection('localhost',timeout=30)
+        conn.request('POST' if payload is not None else 'GET',path,body=data,headers=headers)
+        response=conn.getresponse()
+        if response.status>=400:
+            detail=response.read(2000).decode('utf8','replace')
+            conn.close()
+            raise RuntimeError(f'HTTP {response.status}: {detail}')
+        return response
+    req = urllib.request.Request(
+        args.endpoint.rstrip("/") + path,
+        data=data,
+        headers=headers,
+    )
+    return urllib.request.urlopen(req, timeout=30)
+
+
+def safe_output_path(raw: str) -> pathlib.Path:
+    base = pathlib.Path.cwd().resolve()
+    target = (base / raw).resolve()
+    if target != base and base not in target.parents:
+        raise ValueError("output path must stay under the current workspace")
+    return target
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="qq-context")
+    parser.add_argument("--endpoint", default=os.environ.get('QQ_CONTEXT_ENDPOINT','unix:///run/qq-context/context.sock'))
+    parser.add_argument("--token", default=os.environ.get('QQ_CONTEXT_TOKEN'))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    recent = sub.add_parser("recent")
+    recent.add_argument("--limit", type=int, default=30)
+
+    detail = sub.add_parser("message")
+    detail.add_argument("message_id")
+
+    download = sub.add_parser("download")
+    download.add_argument("attachment_id")
+    download.add_argument("--output", required=True)
+
+    sub.add_parser("tools")
+
+    call = sub.add_parser("call")
+    call.add_argument("tool_name")
+    call.add_argument("--arguments", "--args", default="{}")
+
+    args = parser.parse_args()
+    if not args.token:
+        parser.error('--token or QQ_CONTEXT_TOKEN is required')
+    if args.command == "recent":
+        path = "/v1/recent?limit=" + str(max(1, min(args.limit, 100)))
+        with request(args, path) as response:
+            print(json.dumps(json.load(response), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "message":
+        message_id = urllib.parse.quote(args.message_id, safe="")
+        with request(args, f"/v1/messages/{message_id}") as response:
+            print(json.dumps(json.load(response), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "tools":
+        with request(args, "/v1/tools") as response:
+            print(json.dumps(json.load(response), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "call":
+        arguments = json.loads(args.arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError("--arguments must decode to a JSON object")
+        tool_name = urllib.parse.quote(args.tool_name, safe="")
+        with request(
+            args,
+            f"/v1/tools/{tool_name}",
+            {"arguments": arguments},
+        ) as response:
+            value=json.load(response)
+        # Images are scoped downloadable assets, not base64 text to be mistaken for vision.
+        result=value.get('result',{})
+        for artifact in result.get('image_attachments',[]):
+            target=safe_output_path('.qq-images/'+artifact['id']+'.'+artifact.get('extension','png'))
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with request(args,'/v1/attachments/'+urllib.parse.quote(artifact['id'],safe='')) as response:
+                raw=response.read(10*1024*1024+1)
+            if len(raw)>10*1024*1024: raise ValueError('image exceeds 10 MiB')
+            target.write_bytes(raw)
+            result.setdefault('image_files',[]).append(str(target))
+        if result.get('image_files'):
+            result['image_instruction']='必须使用 view_image 逐张查看 image_files 后回答；文件路径不是已经读取的视觉内容。'
+        result.pop('image_urls',None)
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return 0
+    target = safe_output_path(args.output)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    attachment_id = urllib.parse.quote(args.attachment_id, safe="")
+    with request(args, f"/v1/attachments/{attachment_id}") as response:
+        data = response.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise ValueError("attachment exceeds 10 MiB")
+    target.write_bytes(data)
+    print(str(target))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"qq-context: {exc}", file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,46 @@
+[Unit]
+Description=HAPI Runner for isolated QQ Codex sessions
+After=network-online.target hapi-hub-public.service codex-qq-workspace-broker.service
+Wants=network-online.target
+Requires=hapi-hub-public.service codex-qq-workspace-broker.service
+
+[Service]
+Type=simple
+User=qqcodex
+Group=qqcodex
+WorkingDirectory=/srv/qqcodex/chats
+Environment=HOME=/home/qqcodex
+Environment=PATH=/srv/qqcodex/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HAPI_API_URL=http://172.21.0.1:3007
+Environment=HAPI_HOSTNAME=qq-public
+Environment=HAPI_RUNNER_SUPERVISED=1
+EnvironmentFile=/etc/codex-qq-bridge/public-hapi.env
+ExecStart=/usr/local/bin/hapi runner start-sync --workspace-root /srv/qqcodex/chats
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/srv/qqcodex /home/qqcodex/.hapi /home/qqcodex/.codex
+InaccessiblePaths=-/root -/var/lib/docker -/run/docker.sock -/opt/1panel -/www
+MemoryHigh=400M
+MemoryMax=600M
+TasksMax=96
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=multi-user.target

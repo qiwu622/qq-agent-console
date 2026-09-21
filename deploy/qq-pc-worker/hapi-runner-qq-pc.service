@@ -1,0 +1,47 @@
+[Unit]
+Description=HAPI Runner for QQ Codex PC worker
+After=network-online.target qq-pc-tunnel.service
+Wants=network-online.target
+Requires=qq-pc-tunnel.service
+
+[Service]
+Type=simple
+User=qqcodex
+Group=qqcodex
+WorkingDirectory=/srv/qqcodex/chats
+Environment=HOME=/home/qqcodex
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=HAPI_API_URL=http://127.0.0.1:33007
+Environment=HAPI_HOSTNAME=qq-pc
+Environment=HAPI_RUNNER_SUPERVISED=1
+EnvironmentFile=/etc/qq-pc-worker/hapi.env
+ExecStart=/usr/local/bin/hapi runner start-sync --workspace-root /srv/qqcodex/chats
+ExecStopPost=/usr/local/libexec/hapi-log-sanitizer.sh /home/qqcodex/.hapi/logs
+Restart=always
+RestartSec=5
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/srv/qqcodex /home/qqcodex/.hapi /home/qqcodex/.codex
+InaccessiblePaths=-/root -/home/yangding -/mnt/c -/mnt/d -/mnt/e -/mnt/f
+MemoryHigh=6G
+MemoryMax=8G
+TasksMax=512
+OOMScoreAdjust=100
+
+[Install]
+WantedBy=qq-pc-worker.target

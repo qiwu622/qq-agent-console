@@ -1,0 +1,36 @@
+[Unit]
+Description=Workspace broker for isolated QQ Codex chats
+After=network.target
+
+[Service]
+Type=simple
+User=qqcodex
+Group=qqcodex
+Environment=BROKER_HOST=172.21.0.1
+Environment=BROKER_PORT=6191
+Environment=BROKER_ROOT=/srv/qqcodex/chats
+Environment=BROKER_TOKEN_FILE=/etc/codex-qq-bridge/workspace-broker.token
+ExecStart=/usr/bin/python3 /srv/qqcodex/bin/workspace_broker.py
+Restart=always
+RestartSec=3
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/srv/qqcodex/chats
+InaccessiblePaths=-/root -/var/lib/docker -/run/docker.sock -/opt/1panel -/www
+MemoryMax=80M
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target

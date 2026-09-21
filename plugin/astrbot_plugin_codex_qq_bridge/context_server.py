@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+from aiohttp import web
+from astrbot.api import logger
+
+from .store import BridgeStore
+from .conversation_state import ConversationState
+from .task_page import HTML as TASK_PAGE
+from .stream_io import StreamLimitExceeded, read_stream_limited
+
+
+class ScopedContextServer:
+    def __init__(
+        self,
+        store: BridgeStore,
+        host: str,
+        port: int,
+        max_file_mb: int = 10,
+        tool_lister: Callable[[str], Awaitable[list[dict]]] | None = None,
+        tool_caller: Callable[[str, str, dict], Awaitable[dict]] | None = None,
+    ):
+        self.store = store
+        self.host = host
+        self.port = int(port)
+        self.max_bytes = max(1, min(int(max_file_mb), 10)) * 1024 * 1024
+        self.tool_lister = tool_lister
+        self.tool_caller = tool_caller
+        self._runner: web.AppRunner | None = None
+        self._http: aiohttp.ClientSession | None = None
+
+    async def start(self):
+        app = web.Application(client_max_size=1024 * 1024)
+        app.router.add_get("/health", self.health)
+        app.router.add_get("/v1/recent", self.recent)
+        app.router.add_get("/v1/messages/{message_id}", self.message)
+        app.router.add_get("/v1/attachments/{attachment_id}", self.attachment)
+        app.router.add_get("/v1/tools", self.tools)
+        app.router.add_get('/v1/tasks',self.tasks)
+        app.router.add_get('/tasks',self.task_page)
+        app.router.add_get('/tasks/api',self.task_view)
+        app.router.add_post('/v1/attachment-receipts',self.attachment_receipts)
+        app.router.add_post("/v1/tools/{tool_name}", self.call_tool)
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        await web.TCPSite(self._runner, self.host, self.port).start()
+        self._http = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=35),
+            raise_for_status=False,
+        )
+        logger.info("Codex QQ scoped context service listening on %s:%s", self.host, self.port)
+
+    async def stop(self):
+        if self._http and not self._http.closed:
+            await self._http.close()
+        self._http = None
+        if self._runner:
+            await self._runner.cleanup()
+        self._runner = None
+
+    @staticmethod
+    async def health(_request):
+        return web.json_response({"ok": True})
+
+    def _scope(self, request: web.Request) -> dict:
+        value = request.headers.get("Authorization", "")
+        if not value.startswith("Bearer "):
+            raise web.HTTPUnauthorized(text="missing token")
+        scope = self.store.context_token_scope(value[7:].strip())
+        if not scope:
+            raise web.HTTPForbidden(text="expired or invalid token")
+        return scope
+
+    def _umo(self, request: web.Request) -> str:
+        return self._scope(request)['umo']
+
+    async def recent(self, request: web.Request):
+        scope = self._scope(request)
+        try:
+            limit = int(request.query.get("limit", "30"))
+        except ValueError:
+            raise web.HTTPBadRequest(text="invalid limit")
+        rows = self.store.recent_messages(scope['umo'], limit=max(1, min(limit, 100)), max_message_row_id=scope['max_message_row_id'])
+        return web.json_response({"messages": rows}, dumps=self._json_dumps)
+
+    async def message(self, request: web.Request):
+        scope = self._scope(request)
+        result = self.store.message_detail(scope['umo'], request.match_info["message_id"], max_message_row_id=scope['max_message_row_id'])
+        if not result:
+            raise web.HTTPNotFound(text="message not found")
+        return web.json_response(result, dumps=self._json_dumps)
+
+    async def attachment(self, request: web.Request):
+        scope = self._scope(request)
+        item = self.store.attachment_source(scope['umo'], request.match_info["attachment_id"], max_message_row_id=scope['max_message_row_id'])
+        if not item:
+            raise web.HTTPNotFound(text="attachment not found")
+        source = item["source"]
+        kind = source.get("kind")
+        if kind == "url":
+            raw, content_type = await self._fetch_url(str(source.get("url") or ""))
+        elif kind == "path":
+            raw, content_type = self._read_safe_path(str(source.get("path") or ""))
+        else:
+            raise web.HTTPBadRequest(text="attachment source unavailable")
+        filename = item.get("name") or "attachment"
+        headers = {"Content-Disposition": f'attachment; filename="{self._ascii_name(filename)}"'}
+        return web.Response(body=raw, content_type=content_type, headers=headers)
+
+    async def tools(self, request: web.Request):
+        umo = self._umo(request)
+        if not self.tool_lister:
+            raise web.HTTPServiceUnavailable(text="QQ tools unavailable")
+        tools = await self.tool_lister(umo)
+        return web.json_response({"tools": tools}, dumps=self._json_dumps)
+
+    async def tasks(self,request):
+        scope=self._scope(request)
+        state=ConversationState(self.store.path)
+        return web.json_response({'tasks':state.list(scope['umo'],limit=100)},dumps=self._json_dumps)
+
+    async def task_page(self,request):
+        return web.Response(text=TASK_PAGE,content_type='text/html',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+
+    async def task_view(self,request):
+        token=request.headers.get('Authorization','').removeprefix('Bearer ')
+        try:tasks=ConversationState(self.store.path).view_tasks(token)
+        except PermissionError as exc:raise web.HTTPForbidden(text=str(exc))
+        return web.json_response({'tasks':tasks},dumps=self._json_dumps,headers={'Cache-Control':'no-store'})
+
+    async def attachment_receipts(self,request):
+        scope=self._scope(request)
+        data=await request.json()
+        ids=data.get('attachment_ids',[])
+        if not isinstance(ids,list) or not ids or len(ids)>48:raise web.HTTPBadRequest(text='invalid attachment ids')
+        state=ConversationState(self.store.path)
+        for aid in ids:
+            attachment=self.store.attachment_source(scope['umo'],str(aid),max_message_row_id=scope['max_message_row_id'])
+            if not attachment:raise web.HTTPNotFound(text='attachment unavailable in this task scope')
+            item=state.item(attachment['message_row_id'])
+            if item:state.receipt(item['task_id'],'attachment_native',aid,'MCP image content')
+        return web.json_response({'ok':True})
+
+    async def call_tool(self, request: web.Request):
+        umo = self._umo(request)
+        if not self.tool_caller:
+            raise web.HTTPServiceUnavailable(text="QQ tools unavailable")
+        try:
+            payload: Any = await request.json()
+        except Exception as exc:
+            raise web.HTTPBadRequest(text="invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="JSON body must be an object")
+        arguments = payload.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise web.HTTPBadRequest(text="arguments must be an object")
+        try:
+            result = await self.tool_caller(
+                umo,
+                request.match_info["tool_name"],
+                arguments,
+            )
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except PermissionError as exc:
+            raise web.HTTPForbidden(text=str(exc)) from exc
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except RuntimeError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Scoped QQ tool execution failed")
+            raise web.HTTPBadGateway(text="QQ tool execution failed") from exc
+        return web.json_response({"ok": True, "result": result}, dumps=self._json_dumps)
+
+    async def _fetch_url(self, url: str) -> tuple[bytes, str]:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise web.HTTPBadRequest(text="invalid attachment URL")
+        if not self._http:
+            raise web.HTTPServiceUnavailable(text="HTTP client unavailable")
+        try:
+            async with self._http.get(url, allow_redirects=True) as response:
+                if response.status != 200:
+                    raise web.HTTPBadGateway(text=f"attachment upstream HTTP {response.status}")
+                length = response.content_length
+                if length and length > self.max_bytes:
+                    raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes, actual_size=length)
+                try:
+                    raw = await read_stream_limited(response.content, self.max_bytes)
+                except StreamLimitExceeded as exc:
+                    raise web.HTTPRequestEntityTooLarge(
+                        max_size=self.max_bytes,
+                        actual_size=exc.actual_size,
+                    )
+                content_type = (response.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0]
+                return raw, content_type
+        except web.HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("QQ attachment download failed: %s", exc)
+            raise web.HTTPBadGateway(text="attachment download failed")
+
+    def _read_safe_path(self, raw_path: str) -> tuple[bytes, str]:
+        path = Path(raw_path).resolve()
+        allowed = (Path("/tmp").resolve(), Path("/AstrBot/data").resolve())
+        if not any(path == root or root in path.parents for root in allowed):
+            raise web.HTTPForbidden(text="local attachment path denied")
+        try:
+            size = path.stat().st_size
+            if size > self.max_bytes:
+                raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes, actual_size=size)
+            raw = path.read_bytes()
+        except web.HTTPException:
+            raise
+        except OSError:
+            raise web.HTTPNotFound(text="local attachment expired")
+        return raw, mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+    @staticmethod
+    def _ascii_name(value: str) -> str:
+        result = "".join(ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in value)
+        return result[:160] or "attachment"
+
+    @staticmethod
+    def _json_dumps(value):
+        return json.dumps(value, ensure_ascii=False)

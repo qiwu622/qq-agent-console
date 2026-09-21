@@ -1,0 +1,341 @@
+// Regression tests by Codex. Original frontend by Gemini; day/night additions by Codex.
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { createRequire } = require('node:module');
+const localRequire = createRequire(path.join(__dirname, '../package.json'));
+const ts = localRequire('typescript');
+require.extensions['.ts'] = (mod, filename) => mod._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, filename);
+const F = require('../src/mock/fixtures.ts');
+const playwrightPath = process.env.PLAYWRIGHT_MODULE || 'playwright';
+const { chromium } = require(playwrightPath);
+const base = process.env.PANEL_URL || 'http://127.0.0.1:5178';
+const output = path.join(__dirname, 'results');
+fs.mkdirSync(output, { recursive: true });
+const results = [];
+let browser;
+const tabs = ['workbench', 'tasks', 'conversations', 'devices', 'models', 'knowledge', 'system'];
+const clone = x => JSON.parse(JSON.stringify(x));
+
+async function run(name, fn) {
+  if (process.env.QA_FILTER && !new RegExp(process.env.QA_FILTER).test(name)) return;
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(4500);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try { await fn(page, context); assert.deepEqual(errors, [], 'uncaught browser errors'); results.push({ name, passed: true }); }
+  catch (e) { results.push({ name, passed: false, error: e.message }); await page.screenshot({ path: path.join(output, `${name.replace(/[^a-z0-9-]/gi, '-')}-failed.png`), fullPage: true }).catch(() => {}); }
+  finally { await context.close(); }
+  console.log(JSON.stringify(results.at(-1)));
+}
+
+async function liveApi(page, { viewer = false, actionResponse = 'pending', failValidation = false } = {}) {
+  const state = { calls: [], profiles: clone(F.MOCK_PROFILES), providers: clone(F.MOCK_PROVIDERS) };
+  await page.route('**/admin/api/v1/**', async route => {
+    const req = route.request(); const url = new URL(req.url()); const p = url.pathname.replace('/admin/api/v1', '');
+    const body = req.postDataJSON(); state.calls.push({ method: req.method(), path: p, body, headers: req.headers() });
+    const ok = data => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
+    if (p === '/bootstrap') { const boot = clone(F.MOCK_BOOTSTRAP); boot.mode = 'live'; boot.role = viewer ? 'viewer' : 'admin'; if (viewer) Object.keys(boot.capabilities).forEach(k => boot.capabilities[k] = false); return ok(boot); }
+    if (p === '/overview') return ok(F.MOCK_OVERVIEW);
+    if (p === '/tasks') return ok({ items: F.MOCK_TASKS });
+    if (p.match(/^\/tasks\/[^/]+$/)) return ok(F.MOCK_TASKS.find(t => t.id === p.split('/')[2]));
+    if (p.endsWith('/actions')) { if (actionResponse === 'lost') return route.abort('connectionfailed'); return ok({ id: 'test-op-1', status: actionResponse, actionType: body.action, message: 'TEST awaiting receipt', resourceId: p.split('/')[2], createdAt: new Date().toISOString() }); }
+    if (p.startsWith('/operations/')) return ok({ id: 'test-op-1', status: 'unknown', actionType: 'stop', message: 'TEST receipt unknown', createdAt: new Date().toISOString() });
+    if (p === '/conversations') return ok({ items: F.MOCK_CONVERSATIONS });
+    if (p.startsWith('/conversations/')) return ok({ conversation: F.MOCK_CONVERSATIONS.find(c => c.id === p.split('/')[2]), messages: [] });
+    if (p === '/devices') return ok(F.MOCK_DEVICE_STATE);
+    if (p === '/providers' && req.method() === 'GET') return ok({ items: state.providers });
+    if (p === '/providers' && req.method() === 'POST') { const provider = { ...body, id: 'qa-provider', version: 1 }; delete provider.apiKey; state.providers.push(provider); return ok(provider); }
+    if (p.match(/^\/providers\/[^/]+$/) && req.method() === 'PUT') { const provider = { ...state.providers.find(x => x.id === p.split('/')[2]), ...body }; delete provider.apiKey; return ok(provider); }
+    if (p === '/providers/discover') return ok({ source: 'remote', models: [{ id: 'qa-fetched-model', name: 'QA Fetched Model', providerId: body.providerId || 'qa-provider', capabilities: ['tools', 'vision'] }], requestId: 'qa-discovery', observedAt: new Date().toISOString() });
+    if (p === '/harnesses') return ok({ items: F.MOCK_HARNESSES });
+    if (p === '/profiles') return ok({ items: state.profiles });
+    if (p === '/profiles/validate') { if (failValidation) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'UNAVAILABLE', message: 'QA validation unavailable' } }) }); return ok({ compatible: true, warnings: [], fieldErrors: {} }); }
+    if (p.startsWith('/profiles/') && req.method() === 'PUT') { const i = state.profiles.findIndex(x => x.id === p.split('/')[2]); state.profiles[i] = { ...state.profiles[i], ...body, applicationStatus: 'future_only' }; return ok(state.profiles[i]); }
+    if (p === '/behavior/policy') return ok(F.MOCK_BEHAVIOR_POLICY);
+    if (p === '/knowledge') return ok({ items: F.MOCK_KNOWLEDGE });
+    if (p === '/system') return ok(F.MOCK_SYSTEM_INFO);
+    if (p === '/system/diagnostics') return ok({ items: F.MOCK_SYSTEM_DIAGNOSTICS });
+    if (p === '/system/audit-logs') return ok({ items: F.MOCK_AUDIT_LOGS });
+    return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEST_UNKNOWN_ROUTE', message: p } }) });
+  });
+  return state;
+}
+
+(async () => {
+  browser = await chromium.launch({ headless: true });
+  await run('seven-pages-desktop', async page => {
+    await page.goto(base + '/?mode=demo');
+    for (const tab of tabs) {
+      await page.getByTestId('nav-item-' + tab).click();
+      await page.locator('main h2').first().waitFor();
+      assert((await page.locator('main').innerText()).length > 100);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${tab} overflow`);
+      await page.screenshot({ path: path.join(output, `desktop-${tab}.png`), fullPage: true });
+    }
+  });
+  await run('four-images-and-nested-dialog', async page => {
+    await page.goto(base + '/?mode=demo&tab=tasks&taskId=task-20260920-001');
+    const dialog = page.getByRole('dialog'); await dialog.waitFor();
+    assert.equal(await dialog.locator('img').count(), 4);
+    await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] img')].every(x => x.complete && x.naturalWidth > 0));
+    const text = await dialog.innerText(); for (const term of ['运行状态', '执行结果', 'QQ 送达']) assert(text.includes(term));
+    await dialog.locator('img').first().click(); assert.equal(await page.getByRole('dialog').count(), 2);
+    await page.keyboard.press('Escape'); assert.equal(await page.getByRole('dialog').count(), 1);
+    await page.keyboard.press('Escape'); assert.equal(await page.getByRole('dialog').count(), 0);
+    assert(!page.url().includes('taskId'));
+  });
+  await run('navigation-back-and-refresh', async page => {
+    await page.goto(base + '/?mode=demo'); await page.getByTestId('nav-item-models').click(); await page.getByTestId('nav-item-system').click();
+    await page.goBack(); assert(new URL(page.url()).searchParams.get('tab') === 'models');
+    await page.reload(); await page.getByTestId('models-container').waitFor();
+  });
+  await run('modal-keyboard-and-secret', async page => {
+    await page.goto(base + '/?mode=demo&tab=models');
+    const opener = page.getByRole('button', { name: '添加服务商' }); await opener.click();
+    const dialog = page.getByRole('dialog'); const title = dialog.getByLabel('服务商名称', { exact: true });
+    await title.fill(''); await title.pressSequentially('keyboard-test', { delay: 50 });
+    assert.equal(await title.inputValue(), 'keyboard-test', 'normal typing must retain focus');
+    const key = dialog.locator('input[type=password]'); await key.fill('qa-secret-never-persist');
+    const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
+    assert(!storage.includes('qa-secret-never-persist')); assert(!page.url().includes('qa-secret'));
+    await page.keyboard.press('Escape'); assert.equal(await page.getByRole('dialog').count(), 0);
+    assert(await opener.evaluate(el => document.activeElement === el), 'restore original opener focus');
+    await opener.click(); assert.equal(await page.getByRole('dialog').locator('input[type=password]').inputValue(), '');
+  });
+  for (const scenario of ['error-401', 'error-429', 'error-timeout', 'empty']) await run('discovery-' + scenario, async page => {
+    await page.goto(base + '/?mode=demo&tab=models'); await page.getByRole('button', { name: '添加服务商' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel(/API Base URL/).fill('https://' + scenario + '.invalid/v1');
+    await dialog.getByRole('button', { name: /拉取模型|获取可用模型/ }).click();
+    const text = await dialog.innerText();
+    assert(scenario === 'empty' ? /没有|未返回|为空|未检索|0 个/.test(text) : scenario === 'error-timeout' ? /超时/.test(text) : text.includes(scenario.slice(6)));
+    const manual = dialog.getByRole('button', { name: /手动/ }).first(); assert(await manual.isVisible(), 'manual model fallback available after failed/empty discovery');
+  });
+  await run('planned-harness-unavailable', async page => {
+    await page.goto(base + '/?mode=demo&tab=models'); await page.getByRole('button', { name: 'Harness 注册表', exact: true }).click();
+    assert((await page.locator('main').innerText()).includes('DeepSeek'));
+    assert(await page.getByRole('button', { name: /尚未接入.*不可用/ }).isDisabled());
+  });
+  await run('manual-model-save-after-discovery-error', async page => {
+    await page.goto(base + '/?mode=demo&tab=models'); await page.getByRole('button', { name: '添加服务商' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('协议类型', { exact: true }).selectOption('custom');
+    await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+    assert(/未适配|不支持|未实现|不提供/.test(await dialog.innerText()), 'custom protocol discovery must be explicit');
+    await dialog.getByLabel('协议类型', { exact: true }).selectOption('openai_compatible');
+    await dialog.getByLabel(/API Base URL/).fill('https://error-401.invalid/v1');
+    await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+    await dialog.getByRole('button', { name: '手动指定模型 ID', exact: true }).click();
+    await dialog.locator('#provider-manual-model').fill('qa-manual-model'); await dialog.getByRole('button', { name: '确认选用', exact: true }).click();
+    assert((await dialog.innerText()).includes('unverified'));
+    await dialog.locator('#provider-target-profile').selectOption('profile-default-admin'); await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' }); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    assert((await page.locator('main').innerText()).includes('qa-manual-model'));
+  });
+  await run('profile-validation-503-visible', async page => {
+    const state = await liveApi(page, { failValidation: true });
+    await page.goto(base + '/?mode=live&tab=models');
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click(); await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    await page.getByRole('button', { name: /校验并保存/ }).click();
+    await page.getByText('QA validation unavailable', { exact: true }).waitFor();
+    assert.equal(state.calls.filter(c => c.method === 'PUT').length, 0); assert.equal(await page.getByRole('dialog').count(), 1);
+  });
+  await run('live-discover-select-save-profile', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?mode=live&tab=models'); await page.getByRole('button', { name: '添加服务商' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('服务商名称', { exact: true }).fill('QA Provider');
+    await dialog.getByLabel(/API Base URL/).fill('https://api.qa.invalid/v1');
+    await dialog.locator('#provider-website-url').fill('https://www.qa.invalid');
+    await dialog.locator('input[type=password]').fill('qa-test-key-not-real');
+    await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+    await dialog.getByLabel('按模型名称或 ID 实时过滤', { exact: true }).fill('qa-fetched');
+    await dialog.getByText('QA Fetched Model', { exact: true }).click();
+    await dialog.locator('#provider-target-profile').selectOption('profile-default-admin');
+    await dialog.getByRole('button', { name: '保存服务商', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    const discover = state.calls.find(c => c.path === '/providers/discover'); assert.equal(discover.method, 'POST');
+    assert.equal(discover.body.baseUrl, 'https://api.qa.invalid/v1'); assert.equal(discover.body.websiteUrl, 'https://www.qa.invalid');
+    assert.equal(discover.headers['x-csrf-token'], F.MOCK_BOOTSTRAP.csrfToken);
+    const saved = state.calls.find(c => c.method === 'PUT' && c.path === '/profiles/profile-default-admin');
+    assert(saved, 'selected model must reach profile update'); assert.equal(saved.body.modelId, 'qa-fetched-model'); assert.equal(saved.body.providerId, 'qa-provider');
+    assert.equal(state.profiles[0].effectiveSessionModelId, F.MOCK_PROFILES[0].effectiveSessionModelId);
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click(); assert((await page.locator('main').innerText()).includes('qa-fetched-model'));
+    await page.screenshot({ path: path.join(output, 'model-saved-profile.png'), fullPage: true });
+  });
+  await run('harness-switch-saves-default', async page => {
+    const state = await liveApi(page); await page.goto(base + '/?mode=live&tab=models');
+    await page.getByRole('button', { name: 'Harness 注册表', exact: true }).click();
+    await page.getByRole('button', { name: '设为默认执行器', exact: true }).nth(1).click();
+    await page.getByRole('dialog').locator('#migration-target-profile').selectOption('profile-default-admin');
+    await page.getByRole('button', { name: '校验并保存配置', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const update = state.calls.find(c => c.method === 'PUT' && c.path === '/profiles/profile-default-admin');
+    assert(update); assert.equal(update.body.harnessId, 'claude_code');
+    assert.equal(state.profiles[0].effectiveSessionHarnessId, F.MOCK_PROFILES[0].effectiveSessionHarnessId);
+    assert.equal(state.profiles[0].applicationStatus, 'future_only');
+  });
+  await run('stale-discovery-response-discarded', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/providers/discover', async route => {
+      await new Promise(r => setTimeout(r, 600));
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ source: 'remote', models: [{ id: 'STALE-MODEL', name: 'STALE-MODEL', capabilities: [] }], observedAt: new Date().toISOString() }) }).catch(() => {});
+    });
+    await page.goto(base + '/?mode=live&tab=models'); await page.getByRole('button', { name: '添加服务商' }).click();
+    const dialog = page.getByRole('dialog'); await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+    await dialog.getByLabel(/API Base URL/).fill('https://changed.qa.invalid/v1'); await page.waitForTimeout(850);
+    assert(!(await dialog.innerText()).includes('STALE-MODEL'));
+  });
+  await run('live-profile-no-fixture-model-list', async page => {
+    await liveApi(page); await page.goto(base + '/?mode=live&tab=models');
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click(); await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    assert.equal(await page.getByRole('dialog').locator('#profile-model-select').count(), 0, 'undiscovered Live provider cannot receive demo choices');
+  });
+  await run('knowledge-create-conflict-edit-delete', async page => {
+    await page.goto(base + '/?mode=demo&tab=knowledge'); await page.getByRole('button', { name: '新增资料条目', exact: true }).click();
+    await page.getByRole('dialog').locator('#knowledge-title').fill('QA transient note');
+    await page.getByRole('dialog').locator('#knowledge-content').fill('Synthetic local browser test only.');
+    await page.getByRole('button', { name: '保存资料版本', exact: true }).click(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByLabel('搜索知识库', { exact: true }).fill('QA transient note');
+    const row = page.locator('table tbody tr').filter({ hasText: 'QA transient note' }); await row.waitFor();
+    const id = (await row.innerText()).match(/ID:\s*(\S+)/)[1];
+    await row.getByRole('button', { name: '编辑条目 QA transient note', exact: true }).click();
+    await page.locator('#knowledge-title').fill('QA transient note edited'); await page.locator('#knowledge-conflict-simulate').check();
+    await page.getByRole('button', { name: '保存资料版本', exact: true }).click();
+    await page.getByRole('dialog').getByText(/409 版本并发冲突警告/).waitFor();
+    assert((await row.innerText()).includes('QA transient note')); assert(!(await row.innerText()).includes('note edited'));
+    await page.keyboard.press('Escape'); await row.getByRole('button', { name: '编辑条目 QA transient note', exact: true }).click();
+    await page.locator('#knowledge-title').fill('QA transient note edited'); await page.getByRole('button', { name: '保存资料版本', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await row.getByRole('button', { name: '删除条目 QA transient note edited', exact: true }).click();
+    const remove = page.getByRole('button', { name: '彻底执行删除', exact: true }); assert(await remove.isDisabled());
+    await page.locator('#delete-confirm-input').fill('wrong-id'); assert(await remove.isDisabled());
+    await page.locator('#delete-confirm-input').fill(id); await remove.click(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByText('未查询到相关资料条目', { exact: true }).waitFor();
+  });
+  await run('mobile-navigation-and-task-cards', async page => {
+    await page.setViewportSize({ width: 390, height: 844 }); await page.goto(base + '/?mode=demo');
+    await page.getByRole('button', { name: '打开侧边导航菜单', exact: true }).click();
+    const nav = page.getByRole('dialog', { name: '手机端导航抽屉' }); await nav.getByTestId('nav-item-tasks').click();
+    await nav.waitFor({ state: 'hidden' });
+    await page.getByText('task-20260920-001', { exact: true }).filter({ visible: true }).click();
+    await page.getByRole('dialog').waitFor(); assert.equal(await page.getByRole('dialog').locator('img').count(), 4);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  });
+  await run('task-filter-refresh-and-search', async page => {
+    await page.goto(base + '/?mode=demo&tab=tasks');
+    await page.getByLabel('搜索任务', { exact: true }).fill('task-20260920-003');
+    await page.waitForTimeout(100); assert.equal(await page.locator('table tbody tr').count(), 1);
+    await page.reload(); await page.locator('table tbody tr').waitFor();
+    assert.equal(await page.locator('table tbody tr').count(), 1); assert((await page.locator('table tbody tr').innerText()).includes('task-20260920-003'));
+  });
+  await run('live-disconnected-no-demo', async page => {
+    await page.route('**/admin/api/v1/**', route => route.abort('connectionfailed'));
+    await page.goto(base + '/?mode=demo'); await page.getByRole('button', { name: /切换至生产/ }).click();
+    await page.getByRole('button', { name: '登录控制台', exact: true }).waitFor();
+    await page.waitForTimeout(500);
+    const text = await page.locator('body').innerText();
+    assert(!text.includes('管理员 (admin)')); assert(!text.includes('Remote Harness\nActive'));
+    assert(!text.includes('task-20260920-002'));
+    assert(/未连接|无法连接|断开|连接失败|未连通/.test(text));
+  });
+  await run('viewer-cannot-mutate', async page => {
+    const state = await liveApi(page, { viewer: true });
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByRole('button', { name: /续订租约/ }).waitFor();
+    assert(await page.getByRole('button', { name: /续订租约/ }).isDisabled());
+    await page.getByTestId('nav-item-conversations').click(); await page.getByRole('button', { name: '发送消息' }).waitFor();
+    assert(await page.getByRole('button', { name: '发送消息' }).isDisabled());
+    const stop = page.getByRole('button', { name: '提前结束观察' }); if (await stop.count()) assert(await stop.isDisabled());
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  await run('optional-live-controls-disabled-until-integrated', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByRole('button', { name: /续订租约/ }).waitFor(); assert(await page.getByRole('button', { name: /续订租约/ }).isDisabled());
+    await page.getByTestId('nav-item-conversations').click(); await page.getByRole('button', { name: '发送消息' }).waitFor();
+    assert(await page.getByRole('button', { name: '发送消息' }).isDisabled());
+    const stop = page.getByRole('button', { name: '提前结束观察' }); if (await stop.count()) assert(await stop.isDisabled());
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  for (const outcome of ['pending', 'lost']) await run('operation-' + outcome + '-no-repeat', async page => {
+    const state = await liveApi(page, { actionResponse: outcome });
+    await page.goto(base + '/?mode=live&tab=tasks&taskId=task-20260920-003');
+    const stop = page.getByRole('button', { name: /终止任务/ }); await stop.waitFor(); await stop.click();
+    await page.waitForTimeout(1800);
+    assert(await stop.isDisabled(), 'unknown receipt must keep mutation disabled');
+    const posts = state.calls.filter(c => c.path.endsWith('/actions'));
+    assert.equal(posts.length, 1); assert(posts[0].body.requestId);
+    assert(!String(posts[0].body.turnId || '').startsWith('msg-'), 'QQ message ID is not a harness turn ID');
+    await page.keyboard.press('Escape'); await page.getByTestId('nav-item-system').click(); await page.getByTestId('nav-item-tasks').click();
+    await page.getByText('task-20260920-003', { exact: true }).filter({ visible: true }).first().click();
+    assert(await page.getByRole('button', { name: /终止任务/ }).isDisabled(), 'uncertainty survives navigation');
+    assert.equal(state.calls.filter(c => c.path.endsWith('/actions')).length, 1);
+  });
+  await run('mobile-pages-fit', async page => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const tab of tabs) {
+      await page.goto(base + '/?mode=demo&tab=' + tab); await page.locator('main h2').first().waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${tab} overflow`);
+      await page.screenshot({ path: path.join(output, `mobile-${tab}.png`), fullPage: true });
+    }
+  });
+  await run('theme-default-and-persistence', async (page, context) => {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.goto(base + '/?mode=demo&tab=models');
+    const toggle = page.getByTestId('theme-toggle');
+    await toggle.waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('header')).backgroundColor === 'rgb(255, 255, 255)');
+    assert.equal(await page.locator('header').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 255, 255)');
+    assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).colorScheme), 'light');
+    await toggle.focus(); await page.keyboard.press('Enter');
+    await page.getByRole('button', { name: '切换到日间模式', exact: true }).waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+    assert.equal(new URL(page.url()).searchParams.get('tab'), 'models');
+    await page.reload();
+    await page.getByRole('button', { name: '切换到日间模式', exact: true }).waitFor();
+    assert.equal(await page.locator('header').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(11, 17, 30)');
+    const other = await context.newPage(); await other.goto(base + '/?mode=demo');
+    await other.getByRole('button', { name: '切换到日间模式', exact: true }).click();
+    await page.getByRole('button', { name: '切换到夜间模式', exact: true }).waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    await other.close();
+  });
+  await run('theme-storage-unavailable', async page => {
+    await page.addInitScript(() => {
+      Storage.prototype.getItem = () => { throw new DOMException('Storage disabled', 'SecurityError'); };
+      Storage.prototype.setItem = () => { throw new DOMException('Storage disabled', 'SecurityError'); };
+    });
+    await page.goto(base + '/?mode=demo'); await page.getByTestId('theme-toggle').waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+    await page.getByTestId('theme-toggle').click();
+    await page.getByRole('button', { name: '切换到日间模式', exact: true }).waitFor();
+    await page.reload(); await page.getByTestId('theme-toggle').waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  });
+  await run('theme-invalid-preference', async page => {
+    await page.addInitScript(() => localStorage.setItem('qq-agent-theme', 'invalid'));
+    await page.goto(base + '/?mode=demo'); await page.getByTestId('theme-toggle').waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+  });
+  await run('theme-seven-pages-desktop-mobile', async page => {
+    for (const theme of ['light', 'dark']) {
+      await page.goto(base + '/?mode=demo'); await page.getByTestId('theme-toggle').waitFor();
+      if (await page.locator('html').getAttribute('data-theme') !== theme) await page.getByTestId('theme-toggle').click();
+      for (const [label, width, height] of [['desktop',1440,1000], ['mobile',390,844]]) {
+        await page.setViewportSize({ width, height });
+        for (const tab of tabs) {
+          await page.goto(base + '/?mode=demo&tab=' + tab); await page.locator('main h2').first().waitFor();
+          assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${theme} ${tab} ${width}px overflow`);
+          await page.screenshot({ path: path.join(output, `${theme}-${label}-${tab}.png`), fullPage: true });
+        }
+      }
+    }
+  });
+  fs.writeFileSync(path.join(output, 'regression.json'), JSON.stringify({ testedAt: new Date().toISOString(), base, results }, null, 2));
+  await browser.close();
+  process.exitCode = results.some(x => !x.passed) ? 1 : 0;
+})().catch(e => { console.error(e); process.exitCode = 1; browser?.close(); });

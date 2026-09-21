@@ -1,0 +1,20 @@
+[Unit]
+Description=QQ Codex PC worker SSH tunnels
+After=network-online.target qq-pc-route-mtu.service
+Wants=network-online.target
+Requires=qq-pc-route-mtu.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+User=yangding
+Group=yangding
+Environment=HOME=/home/yangding
+ExecStart=/usr/local/libexec/qq-pc-tunnel-supervisor.sh
+TimeoutStartSec=300
+TimeoutStopSec=20
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=qq-pc-worker.target

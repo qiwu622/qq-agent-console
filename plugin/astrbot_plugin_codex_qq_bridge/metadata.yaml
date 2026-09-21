@@ -1,0 +1,6 @@
+name: astrbot_plugin_codex_qq_bridge
+display_name: Codex QQ Bridge
+desc: 将 QQ 群聊和私聊安全桥接到独立 Codex 会话
+version: v1.0.0
+author: qiwu
+repo: local

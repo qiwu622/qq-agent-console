@@ -1,0 +1,134 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* White surfaces by default; retain the original cyberpunk palette at night. */
+  :root {
+    color-scheme: light;
+    --console-50: 15 23 42;
+    --console-100: 30 41 59;
+    --console-200: 51 65 85;
+    --console-300: 66 83 107;
+    --console-400: 82 99 123;
+    --console-500: 100 116 139;
+    --console-600: 160 174 192;
+    --console-700: 208 218 231;
+    --console-750: 229 235 243;
+    --console-800: 237 242 247;
+    --console-850: 248 250 252;
+    --console-900: 255 255 255;
+    --console-950: 248 250 252;
+    --content-strong: 15 23 42;
+    --accent: 3 105 161;
+    --accent-hover: 7 89 133;
+    --amber-100: 120 53 15;
+    --amber-200: 146 64 14;
+    --amber-300: 180 83 9;
+    --amber-400: 180 83 9;
+    --amber-500: 217 119 6;
+    --amber-700: 252 211 77;
+    --amber-800: 253 230 138;
+    --amber-900: 254 243 199;
+    --amber-950: 255 251 235;
+    --emerald-100: 6 78 59;
+    --emerald-200: 6 95 70;
+    --emerald-300: 4 120 87;
+    --emerald-400: 4 120 87;
+    --emerald-500: 5 150 105;
+    --emerald-700: 110 231 183;
+    --emerald-800: 167 243 208;
+    --emerald-900: 209 250 229;
+    --emerald-950: 236 253 245;
+    --rose-100: 136 19 55;
+    --rose-200: 159 18 57;
+    --rose-300: 190 18 60;
+    --rose-400: 190 18 60;
+    --rose-500: 225 29 72;
+    --rose-700: 253 164 175;
+    --rose-800: 254 205 211;
+    --rose-900: 255 228 230;
+    --rose-950: 255 241 242;
+    --sky-100: 12 74 110;
+    --sky-200: 7 89 133;
+    --sky-300: 3 105 161;
+    --sky-400: 3 105 161;
+    --sky-500: 2 132 199;
+    --sky-700: 125 211 252;
+    --sky-800: 186 230 253;
+    --sky-900: 224 242 254;
+    --sky-950: 240 249 255;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --console-50: 244 247 251;
+    --console-100: 229 236 246;
+    --console-200: 203 215 232;
+    --console-300: 156 178 209;
+    --console-400: 115 140 176;
+    --console-500: 76 101 139;
+    --console-600: 51 71 104;
+    --console-700: 35 50 77;
+    --console-750: 28 41 63;
+    --console-800: 22 32 50;
+    --console-850: 16 24 39;
+    --console-900: 11 17 30;
+    --console-950: 7 10 17;
+    --content-strong: 255 255 255;
+    --accent: 14 165 233;
+    --accent-hover: 2 132 199;
+    --amber-100: 254 243 199;
+    --amber-200: 253 230 138;
+    --amber-300: 252 211 77;
+    --amber-400: 251 191 36;
+    --amber-500: 245 158 11;
+    --amber-700: 180 83 9;
+    --amber-800: 146 64 14;
+    --amber-900: 120 53 15;
+    --amber-950: 69 26 3;
+    --emerald-100: 209 250 229;
+    --emerald-200: 167 243 208;
+    --emerald-300: 110 231 183;
+    --emerald-400: 52 211 153;
+    --emerald-500: 16 185 129;
+    --emerald-700: 4 120 87;
+    --emerald-800: 6 95 70;
+    --emerald-900: 6 78 59;
+    --emerald-950: 2 44 34;
+    --rose-100: 255 228 230;
+    --rose-200: 254 205 211;
+    --rose-300: 253 164 175;
+    --rose-400: 251 113 133;
+    --rose-500: 244 63 94;
+    --rose-700: 190 18 60;
+    --rose-800: 159 18 57;
+    --rose-900: 136 19 55;
+    --rose-950: 76 5 25;
+    --sky-100: 224 242 254;
+    --sky-200: 186 230 253;
+    --sky-300: 125 211 252;
+    --sky-400: 56 189 248;
+    --sky-500: 14 165 233;
+    --sky-700: 3 105 161;
+    --sky-800: 7 89 133;
+    --sky-900: 12 74 110;
+    --sky-950: 8 47 73;
+  }
+
+  body {
+    background-color: rgb(var(--console-950));
+    color: rgb(var(--console-100));
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: rgb(var(--console-900)); }
+  ::-webkit-scrollbar-thumb { background: rgb(var(--console-700)); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgb(var(--console-600)); }
+  *:focus-visible { outline: 2px solid rgb(var(--accent)); outline-offset: 2px; }
+}
+
+@layer utilities {
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+}

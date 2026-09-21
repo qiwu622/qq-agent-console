@@ -1,0 +1,7 @@
+[Unit]
+Description=QQ Codex elastic PC worker
+Wants=qq-pc-tunnel.service hapi-runner-qq-pc.service hapi-runner-pc-admin.service
+After=qq-pc-tunnel.service hapi-runner-qq-pc.service hapi-runner-pc-admin.service
+
+[Install]
+WantedBy=multi-user.target

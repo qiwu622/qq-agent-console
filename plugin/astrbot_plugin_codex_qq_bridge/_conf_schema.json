@@ -1,0 +1,233 @@
+{
+  "enabled": {
+    "description": "启用 QQ → Codex 默认桥接",
+    "type": "bool",
+    "default": true
+  },
+  "hapi_endpoint": {
+    "description": "HAPI 服务地址",
+    "type": "string",
+    "default": "http://172.21.0.1:3006"
+  },
+  "access_token": {
+    "description": "HAPI Access Token",
+    "type": "string",
+    "default": ""
+  },
+  "proxy_url": {
+    "description": "HAPI 代理地址（通常留空）",
+    "type": "string",
+    "default": ""
+  },
+  "public_hapi_endpoint": {
+    "description": "独立公共 HAPI Hub 地址",
+    "type": "string",
+    "default": "http://172.21.0.1:3007"
+  },
+  "public_access_token": {
+    "description": "独立公共 HAPI Hub Token",
+    "type": "string",
+    "default": ""
+  },
+  "server_admin_qq": {
+    "description": "唯一可进入服务器模式的 QQ",
+    "type": "string",
+    "default": "3498083910"
+  },
+  "pc_machine_name": {
+    "description": "电脑在线时优先使用的公共隔离 HAPI runner 名称",
+    "type": "string",
+    "default": "qq-pc"
+  },
+  "public_machine_name": {
+    "description": "电脑离线时兜底的服务器公共隔离 HAPI runner 名称",
+    "type": "string",
+    "default": "qq-public"
+  },
+  "admin_machine_name": {
+    "description": "服务器管理 HAPI runner 名称",
+    "type": "string",
+    "default": "server-admin"
+  },
+  "pc_admin_machine_name": {
+    "description": "电脑管理员 HAPI runner 名称",
+    "type": "string",
+    "default": "pc-admin"
+  },
+  "desktop_codex_endpoint": {
+    "description": "Windows Codex 桌面桥接的服务器内网地址",
+    "type": "string",
+    "default": "http://172.21.0.1:36201"
+  },
+  "desktop_codex_token": {
+    "description": "Windows Codex 桌面桥接认证令牌（保密）",
+    "type": "string",
+    "default": ""
+  },
+  "desktop_codex_timeout": {
+    "description": "桌面任务控制请求超时秒数",
+    "type": "int",
+    "default": 60
+  },
+  "desktop_codex_monitor_interval": {
+    "description": "桌面 Codex 任务状态和审批轮询间隔秒数",
+    "type": "int",
+    "default": 2
+  },
+  "desktop_codex_monitor_timeout": {
+    "description": "单个桌面 Codex turn 最长监控秒数",
+    "type": "int",
+    "default": 43200
+  },
+  "desktop_codex_monitor_keep_awake": {
+    "description": "监控桌面 Codex 时自动保持电脑亮屏和唤醒，监控结束后恢复系统原有策略",
+    "type": "bool",
+    "default": true
+  },
+  "admin_projects": {
+    "description": "旧版项目快捷菜单（仅兼容保留，不作为 pc-admin 白名单）",
+    "type": "string",
+    "default": "[{\"id\":\"qq-codex-deploy\",\"name\":\"QQ机器人桥接\",\"path\":\"/mnt/d/友情/Desktop/gpt/qq-codex-deploy\",\"machine\":\"pc-admin\",\"aliases\":[\"机器人\",\"bridge\"]}]"
+  },
+  "admin_workspace": {
+    "description": "管理员服务器会话工作目录",
+    "type": "string",
+    "default": "/root/codex-qq-workspace/admin-3498083910"
+  },
+  "workspace_broker_endpoint": {
+    "description": "隔离工作区代理地址",
+    "type": "string",
+    "default": "http://172.21.0.1:6191"
+  },
+  "workspace_broker_token": {
+    "description": "隔离工作区代理令牌",
+    "type": "string",
+    "default": ""
+  },
+  "context_listen_host": {
+    "description": "受控 QQ 上下文服务监听地址",
+    "type": "string",
+    "default": "0.0.0.0"
+  },
+  "context_listen_port": {
+    "description": "受控 QQ 上下文服务端口",
+    "type": "int",
+    "default": 6190
+  },
+  "context_public_endpoint": {
+    "description": "HAPI runner 访问 QQ 上下文服务的统一回环地址",
+    "type": "string",
+    "default": "http://127.0.0.1:36190"
+  },
+  "recent_message_count": {
+    "description": "每次自动带入的当前窗口最近消息数",
+    "type": "int",
+    "default": 30
+  },
+  "response_timeout": {
+    "description": "连续无有效执行进展的秒数；过程文字不能代替最终结果",
+    "type": "int",
+    "default": 300
+  },
+  "upstream_concurrency": {
+    "description": "旧版本兼容项；当前管理员与公共任务各一个执行槽，总上限两个",
+    "type": "int",
+    "default": 1,
+    "hint": "限流接口建议保持为 1；临时失败仅在尚未执行工具或输出答复时退避重试"
+  },
+  "group_live_inbox": {
+    "description": "群聊启用多人插入式对话，按原消息引用并支持先短答；不发送排队通知",
+    "type": "bool",
+    "default": true
+  },
+  "queue_window_limit": {
+    "description": "每个窗口正在处理和排队的请求总上限",
+    "type": "int",
+    "default": 9
+  },
+  "queue_sender_limit": {
+    "description": "同一群每位用户正在处理和排队的请求总上限",
+    "type": "int",
+    "default": 2
+  },
+  "queue_total_limit": {
+    "description": "所有普通窗口正在处理和排队的请求总上限",
+    "type": "int",
+    "default": 32
+  },
+  "queue_wait_timeout": {
+    "description": "仅旧版 FIFO 路径使用；持久收件箱已接收的请求不按此时限丢弃",
+    "type": "int",
+    "default": 120
+  },
+  "public_turn_timeout": {
+    "description": "旧版本兼容项；当前由 task_execution_timeout 统一管理",
+    "type": "int",
+    "default": 240
+  },
+  "model": {
+    "description": "Codex 默认模型",
+    "type": "string",
+    "default": "gpt-5.6-sol",
+    "options": [
+      "gpt-5.6-sol",
+      "gpt-5.6-terra",
+      "gpt-5.6-luna"
+    ]
+  },
+  "reasoning_effort": {
+    "description": "Codex 推理强度",
+    "type": "string",
+    "default": "max",
+    "options": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+    ]
+  },
+  "auto_approve_public": {
+    "description": "隔离 runner 自动批准非问答权限请求",
+    "type": "bool",
+    "default": true,
+    "hint": "只适用于受 systemd 和 Unix 用户双重限制的 qq-pc/qq-public runner"
+  },
+  "auto_approve_admin": {
+    "description": "管理员私聊自动批准 Codex 工具权限，不再等待 yes",
+    "type": "bool",
+    "default": true,
+    "hint": "仅适用于 QQ 3498083910 的私聊电脑/服务器管理会话"
+  },
+  "max_file_mb": {
+    "description": "单个收发附件大小上限（最大 10 MiB）",
+    "type": "int",
+    "default": 10
+  },
+  "private_live_inbox": {
+    "description": "私聊使用持久收件箱接收连续图片、补充和继续，不因排队过期丢弃",
+    "type": "bool",
+    "default": true
+  },
+  "task_dashboard_url": {
+    "description": "只读任务页面地址；发送任务面板时生成15分钟有效的只读链接",
+    "type": "string",
+    "default": ""
+  },
+  "task_execution_timeout": {
+    "description": "单次执行总上限（秒）；到期保留进度并暂停，最多1800秒",
+    "type": "int",
+    "default": 1800
+  },
+  "context_server_endpoint": {
+    "description": "服务器沙箱的受限 QQ 工具 Unix Socket",
+    "type": "string",
+    "default": "unix:///run/qq-context/context.sock"
+  },
+  "context_pc_endpoint": {
+    "description": "电脑执行器的认证 QQ 工具桥接入口",
+    "type": "string",
+    "default": "http://127.0.0.1:36190"
+  }
+}

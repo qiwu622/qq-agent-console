@@ -1,0 +1,13 @@
+[Unit]
+Description=Internal Docker socket for the QQ Codex desktop bridge
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Socket]
+ListenStream=172.21.0.1:36201
+NoDelay=true
+FreeBind=true
+
+[Install]
+WantedBy=sockets.target

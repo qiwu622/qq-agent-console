@@ -1,0 +1,22 @@
+[Unit]
+Description=HAPI Runner for Codex server administration
+After=network-online.target hapi-hub.service
+Wants=network-online.target
+Requires=hapi-hub.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/codex-qq-workspace
+Environment=HOME=/root
+Environment=PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
+Environment=HAPI_API_URL=http://172.21.0.1:3006
+Environment=HAPI_HOSTNAME=server-admin
+Environment=HAPI_RUNNER_SUPERVISED=1
+ExecStart=/usr/local/bin/hapi runner start-sync
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
