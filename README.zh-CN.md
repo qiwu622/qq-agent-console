@@ -1,0 +1,220 @@
+# QQ Agent Console
+
+**在 QQ 中交给 Agent 任务，在一个面板里管理对话、模型与执行过程。**
+
+[English](README.md) · **简体中文**
+
+QQ Agent Console 将 QQ 群聊、私聊接入 Agent 执行环境，并提供一个用于查看任务、配置模型和管理运行状态的 Web 控制台。项目包含 AstrBot 桥接插件、持久化任务账本、管理 API 和 React 前端。
+
+你可以在 QQ 中发起请求，在执行过程中补充图片或指令，再到面板查看任务进度和结果。**模型服务商、模型和 Harness（Agent 执行器）分别配置**，目前已接入 **Codex、Claude Code 和 DeepSeek Harness（DSH）**。
+
+> **当前定位：** 已有部署与验收工具的自托管集成项目。前端可独立预览；接入真实机器人需要 AstrBot 和对应执行服务。仓库中的服务器脚本含现有部署的路径和配置假设，尚不是通用的一键安装包。
+
+[本地预览](#本地预览) · [主要功能](#主要功能) · [执行器支持情况](#执行器支持情况) · [部署接入](#部署接入) · [测试与验收](#测试与验收)
+
+## 主要功能
+
+### 执行过程中，也能继续对话
+
+- **消息先保存，再执行：** 收件箱持久化保存消息和附件，群聊可以在已有任务执行时继续提交请求。
+- **多人请求保持归属：** 任务、图片、权限和答复绑定发送人及原始消息，支持分别引用回复。
+- **主动等待补充：** Agent 可通过 `qq_watch_followups` 监听同一发送人的后续消息，包括不再 @ 机器人的补图。默认最多五分钟、十二条，并可补收监听开启前已经到达的后续消息。
+- **管理员与公共任务分开调度：** 两类任务各有一个执行槽，群聊长任务不会占用管理员执行槽。
+- **明确区分进度和完成：** 过程回复、等待补充、受阻和最终结果分别记录；发出一句文字或连接断开，都不会单独作为任务完成的依据。
+
+### 日常管理集中在一个面板
+
+界面默认使用**白色日间模式**，可切换为**赛博朋克夜间模式**。
+
+| 页面 | 可以查看或管理的内容 |
+|---|---|
+| 工作台 | 正在执行的任务、待处理事项、组件健康状态 |
+| 任务 | 任务状态、进度、结果、附件及当前可用的任务操作 |
+| 会话 | 群聊与私聊记录，以及关联任务 |
+| 设备与执行器 | 执行节点及其连接状态 |
+| 模型与行为 | 服务商连接、模型列表、管理员与公共任务的执行配置 |
+| 记忆与资料 | 已保存的信息、作用范围及编辑入口 |
+| 系统 | 诊断信息、集成状态和管理操作审计 |
+
+### 服务商、模型、执行器分别选择
+
+| 概念 | 负责配置什么 |
+|---|---|
+| **服务商 Provider** | 网站地址、API 地址、接口协议和凭据 |
+| **模型 Model** | 从服务商拉取或手动填写的模型 ID |
+| **执行器 Harness** | 负责组织执行轮次、调用工具的 Agent 运行程序 |
+| **执行配置 Profile** | 为管理员或公共任务选择服务商、模型、执行器及推理等级 |
+
+在「模型与行为」中添加服务商，测试连接并拉取模型列表，再选择模型 ID，或手动填写模型 ID，最后保存兼容的执行配置。**网站地址用于说明服务商；模型发现连接的是 API，不是抓取网站页面。**
+
+模型发现支持 OpenAI 兼容、Anthropic 和 Gemini 的模型列表接口；自定义协议需要手填模型 ID。能够拉取模型列表，并不等于所有执行器都能使用该服务商。保存配置时会校验适配器限制；配置变更在**下一轮任务**生效，运行中的任务继续使用启动时的配置。
+
+## 系统结构
+
+```mermaid
+flowchart LR
+    QQ[QQ 群聊与私聊] --> Bot[AstrBot 桥接插件]
+    Bot <--> Ledger[(收件箱、任务与回执)]
+    UI[Web 管理面板] --> API[管理 API]
+    API --> Ledger
+    API --> Profiles[服务商与执行配置]
+    Profiles --> Bot
+    Bot --> HAPI[HAPI / Codex]
+    Bot --> Native[原生执行服务]
+    Native --> Claude[Claude Code]
+    Native --> DSH[DeepSeek Harness]
+    HAPI <--> Tools[按任务授权的 QQ 工具]
+    Claude <--> Tools
+    DSH <--> Tools
+    Tools --> Bot
+    Tools -. 经授权的桌面操作 .-> PC[可选 Windows / WSL 桥接]
+```
+
+QQ 机器人与面板读取同一份任务账本。执行器结束、任务完成和 QQ 消息送达分别确认；中断的外部操作不会自动重放。
+
+原生执行器以动态系统用户运行，使用独立临时目录，通过绑定当前任务的凭据访问 QQ 工具。已保存的服务商密钥不会回传浏览器。可选的桌面能力使用独立认证桥接，并继续受管理员权限约束。
+
+## 执行器支持情况
+
+下表对应当前适配器及 **2026-09-21** 的验收记录，不代表所有上游模型都具备相同能力。
+
+| 执行器 | 服务商要求 | 已验证内容 | 当前边界 |
+|---|---|---|---|
+| **Codex** | 已连接 HAPI/Codex 节点所配置的服务商 | 原有 QQ 执行链；部署后的模型与推理等级确认 | 在面板新增服务商，不会自动修改节点的上游连接 |
+| **Claude Code** | Anthropic 兼容 API | 使用 `glm-5.3-flash` 验证私聊、四人交错插入、四张独立图片 | 图片能力须按实际服务商与模型组合单独验证并启用 |
+| **DeepSeek Harness** | 兼容 DeepSeek 的 Chat Completions API，包含其推理字段 | 使用 `deepseek-v4-pro` 验证私聊和四人交错插入 | 当前测试链路不支持图片，该链路未启用图片处理 |
+
+原生适配验收使用 Claude Code **2.1.161** 和 DSH **0.1.0-rc.8**。DSH 的依赖版本已保存在 [runtime 锁文件](infra/native_harness/runtime/package-lock.json)中。
+
+原生 Claude Code、DSH 工作进程目前开放对话和经授权的 QQ 工具，未开放直接操作宿主机 Shell、文件系统，也未开放工作进程临时目录文件的直接导出。切换执行器不会迁移原生 CLI 会话；上下文延续依赖 QQ 任务与对话记录。本版本未实现电脑电源控制。
+
+具体配置见[原生执行服务说明](infra/native_harness/README.md)，测试范围见[验收记录](docs/native-harness-acceptance.md)。
+
+## 本地预览
+
+**需要：** Node.js 22+ 和 npm。仅查看前端不需要 QQ 凭据，也不需要启动机器人。
+
+在仓库根目录执行：
+
+```sh
+cd web/admin
+npm ci
+npm run dev -- --host 127.0.0.1
+```
+
+打开 **[http://127.0.0.1:5173/?mode=demo](http://127.0.0.1:5173/?mode=demo)**。如果端口已被占用，以 Vite 输出的端口为准。
+
+`?mode=demo` 会明确启用演示数据，不会连接你的 QQ 账号。不带该参数时，面板调用真实 API；接口故障不会让页面悄悄切换成演示结果。
+
+在 `web/admin` 执行 `npm run build` 可构建生产前端，产物位于 `web/admin/dist/`。静态资源使用相对路径，可部署到 `/` 或 `/qq-admin/` 等子路径。
+
+## 部署接入
+
+### 1. 准备机器人和执行环境
+
+完整接入需要：
+
+- Python **3.12+**、Node.js **22+**，以及已经正常连接 QQ/OneBot 的 AstrBot。
+- [QQ 桥接插件](plugin/astrbot_plugin_codex_qq_bridge/)，以及仓库内的 [HAPI 连接器分支](reference/astrbot_plugin_hapi_connector/)。
+- 为 Codex 路由配置分别用于管理员和公共任务的 HAPI 执行环境。
+- 原生 Claude Code、DSH 执行服务使用 Linux **systemd**，需支持 `DynamicUser` 与 `LoadCredential`。
+- 用于管理面板的 HTTPS 反向代理；仅在需要桌面接入时配置 Windows/WSL。
+
+在 AstrBot 中依据[插件配置结构](plugin/astrbot_plugin_codex_qq_bridge/_conf_schema.json)设置桥接。请替换现有部署遗留的管理员 QQ、目录、节点名称和接口地址。只有配置的管理员在**私聊窗口**中才能进入管理员执行通道，群聊始终使用公共权限。
+
+额外的 QQ 平台工具由单独安装的 QQ Tools 插件提供，仓库不包含该插件源码，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
+
+### 2. 配置管理 API
+
+使用独立 Python 环境，在仓库根目录安装依赖：
+
+```sh
+python -m pip install -r requirements-dev.txt
+```
+
+通过 `QQ_PANEL_CONFIG` 指定一个仅供服务读取的 JSON 配置文件，按实际 AstrBot 安装位置修改以下示例：
+
+```json
+{
+  "stateDir": "/var/lib/astrbot/plugin_data/astrbot_plugin_codex_qq_bridge/admin-panel",
+  "bridgeDb": "/var/lib/astrbot/plugin_data/astrbot_plugin_codex_qq_bridge/bridge.db",
+  "bridgeConfig": "/var/lib/astrbot/config/astrbot_plugin_codex_qq_bridge_config.json",
+  "origin": "https://console.example.com",
+  "authUrl": "http://127.0.0.1:6185/api/auth/login",
+  "nativeProviderId": "production-codex",
+  "nativeHarnesses": [],
+  "runtimeEnabled": true,
+  "port": 6193
+}
+```
+
+`bridgeDb` 必须指向机器人真实使用的任务账本。`stateDir` 保持为示例中的同级 `admin-panel` 目录，机器人会从这里读取执行配置。`origin` 填写前端实际访问的协议、域名和端口，不带页面路径。容器内的回环地址指向容器自身，请据此调整内部接口地址。
+
+首次接入时，使用 [`initialize(config, codex_home=...)`](infra/admin_panel/bootstrap.py)，传入目标节点的 Codex 配置目录，导入已有服务商并创建管理员、公共任务两份配置，然后保存函数返回的配置。它会把本机凭据导入加密存储，不打印凭据；**这是 Python 初始化函数，不是直接执行模块就会生效的命令行安装器。**
+
+以 Linux 为例，在仓库根目录启动 API：
+
+```sh
+export QQ_PANEL_CONFIG=/etc/qq-agent-admin/config.json
+python -m infra.admin_panel.app
+```
+
+默认监听 `127.0.0.1:6193`。通过反向代理，在**同一个 HTTPS 源站**提供前端静态文件和 **`/admin/api/v1`**。面板复用 AstrBot 管理员身份认证，并签发独立会话、校验 CSRF。当前 Vite 配置没有开发 API 代理；独立预览使用演示模式，前后端联调需要配置同源代理。
+
+### 3. 启用其他执行器
+
+按照[原生执行服务说明](infra/native_harness/README.md)安装 CLI，配置带认证的执行服务、任务授权 Unix Socket 和机器人连接。先完成隔离验收，再将执行器加入 `nativeHarnesses`，或启用某个模型的图片能力。
+
+[`deploy_native_harness.py`](scripts/deploy_native_harness.py)记录了现有部署的备份、空闲检查、验收门槛和回滚流程。换服务器使用前需要调整路径，它不是新服务器的自动安装器。
+
+## 测试与验收
+
+在仓库根目录执行 Python 回归检查：
+
+```sh
+python -m pip install -r requirements-dev.txt
+python scripts/check.py
+```
+
+在 `web/admin` 中检查前端：
+
+```sh
+npm ci
+npm run typecheck
+npm run build
+```
+
+浏览器回归脚本为 [`panel-regression.cjs`](web/admin/qa/panel-regression.cjs)。在测试环境安装 Playwright 并启动前端后，将 `PANEL_URL` 指向测试页面；如需使用其他目录安装的 Playwright，再设置 `PLAYWRIGHT_MODULE`，通过 Node 运行该脚本。
+
+已有[验收记录](docs/native-harness-acceptance.md)覆盖 **33 个通过的 Python 测试文件**、**20 人 / 50 条消息交错模拟**，以及真实 Claude Code、DSH 经 QQ 处理流程执行的测试。集成测试使用的是**记录发送内容的模拟 QQ 发送端**，没有向真实用户发消息；因此，真实模型与工具调用已验证，不把它表述为真实 QQ 投递验证。
+
+## 目录结构
+
+```text
+plugin/astrbot_plugin_codex_qq_bridge/     QQ 消息路由、收件箱、任务与授权工具
+infra/admin_panel/                       管理 API、凭据加密存储与执行配置
+infra/native_harness/                    隔离的 Claude Code / DSH 执行服务
+web/admin/                               React + TypeScript + Vite 管理面板
+deploy/qq-pc-worker/                      可选 Windows / WSL 桌面接入
+reference/astrbot_plugin_hapi_connector/  HAPI 连接器分支
+tests/                                  Python 回归测试
+scripts/                                源码导出、部署与验收工具
+docs/                                   架构决策与验收记录
+```
+
+## 常见问题
+
+| 现象 | 检查方向 |
+|---|---|
+| 本地预览要求登录或提示 API 错误 | 只看前端时使用 `?mode=demo`；真实模式检查同源 API 代理 |
+| 已安装执行器，但面板仍显示不可用 | 检查执行服务连接和启用状态；仅找到 CLI 文件不足以证明适配已接通 |
+| 拉取模型列表失败 | 检查 API 地址、协议、凭据及模型列表接口；服务商不提供该接口时可手填模型 ID |
+| 保存配置后，正在运行的任务没有改变 | 新配置从下一轮生效；可检查配置的实际运行状态 |
+| 图片任务一直未完成 | 检查具体服务商、模型组合的图片能力，以及每张附件的读取回执 |
+| 重启后任务变成受阻 | 先核对已记录结果和工具回执，再继续任务；中断的外部操作不会自动重放 |
+
+## 凭据与许可证
+
+聊天记录、数据库、API Key、SSH 私钥、`auth.json`、`vault.key` 和运行时连接文件不应提交到 Git。服务商凭据加密保存；加密密钥需要与数据库分开保护和备份。管理面板通过 HTTPS 提供服务，内部工具接口和执行服务保持私网访问。
+
+仓库内 HAPI 连接器分支保留 **AGPL-3.0** 许可证。QQ Tools、Claude Code 和 DSH 是分别安装的依赖，适用各自的条款。本仓库尚未为自有代码指定新的许可证，分发前请阅读 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
