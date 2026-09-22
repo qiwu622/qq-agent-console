@@ -29,6 +29,7 @@ for name in ('check.py','export_github.py','package_native_harness.py','prepare_
 sources.append(root/'web/admin/qa/panel-regression.cjs')
 sources.extend((root/'docs/adr').glob('*.md'))
 sources.append(root/'docs/native-harness-acceptance.md')
+sources.append(root/'docs/timetables.md')
 sources.append(root/'CONTEXT.md')
 sources.append(root/'install_plugin.py')
 # Maintenance stores publication docs separately; exported checkouts use the root.

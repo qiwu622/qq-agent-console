@@ -1,5 +1,6 @@
 """Replay real terminal HAPI failures through the QQ runtime, without sending QQ."""
 import asyncio
+import json
 import types
 import time
 import unittest
@@ -75,6 +76,38 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
                 event(2, "codex", {"type": kind, "message": "already executed"})
             ])
             self.assertFalse(exc.retryable)
+
+    def test_pre_execution_invalid_parameter_allows_one_history_recovery(self):
+        error=json.dumps({'error':{'code':'InvalidParameter','type':'BadRequest',
+                                  'param':'','message':'A parameter specified in the request is not valid'}})
+        self.assertTrue(self.failure(error).incompatible_history)
+        for kind in ('tool-call','tool-call-result','message'):
+            self.assertFalse(self.failure(error,[event(2,'codex',{'type':kind,'message':'already executed'})]).incompatible_history)
+        specific=json.dumps({'error':{'code':'InvalidParameter','type':'BadRequest','param':'model'}})
+        self.assertFalse(self.failure(specific).incompatible_history)
+        with self.assertRaises(runtime_mod.CodexTurnError) as caught:
+            CodexBridgeRuntime._raise_turn_failure([event(9,'event',{'type':'message','message':'Task failed: '+error})],allow_retry=False)
+        self.assertFalse(caught.exception.incompatible_history)
+
+    async def test_history_recovery_uses_new_session_and_never_loops(self):
+        runtime=object.__new__(CodexBridgeRuntime)
+        runtime.config={}
+        saved=[]
+        runtime.store=types.SimpleNamespace(audit=lambda *a,**k:None,set_session=lambda *a:saved.append(a))
+        runtime.client_for_mode=lambda mode:object()
+        runtime._workspace=AsyncMock(return_value='/workspace');runtime._report_progress=AsyncMock()
+        runtime._publish_run_context=AsyncMock();runtime._ensure_session=AsyncMock(side_effect=['old','new'])
+        runtime._invalidate_session=AsyncMock(return_value=(True,'stopped'))
+        runtime._upload_sources=AsyncMock(return_value=[])
+        error=self.failure(json.dumps({'error':{'code':'InvalidParameter','type':'BadRequest','param':''}}))
+        runtime._wait_for_final=AsyncMock(side_effect=[error,error])
+        send=AsyncMock(return_value=(True,'sent'))
+        with patch.object(runtime_mod.session_ops,'fetch_messages',AsyncMock(return_value=[]),create=True),patch.object(runtime_mod.session_ops,'send_message',send,create=True):
+            with self.assertRaises(runtime_mod.CodexTurnError):
+                await runtime._run(chat={'umo':'admin','admin_session_id':'old'},mode='server',prompt='original goal',upload_sources=[])
+        self.assertEqual([x.args[1] for x in send.await_args_list],['old','new'])
+        runtime._invalidate_session.assert_awaited_once()
+        self.assertEqual(saved,[('admin','server',None)])
 
     async def test_auth_and_quota_errors_are_not_retried(self):
         for message in ("unexpected status 403 Forbidden", "unexpected status 401 Unauthorized",

@@ -658,12 +658,20 @@ class CodexBridgeRuntime:
                     and error.get("code") == "array_above_max_length"
                     and re.fullmatch(r"input\[\d+\]\.content", str(error.get("param") or "")) is not None
                 )
+                # Some compatible providers reject oversized or stale history
+                # with an unqualified InvalidParameter. Try one clean session
+                # only before this turn has produced any observable action.
+                incompatible = incompatible or (
+                    error.get("code") == "InvalidParameter"
+                    and error.get("type") == "BadRequest"
+                    and not error.get("param")
+                )
             except (ValueError, AttributeError, TypeError):
                 pass
             temporary = bool(re.search(r"\b(?:429|502|503|504)\b", message))
             permanent = bool(re.search(r"insufficient.?quota|quota.{0,30}(?:exceed|exhaust|not enough)|no available channel|no access to model", message, re.I))
             raise CodexTurnError(
-                message, incompatible_history=incompatible,
+                message, incompatible_history=incompatible and allow_retry and not CodexBridgeRuntime._has_execution(messages),
                 retryable=allow_retry and temporary and not permanent and not CodexBridgeRuntime._has_execution(messages),
             )
 

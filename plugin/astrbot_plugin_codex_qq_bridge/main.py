@@ -46,6 +46,7 @@ from .turn_queue import QueueRejected, TurnQueue
 from .group_inbox import GroupInbox, GROUP_INSTRUCTION, GROUP_TOOLS
 from .conversation_state import ConversationState
 from .reply_contract import StoredEvent, ReceiptEvent, reply_kind, unrelated_clock_reply
+from .timetable import TimetableScheduler, OneBotTimetableTransport
 from .wake_events import (
     direct_reminder_message,
     is_system_wake_event,
@@ -182,6 +183,10 @@ class CodexQQBridgePlugin(Star):
         await self.runtime.start()
         await self.context_server.start()
         self._maintenance_task = asyncio.create_task(self._maintain_conversations(),name='qq-durable-inbox')
+        timetable_transport = OneBotTimetableTransport(self.context)
+        self.timetable = TimetableScheduler(self.store.path, self.store.path.parent / 'timetables.json',
+            timetable_transport.send, timetable_transport.lookup, self.store.audit, prepare=timetable_transport.prepare)
+        self._timetable_task = asyncio.create_task(self.timetable.run(), name='qq-timetables')
         logger.info("Codex QQ Bridge initialized")
 
     def _conversation_state(self):
@@ -197,6 +202,10 @@ class CodexQQBridgePlugin(Star):
 
     async def terminate(self):
         self._turn_queue.closed = True
+        timetable = getattr(self, '_timetable_task', None)
+        if timetable:
+            timetable.cancel()
+            await asyncio.gather(timetable, return_exceptions=True)
         maintenance=getattr(self,'_maintenance_task',None)
         if maintenance:
             maintenance.cancel()

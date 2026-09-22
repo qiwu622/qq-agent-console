@@ -188,6 +188,10 @@ Browser checks live in [`panel-regression.cjs`](web/admin/qa/panel-regression.cj
 
 The [acceptance record](docs/native-harness-acceptance.md) includes **33 passing Python test files**, a **20-sender / 50-message simulation**, and real Claude Code/DSH runs through the QQ processing code. Integration runs used a **capturing QQ send endpoint**, not delivery to real users. They verify model/tool execution without claiming real QQ delivery coverage.
 
+The 2026-09-22 update adds calendar-driven timetables and bounded recovery from
+history-related request validation failures; **34 Python test files pass**.
+See [timetable configuration and delivery receipts](docs/timetables.md) (Chinese).
+
 ## Repository map
 
 ```text
