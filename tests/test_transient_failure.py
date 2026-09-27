@@ -106,8 +106,9 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(runtime_mod.CodexTurnError):
                 await runtime._run(chat={'umo':'admin','admin_session_id':'old'},mode='server',prompt='original goal',upload_sources=[])
         self.assertEqual([x.args[1] for x in send.await_args_list],['old','new'])
-        runtime._invalidate_session.assert_awaited_once()
-        self.assertEqual(saved,[('admin','server',None)])
+        # Both rejected sessions are retired, but the user request retries once.
+        self.assertEqual(runtime._invalidate_session.await_count,2)
+        self.assertEqual(saved,[('admin','server',None),('admin','server',None)])
 
     async def test_auth_and_quota_errors_are_not_retried(self):
         for message in ("unexpected status 403 Forbidden", "unexpected status 401 Unauthorized",
@@ -132,6 +133,46 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(runtime_mod.CodexTurnError) as caught:
                 await runtime._wait_for_final(object(), "session", 0, "server")
         self.assertFalse(caught.exception.retryable)
+
+    async def test_september_27_trace_recovers_after_bookkeeping_events(self):
+        # Live HAPI seq 1878..1882 after baseline 1877. No tool or reply ran.
+        runtime=object.__new__(CodexBridgeRuntime)
+        runtime.config={};runtime.permission_callback=AsyncMock();runtime._report_progress=AsyncMock()
+        error=json.dumps({'error':{'code':'InvalidParameter','type':'BadRequest','param':''}})
+        messages=[{'seq':1878,'content':{'role':'user','content':{'type':'text','text':'在吗？'}}},
+            event(1879,'codex',{'type':'token_count'}),
+            event(1880,'codex',{'type':'thread_goal_cleared'}),
+            event(1881,'event',{'type':'message','message':'Task failed: '+error}),
+            event(1882,'event',{'type':'ready'})]
+        with patch.object(runtime_mod.session_ops,'fetch_session_detail',AsyncMock(return_value={'active':True,'thinking':False}),create=True),patch.object(runtime_mod.session_ops,'fetch_messages',AsyncMock(return_value=messages),create=True):
+            with self.assertRaises(runtime_mod.CodexTurnError) as caught:
+                await runtime._wait_for_final(None,'failed-session',1877,'server')
+        self.assertTrue(caught.exception.incompatible_history)
+
+    def test_metadata_is_not_execution_but_unknown_events_are_conservative(self):
+        for kind in ('token_count','thread_goal_cleared','thread_goal_updated','reasoning','thinking'):
+            self.assertFalse(CodexBridgeRuntime._has_execution([event(1,'codex',{'type':kind})]),kind)
+        for kind in ('message','tool-call','tool-call-result','unrecognized_future_event'):
+            self.assertTrue(CodexBridgeRuntime._has_execution([event(1,'codex',{'type':kind})]),kind)
+
+    async def test_rejected_session_after_tool_is_detached_without_replay(self):
+        runtime=object.__new__(CodexBridgeRuntime)
+        runtime.config={};saved=[]
+        runtime.store=types.SimpleNamespace(audit=lambda *a,**k:None,set_session=lambda *a:saved.append(a))
+        runtime.client_for_mode=lambda mode:object()
+        runtime._workspace=AsyncMock(return_value='/workspace');runtime._report_progress=AsyncMock()
+        runtime._publish_run_context=AsyncMock();runtime._ensure_session=AsyncMock(return_value='poisoned')
+        runtime._invalidate_session=AsyncMock(return_value=(True,'stopped'));runtime._upload_sources=AsyncMock(return_value=[])
+        error=self.failure(json.dumps({'error':{'code':'InvalidParameter','type':'BadRequest','param':''}}),[event(2,'codex',{'type':'tool-call-result'})])
+        runtime._wait_for_final=AsyncMock(side_effect=error)
+        send=AsyncMock(return_value=(True,'sent'));chat={'umo':'admin','admin_session_id':'poisoned'}
+        with patch.object(runtime_mod.session_ops,'fetch_messages',AsyncMock(return_value=[]),create=True),patch.object(runtime_mod.session_ops,'send_message',send,create=True):
+            with self.assertRaises(runtime_mod.CodexTurnError):
+                await runtime._run(chat=chat,mode='server',prompt='original task',upload_sources=[])
+        send.assert_awaited_once()
+        runtime._invalidate_session.assert_awaited_once()
+        self.assertIsNone(chat['admin_session_id'])
+        self.assertEqual(saved,[('admin','server',None)])
 
     async def test_admin_and_public_have_independent_single_slots(self):
         runtime = object.__new__(CodexBridgeRuntime)

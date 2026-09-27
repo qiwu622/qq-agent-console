@@ -40,10 +40,12 @@ FILE_RE = re.compile(r"\[\[HAPI_FILE:([^\]\r\n]+)\]\]")
 class CodexTurnError(RuntimeError):
     """A terminal failure reported by HAPI, rather than a silent timeout."""
 
-    def __init__(self, message: str, *, incompatible_history: bool = False, retryable: bool = False):
+    def __init__(self, message: str, *, incompatible_history: bool = False, retryable: bool = False,
+                 history_rejected: bool = False):
         super().__init__(message)
         self.incompatible_history = incompatible_history
         self.retryable = retryable
+        self.history_rejected = history_rejected
 
 
 @dataclass
@@ -232,20 +234,21 @@ class CodexBridgeRuntime:
                     await self._report_progress(mode, task, f"模型接口暂时繁忙，{delay} 秒后自动重试")
                     await asyncio.sleep(delay)
                     continue
-                # This input-validation failure happens before model execution.
-                # Keep the workspace and prompt, but omit incompatible model history.
-                if not exc.incompatible_history or history_resets:
+                # Retire rejected history even when this task already performed
+                # work. Detaching a bad session is separate from replaying a task.
+                if not (exc.history_rejected or exc.incompatible_history):
                     raise
                 reset_ok, _ = await self._invalidate_session(client, sid)
-                if not reset_ok:
-                    raise
                 if mode == "pc_admin" and task:
                     self.store.update_admin_task(task["id"], session_id=None)
                     task["session_id"] = None
                 else:
                     self.store.set_session(chat["umo"], mode, None)
                     chat["admin_session_id" if mode == "server" else "public_session_id"] = None
-                self.store.audit("session_history_reset", f"mode={mode} sid={sid}", umo=chat["umo"])
+                replay = reset_ok and exc.incompatible_history and history_resets == 0
+                self.store.audit("session_history_reset", f"mode={mode} sid={sid} replay={replay}", umo=chat["umo"])
+                if not replay:
+                    raise
                 history_resets += 1
         parsed = self.parse_output(final_text, workspace)
         parsed.session_id = sid
@@ -630,7 +633,11 @@ class CodexBridgeRuntime:
                 return True
             if inner.get("type") == "event":
                 continue
-            if inner.get("type") == "codex" and (inner.get("data") or {}).get("type") in ("reasoning", "thinking"):
+            if inner.get("type") == "codex" and (inner.get("data") or {}).get("type") in (
+                "reasoning", "thinking", "token_count", "thread_goal_cleared", "thread_goal_updated",
+            ):
+                # Codex emits bookkeeping before a rejected model request.
+                # These events do not execute tools or deliver a user reply.
                 continue
             return True
         return False
@@ -672,6 +679,7 @@ class CodexBridgeRuntime:
             permanent = bool(re.search(r"insufficient.?quota|quota.{0,30}(?:exceed|exhaust|not enough)|no available channel|no access to model", message, re.I))
             raise CodexTurnError(
                 message, incompatible_history=incompatible and allow_retry and not CodexBridgeRuntime._has_execution(messages),
+                history_rejected=incompatible,
                 retryable=allow_retry and temporary and not permanent and not CodexBridgeRuntime._has_execution(messages),
             )
 
