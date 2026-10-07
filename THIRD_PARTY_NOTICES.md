@@ -13,3 +13,8 @@ Claude Code and DeepSeek Harness are installed dependencies, not copied binaries
 DSH adapter targets @deepseek-ai/dsh 0.1.0-rc.8.
 See each dependency's own license. This private snapshot does not grant a new
 license to unpublished first-party code or change any upstream license.
+
+OpenCode proxy deployment downloads the pinned v46 release of
+https://github.com/zkygwxf-bot/opencode-proxy (MIT).
+The license is retained in deploy/opencode-proxy/LICENSE.opencode-proxy.
+Upstream runtime code and session identities are not committed to this repository.

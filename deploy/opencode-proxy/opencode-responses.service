@@ -1,0 +1,22 @@
+[Unit]
+Description=Responses compatibility for QQ OpenCode proxy
+After=opencode-proxy.service
+Requires=opencode-proxy.service
+[Service]
+User=opencode-proxy
+Group=opencode-proxy
+WorkingDirectory=/opt/opencode-proxy/releases/v46-20261007
+ExecStart=/usr/bin/node --max-old-space-size=160 /opt/opencode-proxy/releases/v46-20261007/gateway.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=32
+[Install]
+WantedBy=multi-user.target

@@ -21,7 +21,7 @@ for tree in trees:
     for path in (root/tree).rglob('*'):
         if not path.is_file() or any(part in ('__pycache__','node_modules','dist','results') for part in path.parts):continue
         if '.backup' in path.name or path.suffix in ('.bak','.orig'):continue
-        if path.suffix in allowed_suffixes or path.name in ('LICENSE','qq-context'):sources.append(path)
+        if path.suffix in allowed_suffixes or path.name in ('LICENSE','qq-context','LICENSE.opencode-proxy'):sources.append(path)
 for name in ('package.json','package-lock.json','index.html','tsconfig.json','tsconfig.node.json','vite.config.ts','postcss.config.js','tailwind.config.js'):
     sources.append(root/'web/admin'/name)
 for name in ('check.py','export_github.py','package_native_harness.py','prepare_native_validation.py','verify_native_runtime.py','verify_group_runtime.py','select_native_validation.py','deploy_native_harness.py','verify_native_deployment.py','verify_panel_runtime.py','verify_history_recovery.py'):
@@ -112,6 +112,11 @@ attachment and notification code is included for reproducible integration tests.
 QQ Tools is an external AstrBot plugin:
 https://github.com/YUMU1658/astrbot_plugin_qq_tools . It is not vendored here.
 Install it separately to enable its registered QQ platform tools.
+
+OpenCode proxy deployment downloads the pinned v46 release of
+https://github.com/zkygwxf-bot/opencode-proxy (MIT).
+The license is retained in deploy/opencode-proxy/LICENSE.opencode-proxy.
+Upstream runtime code and session identities are not committed to this repository.
 
 Claude Code and DeepSeek Harness are installed dependencies, not copied binaries.
 DSH adapter targets @deepseek-ai/dsh 0.1.0-rc.8.

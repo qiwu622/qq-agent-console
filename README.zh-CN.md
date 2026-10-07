@@ -191,6 +191,12 @@ npm run build
 2026-09-22 增加固定日期课表排程及旧会话参数错误恢复，Python 回归测试共 **34 个文件通过**。
 课表的配置、发送回执和停用方式见[课表通知说明](docs/timetables.md)。
 
+## 可选 OpenCode 模型代理
+
+支持在服务器内部部署 opencode-proxy，并通过 Responses 兼容层供 Codex 使用。包括模型发现、流式回复、命名空间工具与图片输入，保留旧服务商配置用于回滚。
+
+安装步骤、当前验证范围及限制见 [OpenCode 代理部署说明](deploy/opencode-proxy/README.md)。2026-10-07 验证了 MiMo 的真实 Codex / MCP 调用和四图输入；Muse Spark 在当前服务器返回地区限制。免费额度和模型可用性取决于上游。新增验证后，Python 回归测试共 **35 个文件通过**，接口转换测试 **10 项通过**。
+
 ## 目录结构
 
 ```text

@@ -149,9 +149,14 @@ class AsyncHapiClient:
             headers.update(self._cf_mgr.get_headers())
         headers.update(await self._auth_headers())
 
+        # Cold Codex startup can take longer than an ordinary control request.
+        # A premature timeout leaves a successfully spawned session orphaned.
+        spawning = method.upper() == 'POST' and path.startswith('/api/machines/') and path.endswith('/spawn')
+        timeout = kwargs.pop('timeout', aiohttp.ClientTimeout(total=90 if spawning else 15))
+
         resp = await self._session.request(
             method, url, headers=headers,
-            timeout=aiohttp.ClientTimeout(total=15), **kwargs
+            timeout=timeout, **kwargs
         )
 
         if resp.status == 401 and retry_on_401:
@@ -161,7 +166,7 @@ class AsyncHapiClient:
             headers.update(await self._auth_headers())
             resp = await self._session.request(
                 method, url, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=15), **kwargs
+                timeout=timeout, **kwargs
             )
 
         return resp

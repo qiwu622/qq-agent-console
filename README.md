@@ -206,6 +206,12 @@ scripts/                                Export, deployment and acceptance helper
 docs/                                   Architecture decisions and acceptance record
 ```
 
+## Optional OpenCode model proxy
+
+The server can run opencode-proxy behind a private authenticated endpoint, with a Responses adapter for Codex. It supports model discovery, streaming, namespaced tools and image input while retaining the previous provider for rollback.
+
+See the [deployment guide](deploy/opencode-proxy/README.md) for setup and limitations. On 2026-10-07, MiMo passed real Codex / scoped MCP calls and four-image API input; Muse Spark returned a region restriction on the deployment host. Free quotas and availability remain upstream-controlled. Validation: **35 Python test files and 10 adapter tests passed**.
+
 ## Troubleshooting
 
 | Symptom | Check |
