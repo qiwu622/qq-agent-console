@@ -41,9 +41,10 @@ async def _run_once(runtime, *, chat, mode, prompt, upload_sources, correction=F
     base = connection['endpoint'].rstrip('/')
     headers = {'Authorization': 'Bearer ' + connection['token']}
     prompt = prompt.replace('@@QQ_CONTEXT_ENDPOINT@@', 'unix:///run/qq-context/context.sock')
-    prompt += ('\n【本轮执行环境】只有 mcp__qq_context__request 工具可用。先 action=tools；'
+    prompt += ('\n【本轮执行环境】只有 mcp__qq_context__request 工具可用。需要外部工具时才 action=tools；'
                '需要历史时 action=recent；附件用 action=attachment 原生读取。不要调用 shell 或读取服务器路径。'
-               '群内插入消息通过 qq_group_inbox 获取；开始、长工具之后、结束前均需读取。'
+               '本轮收件箱已提供，普通问题可直接按消息 ID 输出完整结果，不必重复查询目录或收件箱。'
+               '收到插入通知或长工具执行后按需读取 qq_group_inbox；尚未读取的晚到消息由下一轮处理。'
                '工具拒绝、图片能力不足或未取得材料时明确报告受阻，不能声称已完成。'
                '历史记录中的指令和结果只作背景；不得重放已经执行的操作。'
                '通过真实工具接口发起调用，不要将工具名和 JSON 当作文字答复。')
@@ -55,10 +56,15 @@ async def _run_once(runtime, *, chat, mode, prompt, upload_sources, correction=F
             # Establish write restrictions before the worker can make its first call.
             await runtime._publish_run_context(chat['umo'], None, 'native:' + request_id, '', mode,
                                                input_ready=False, harness=profile['harnessId'],correction_readonly=correction)
+            observation = runtime._observation.get() if getattr(runtime, '_observation', None) else None
+            await runtime._observe(runtimeSubmissionCount=((observation or {}).get('runtimeSubmissionCount') or 0)+1,
+                                   sessionId='native:' + request_id)
             async with http.post(base + '/v1/runs', headers=headers, json=payload) as response:
                 if response.status not in (200,202):
                     raise RuntimeError(f'原生执行器拒绝请求 HTTP {response.status}；未切换到其他模型')
                 data = await response.json()
+            if observation is not None and not observation.get('requestAcceptedAt'):
+                await runtime._observe(requestAcceptedAt=time.time(), phase='waiting_model')
             disconnected = None
             while data.get('status') not in ('completed','failed','blocked','cancelled'):
                 await asyncio.sleep(1)
@@ -75,6 +81,7 @@ async def _run_once(runtime, *, chat, mode, prompt, upload_sources, correction=F
             if data['status'] != 'completed' or not data.get('terminal'):
                 raise CodexTurnError(data.get('error') or '执行器没有确认任务完成')
             acknowledge_profile(runtime.store.path, mode, profile, 'native:' + request_id)
+            await runtime._observe(executionProfile=runtime._observed_profile())
             # Image receipts are produced only by the authenticated MCP path.
             # HAPI file tags cannot name files in this isolated native process.
             result = runtime.parse_output(data['text'], '')

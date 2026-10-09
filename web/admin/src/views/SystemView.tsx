@@ -16,6 +16,8 @@ import {
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
+import { ComponentHealthList } from '../components/ComponentHealthList';
+import { QQLoginCard } from '../components/QQLoginCard';
 
 export const SystemView: React.FC = () => {
   const { transport, openTaskDetail } = useApp();
@@ -101,7 +103,7 @@ export const SystemView: React.FC = () => {
       </div>
 
       {/* Top Cards: Version, Backup, Integration Status */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
         {/* Version & Build Info */}
         <div className="bg-console-900 border border-console-800 rounded-lg p-4 space-y-2">
           <div className="flex items-center justify-between">
@@ -174,9 +176,15 @@ export const SystemView: React.FC = () => {
         </div>
       </div>
 
+      <QQLoginCard />
+      {systemInfo.componentHealth && <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-console-100">组件连接与检测证据</h3>
+        <ComponentHealthList components={systemInfo.componentHealth} />
+      </section>}
+
       {/* Unimplemented Server Maintenance Notice (Mandatory from brief) */}
       <div className="bg-console-900 border border-console-800 rounded-lg p-4 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4 text-amber-400" />
             <h3 className="text-sm font-semibold text-console-100">
@@ -191,7 +199,7 @@ export const SystemView: React.FC = () => {
             <span className="font-semibold text-content-strong">架构边界说明：</span>
             本控制台面向 QQ 机器人运维、执行器分配与知识管理，<span className="text-amber-300">未开放网页端重启（Restart）或热升级（Upgrade）指令</span>。生产守护进程由宿主机 systemd / Docker Compose 统一管理，杜绝通过前端误操作造成控制台自身失联。
           </p>
-          <div className="flex items-center gap-3 pt-2">
+          <div className="flex flex-wrap items-center gap-3 pt-2">
             <Button
               size="sm"
               variant="outline"

@@ -18,8 +18,10 @@ import aiohttp
 from aiohttp import web
 
 from .integrations import Connections, response_json, validate_url
+from .health import HealthProbes
 from .projection import LedgerProjection, decode, safe
 from .state import ApiFailure, PanelState, now_iso
+from .model_validation import fingerprint, latest_validation, run_validation
 
 PREFIX = '/admin/api/v1'
 COOKIE = 'qq_panel_session'
@@ -58,6 +60,7 @@ class Panel:
         self.state = PanelState(config['stateDir'], config['bridgeDb'])
         self.ledger = LedgerProjection(self.state)
         self.connections = Connections(self.state, self.bridge_config)
+        self.health = HealthProbes(config, self.bridge_config)
         self.started = time.time()
         self.health_cache = (0, [])
         self.jobs = set()
@@ -74,7 +77,16 @@ class Panel:
         directory=Path(self.config['bridgeDb']).parent/'admin-panel'
         directory.mkdir(mode=0o700,exist_ok=True)
         target=directory/'runtime-profiles.json'
-        data=dict(nativeProviderId=self.config.get('nativeProviderId'),nativeHarnesses=self.config.get('nativeHarnesses', []),profiles={p['scope']:p for p in self.state.list('profile') if p['scope'] in ('admin','public')})
+        profiles = self.state.list('profile')
+        if self.config.get('providerRelayEnabled'):
+            for index, profile in enumerate(profiles):
+                if profile.get('harnessId') == 'codex' and not profile.get('runtimeModelId'):
+                    # First relay installation snapshots the already selected
+                    # provider. Future switches use the validated save path.
+                    provider = self.state.get('provider', profile['providerId'])
+                    profile['runtimeModelId'] = self.state.create_route(profile['scope'], provider, profile['modelId'], fingerprint(self.state, profile))
+                    profiles[index] = self.state.put('profile', profile['id'], profile, expected=profile['version'])
+        data=dict(nativeProviderId=self.config.get('nativeProviderId'),nativeHarnesses=self.config.get('nativeHarnesses', []),providerRelayEnabled=bool(self.config.get('providerRelayEnabled')),profiles={p['scope']:p for p in profiles if p['scope'] in ('admin','public')})
         temporary=target.with_suffix('.tmp')
         temporary.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
         temporary.chmod(0o600)
@@ -90,7 +102,13 @@ class Panel:
                 ack={}
             profile['effectiveSessionModelId']=ack.get('modelId')
             profile['effectiveSessionHarnessId']=ack.get('harnessId')
-            profile['applicationStatus']='effective' if ack.get('profileVersion')==profile['version'] else 'future_only'
+            profile['effectiveSessionProviderId']=ack.get('providerId')
+            profile['appliedAt']=now_iso(ack['appliedAt']) if isinstance(ack.get('appliedAt'), (int,float)) else ack.get('appliedAt')
+            profile['validation']=latest_validation(self.state,profile)
+            matches = ack.get('profileVersion')==profile['version'] and ack.get('modelId')==profile['modelId'] and ack.get('harnessId')==profile['harnessId']
+            if profile.get('runtimeModelId'):
+                matches = matches and ack.get('runtimeModelId')==profile['runtimeModelId'] and ack.get('providerId')==profile['providerId']
+            profile['applicationStatus']='effective' if matches else 'future_only'
         return result
 
     async def login(self, request):
@@ -127,7 +145,7 @@ class Panel:
         return response
 
     async def bootstrap(self, request):
-        return web.json_response(dict(instance=dict(id='qq-agent-production', name='QQ Agent', version='1.1.0', environment='production', uptimeSeconds=int(time.time()-self.started)),
+        return web.json_response(dict(instance=dict(id='qq-agent-production', name='QQ Agent', version='1.2.0', environment='production', uptimeSeconds=int(time.time()-self.started)),
             mode='live', role='admin', csrfToken=request['session']['csrf'], observedAt=now_iso(),
             capabilities=dict(canMutateTasks=True, canManageProviders=True, canManageProfiles=True, canManageKnowledge=True, canOperateBridge=False, canManageSystem=False)))
 
@@ -153,8 +171,29 @@ class Panel:
         tasks = self.ledger.tasks()
         active = [t for t in tasks if t['executionStatus'] in ('pending','running','waiting','blocked','recovering','delegated')]
         actions = [dict(id=t['id'], type='delivery_unknown' if t['deliveryStatus']=='unknown' else 'stale_worker', title=t['title'], description='任务需要检查：'+t['executionStatus'], taskId=t['id'], severity='medium', createdAt=t['updatedAt'], actionLabel='查看任务', actionType='view_task') for t in tasks if t['executionStatus'] in ('blocked','failed') or t['executionStatus']=='completed' and t['deliveryStatus']=='unknown']
-        nodes = await self.nodes()
-        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions), todayTasksTotal=sum(t['createdAt'][:10]==now_iso()[:10] for t in tasks), activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions, activeTasks=active[:30], componentHealth=[dict(name=n['name'], status=n['status'], lastCheckTime=n['lastSampleTime'], summary='接口实时探测；不代表每个历史会话都在执行') for n in nodes], observedAt=now_iso()))
+        nodes, components = await asyncio.gather(self.nodes(), self.health.components(self.connections.http))
+        components = components + [dict(id=n['id'], name=n['name'], status=n['status'], lastCheckTime=n['lastSampleTime'], summary='执行器接口实时探测；QQ 登录与消息通道单独检测') for n in nodes]
+        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=sum(t['createdAt'][:10]==now_iso()[:10] for t in tasks), activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions, activeTasks=active[:30], componentHealth=components, observedAt=now_iso()))
+
+    async def component_health(self, request):
+        return web.json_response(dict(components=await self.health.components(self.connections.http), observedAt=now_iso()))
+
+    async def qq_login(self, request):
+        if request.method == 'POST':
+            result = await self.health.refresh_qr(self.connections.http)
+            self.audit(request, 'qq.login.refresh')
+            return web.json_response(result)
+        status = await self.health.qq_login(self.connections.http)
+        if request.path.endswith('/qr'):
+            if not status.get('qrImageUrl'):
+                raise ApiFailure(409, 'QQ_QR_UNAVAILABLE', '当前不需要扫码登录')
+            path = Path(self.health.settings['qrPath'])
+            if not path.is_file() or path.stat().st_size > 256 * 1024:
+                raise ApiFailure(404, 'QQ_QR_UNAVAILABLE', '二维码尚未生成，请点击刷新')
+            if time.time() - path.stat().st_mtime > 180:
+                raise ApiFailure(410, 'QQ_QR_EXPIRED', '二维码已过期，请点击刷新')
+            return web.FileResponse(path, headers={'Content-Type': 'image/png', 'Cache-Control': 'no-store'})
+        return web.json_response(status)
 
     async def tasks(self, request):
         return web.json_response(self.ledger.tasks(task_id=request.match_info['id']) if 'id' in request.match_info else self.list_response(self.ledger.tasks(request.query)))
@@ -179,7 +218,7 @@ class Panel:
         if protocol not in ('openai_compatible','anthropic','google_gemini','custom'):
             raise ApiFailure(400,'INVALID_PROTOCOL','服务商协议无效')
         key = field(draft, 'apiKey', 8192, False)
-        if old and old['id']==self.config.get('nativeProviderId') and (old['baseUrl']!=endpoint or old['protocol']!=protocol or key):
+        if old and old['id']==self.config.get('nativeProviderId') and not self.config.get('providerRelayEnabled') and (old['baseUrl']!=endpoint or old['protocol']!=protocol or key):
             raise ApiFailure(422,'NATIVE_PROVIDER_MANAGED','当前生产服务商由执行器管理；入口和凭据变更需要同步更新执行器，面板不会只改展示值')
         if old and (old['baseUrl']!=endpoint or old['protocol']!=protocol) and not key:
             raise ApiFailure(400,'CREDENTIAL_ORIGIN_CHANGED','更换地址或协议时需要重新输入密钥')
@@ -216,7 +255,7 @@ class Panel:
             items.append(dict(id=hid,name=title,availability='ready' if connected else 'not_connected' if installed else 'not_installed',acceptedProtocols=protocols,capabilities=['chat','tools','followups'] if connected else [],nodes=['native-worker'] if connected else [],description='隔离执行，通过任务授权的 QQ MCP 访问工具；插入消息通过收件箱读取',unavailableReason='' if connected else 'QQ 原生执行服务未连接'))
         return web.json_response(self.list_response(items))
 
-    def validate_profile(self, draft):
+    def validate_profile(self, draft, probe_only=False):
         errors = {}
         provider = self.state.get('provider', draft.get('providerId',''), False)
         if not provider:
@@ -228,11 +267,11 @@ class Panel:
             errors['harnessId'] = '不支持的 Harness'
         elif provider and provider['protocol'] not in protocols[draft['harnessId']]:
             errors['harnessId'] = '服务商协议与 Harness 不兼容'
-        elif draft.get('harnessId')!='codex' and draft.get('harnessId') not in self.config.get('nativeHarnesses', []):
+        elif not probe_only and draft.get('harnessId')!='codex' and draft.get('harnessId') not in self.config.get('nativeHarnesses', []):
             errors['harnessId']='服务器的该 Harness 尚未完成 QQ 任务适配，不能作为默认执行器'
-        if draft.get('harnessId')=='codex' and provider and provider['id']!=self.config.get('nativeProviderId'):
+        if not probe_only and draft.get('harnessId')=='codex' and provider and provider['id']!=self.config.get('nativeProviderId') and not self.config.get('providerRelayEnabled'):
             errors['providerId']='当前 Codex 节点使用原生产服务商；新服务商可保存和发现模型，执行器连接验证通过后才能切换'
-        if not self.config.get('runtimeEnabled'):
+        if not probe_only and not self.config.get('runtimeEnabled'):
             errors['harnessId']='运行时配置接收器尚未启用'
         if draft.get('reasoningEffort') not in (None,'low','medium','high','xhigh','max','ultra'):
             errors['reasoningEffort'] = '推理等级无效'
@@ -242,7 +281,63 @@ class Panel:
             errors['reasoningEffort']='Claude Code 支持 low / medium / high / xhigh / max'
         if draft.get('harnessId')!='deepseek-harness' and draft.get('enableReasoning') is False:
             errors['reasoningEffort']='该执行器需要明确推理等级，暂不支持此关闭选项'
-        return dict(compatible=not errors, warnings=['配置仅作用于新轮次；已有任务使用开始时的配置快照'], fieldErrors=errors)
+        validation = latest_validation(self.state,draft) if provider else None
+        warnings = ['配置仅作用于新轮次；已有任务使用开始时的配置快照', '接口能力验证不代表 Harness 已执行；实际生效以执行端回执为准']
+        if not probe_only and provider:
+            current = [p for p in self.state.list('profile') if all(p.get(k)==draft.get(k) for k in ('providerId','modelId','harnessId','reasoningEffort','enableReasoning'))]
+            if self.config.get('providerRelayEnabled') and draft.get('harnessId')=='codex':
+                current = [p for p in current if p.get('runtimeModelId') and self.state.route(p['runtimeModelId'],p['scope'])['fingerprint']==fingerprint(self.state,draft)]
+            if not current and (not validation or validation.get('status')!='passed'):
+                errors['validation']='请先完成该模型与 Harness 对应接口的文本、工具验证'
+            if validation and any(c.get('capability')=='images' and c.get('status')!='passed' for c in validation.get('checks',[])):
+                warnings.append('图片验证未通过，不能将此组合视为支持看图')
+        return dict(compatible=not errors, warnings=warnings, fieldErrors=errors, validation=validation)
+
+    async def model_validations(self, request):
+        if request.method=='GET':
+            return web.json_response(self.state.get('model_validation',request.match_info['id']))
+        draft=await body(request)
+        selection={k:draft[k] for k in ('providerId','modelId','harnessId','reasoningEffort','enableReasoning') if k in draft}
+        validation=self.validate_profile(selection,probe_only=True)
+        if not validation['compatible']:
+            raise ApiFailure(422,'PROFILE_INCOMPATIBLE','；'.join(validation['fieldErrors'].values()))
+        if not self.state.secret(selection['providerId']):
+            raise ApiFailure(422,'CREDENTIAL_REQUIRED','请先保存服务商凭据')
+        request_id=field(draft,'requestId',160)
+        digest=fingerprint(self.state,selection)
+        existing=[v for v in self.state.list('model_validation') if v.get('requestId')==request_id]
+        if existing:
+            if existing[0].get('fingerprint')!=digest:
+                raise ApiFailure(409,'IDEMPOTENCY_CONFLICT','相同验证编号不能用于不同配置')
+            return web.json_response(existing[0])
+        if any(v.get('status') in ('queued','running') for v in self.state.list('model_validation')):
+            raise ApiFailure(409,'VALIDATION_BUSY','已有接口验证正在执行，请等待该验证结束')
+        value=self.state.put('model_validation',uuid.uuid4().hex,dict(**selection,requestId=request_id,fingerprint=digest,
+            status='queued',checks=[],level='provider_endpoint',executorStatus='not_verified',createdAt=now_iso(),
+            message='仅验证隔离模型接口；不会发送 QQ 消息或执行外部操作'),create=True)
+        job=asyncio.create_task(run_validation(self.state,value['id'],selection,self.state.get('provider',selection['providerId']),self.state.secret(selection['providerId'])))
+        self.jobs.add(job)
+        job.add_done_callback(self.jobs.discard)
+        self.audit(request,'model.validate',value['id'])
+        return web.json_response(value,status=202)
+
+    async def profile_history(self, request):
+        pid=request.match_info['id']
+        self.state.get('profile',pid)
+        return web.json_response(self.list_response(self.state.profile_history(pid)))
+
+    async def relay_ready(self, scope):
+        if not self.config.get('providerRelayEnabled'):
+            return
+        try:
+            connection=json.loads(Path(self.config.get('providerRelayConfig','/etc/qq-provider-relay/config.json')).read_text())
+            endpoint=connection.get('endpoint') or ('http://'+connection['host']+':'+str(connection.get('port',6196)))
+            async with self.connections.http.get(endpoint+'/health',headers={'Authorization':'Bearer '+connection['scopeTokens'][scope]},timeout=aiohttp.ClientTimeout(total=5),allow_redirects=False) as response:
+                health=await response_json(response)
+                if response.status!=200 or health.get('scope')!=scope or not health.get('immutableRoutes'):
+                    raise ValueError('relay not ready')
+        except (OSError,ValueError,KeyError,aiohttp.ClientError,asyncio.TimeoutError):
+            raise ApiFailure(503,'RELAY_UNAVAILABLE','模型路由未通过执行范围探测；保留原配置')
 
     async def profiles(self, request):
         if request.method=='GET':
@@ -253,12 +348,37 @@ class Panel:
         pid=request.match_info['id']
         old=self.state.get('profile',pid)
         expected(draft)
+        if request.path.endswith('/restore'):
+            previous=next((p for p in self.state.profile_history(pid) if p['version']==draft.get('historyVersion')),None)
+            if not previous:
+                raise ApiFailure(404,'PROFILE_HISTORY_UNKNOWN','历史配置不存在')
+            if previous.get('harnessId')=='codex' and self.config.get('providerRelayEnabled'):
+                await self.relay_ready(previous['scope'])
+                if not previous.get('runtimeModelId'):
+                    raise ApiFailure(422,'PROFILE_ROUTE_MISSING','历史配置早于模型路由部署，请重新验证后保存')
+                self.state.route(previous['runtimeModelId'],previous['scope'])
+            merged={**previous,'applicationStatus':'future_only','restoredFromVersion':previous['version']}
+            result=self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
+            self.publish_profiles()
+            self.audit(request,'profile.restore',pid)
+            return web.json_response(result)
         merged={**old, **{k:v for k,v in draft.items() if k in ('providerId','modelId','harnessId','enableReasoning','reasoningEffort')}}
         validation=self.validate_profile(merged)
         if not validation['compatible']:
             raise ApiFailure(422,'PROFILE_INCOMPATIBLE','；'.join(validation['fieldErrors'].values()))
         # Runtime acknowledgement is separate from a successful settings write.
         merged.update(applicationStatus='future_only', effectiveSessionHarnessId=old.get('effectiveSessionHarnessId'), effectiveSessionModelId=old.get('effectiveSessionModelId'))
+        merged.pop('runtimeModelId',None)
+        if merged['harnessId']=='codex' and self.config.get('providerRelayEnabled'):
+            await self.relay_ready(merged['scope'])
+            # The health request yielded; a concurrent credential edit must not
+            # sneak into a route approved using a different validation result.
+            validation=self.validate_profile(merged)
+            if not validation['compatible']:
+                raise ApiFailure(422,'PROFILE_INCOMPATIBLE','；'.join(validation['fieldErrors'].values()))
+            provider=self.state.get('provider',merged['providerId'])
+            merged['runtimeModelId']=self.state.create_route(merged['scope'],provider,merged['modelId'],fingerprint(self.state,merged))
+        merged['validationId']=(validation.get('validation') or {}).get('id')
         result=self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
         self.publish_profiles()
         self.audit(request,'profile.save',pid)
@@ -358,8 +478,12 @@ class Panel:
             with self.state.bridge() as db:
                 rows=db.execute("SELECT * FROM task_events ORDER BY id DESC LIMIT 100").fetchall()
             return web.json_response(self.list_response([dict(id=str(r['id']),timestamp=now_iso(r['created_at']),level='error' if r['kind'] in ('error','failed','blocked') else 'info',component='QQ 任务账本',message=safe(r['kind']+' '+r['detail'],1000),taskId=r['task_id']) for r in rows]))
-        nodes=await self.nodes()
-        return web.json_response(dict(version='1.1.0',commitHash=self.config.get('release','未记录'),buildTime=self.config.get('buildTime',''),nodeEnvironment='production',backup=self.config.get('backup',dict(lastBackupTime='',backupSizeBytes=0,autoBackupEnabled=False,destination='未取得备份记录')),integrations=dict(qqGateway='unknown',windowsBridge='unknown',remoteExecutors='connected' if all(n['status']=='healthy' for n in nodes) else 'disconnected'),permissions=dict(currentRole='admin',canEditModels=True,canDeleteKnowledge=True,canRestartServices=False)))
+        nodes, components = await asyncio.gather(self.nodes(), self.health.components(self.connections.http))
+        states={c['id']:c['status'] for c in components}
+        qq_states=[states.get('qq-account','unknown'),states.get('onebot','unknown')]
+        qq_state='connected' if all(s=='healthy' for s in qq_states) else 'disconnected' if 'offline' in qq_states else 'unknown'
+        windows_state={'healthy':'connected','offline':'disconnected'}.get(states.get('windows-bridge'),'unknown')
+        return web.json_response(dict(version='1.2.0',commitHash=self.config.get('release','未记录'),buildTime=self.config.get('buildTime',''),nodeEnvironment='production',backup=self.config.get('backup',dict(lastBackupTime='',backupSizeBytes=0,autoBackupEnabled=False,destination='未取得备份记录')),integrations=dict(qqGateway=qq_state,windowsBridge=windows_state,remoteExecutors='connected' if all(n['status']=='healthy' for n in nodes) else 'disconnected'),componentHealth=components,permissions=dict(currentRole='admin',canEditModels=True,canDeleteKnowledge=True,canRestartServices=False)))
 
     async def behavior(self, request):
         cfg=self.bridge_config()
@@ -431,11 +555,21 @@ def create_app(config):
     app=web.Application(middlewares=[guard],client_max_size=128*1024)
     app['panel']=panel
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
+    routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     for method,path,handler in routes:
         app.router.add_route(method,PREFIX+path,handler)
+    app.router.add_get(PREFIX+'/health/components',panel.component_health)
+    app.router.add_get(PREFIX+'/qq/login',panel.qq_login)
+    app.router.add_get(PREFIX+'/qq/login/qr',panel.qq_login)
+    app.router.add_post(PREFIX+'/qq/login/refresh',panel.qq_login)
     async def start(app):
         await panel.connections.start()
     async def close(app):
+        for job in list(panel.jobs):
+            job.cancel()
+        if panel.jobs:
+            await asyncio.gather(*list(panel.jobs), return_exceptions=True)
+        await panel.health.close(panel.connections.http)
         await panel.connections.close()
     app.on_startup.append(start)
     app.on_cleanup.append(close)

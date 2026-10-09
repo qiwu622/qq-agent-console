@@ -9,6 +9,7 @@ import {
   ProviderDiscoverPayload,
   ProviderDiscoverResult,
   ModelDescriptor,
+  ModelValidation,
 } from '../types/model';
 import { ApiError } from '../types/api';
 import { MOCK_MODELS } from '../mock/fixtures';
@@ -33,8 +34,13 @@ import { Badge, HarnessAvailabilityBadge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { Modal } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
+import { ModelValidationResult } from '../components/ModelValidationResult';
 
 type ModelTab = 'providers' | 'profiles' | 'harnesses' | 'behavior';
+const supportsReasoningOff = (harnessId: string) => harnessId.replace(/_/g, '-') === 'deepseek-harness';
+const reasoningOptions = (harnessId: string): NonNullable<ModelProfile['reasoningEffort']>[] => supportsReasoningOff(harnessId)
+  ? ['low', 'high', 'max'] : harnessId.replace(/_/g, '-') === 'claude-code'
+  ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 export const ModelsView: React.FC = () => {
   const { transport, addToast, mode, bootstrap } = useApp();
@@ -60,6 +66,54 @@ export const ModelsView: React.FC = () => {
   // Pending guards for saves (Review 2 point 4)
   const [savingProvider, setSavingProvider] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [interfaceValidation, setInterfaceValidation] = useState<ModelValidation | null>(null);
+  const [validatingInterface, setValidatingInterface] = useState(false);
+  const [historyProfile, setHistoryProfile] = useState<ModelProfile | null>(null);
+  const [profileHistory, setProfileHistory] = useState<ModelProfile[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+
+  const runInterfaceValidation = async (draft: Partial<ModelProfile>) => {
+    setValidatingInterface(true);
+    setInterfaceValidation(null);
+    try {
+      let result = await transport.startModelValidation(draft, crypto.randomUUID());
+      for (let poll = 0; poll < 200; poll++) {
+        if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
+        setInterfaceValidation(result);
+        if (!['queued', 'running'].includes(result.status)) break;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
+        result = await transport.getModelValidation(result.id);
+      }
+      if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
+      setInterfaceValidation(result);
+      if (result.status !== 'passed') throw new Error(['queued', 'running'].includes(result.status) ? '接口验证仍在进行，配置尚未保存；请稍后核对验证结果。' : result.status === 'stale' ? '服务商配置在验证期间变更，请重新验证；策略尚未保存。' : '文字或工具调用验证未通过，配置尚未保存。');
+      return result;
+    } finally {
+      if (mountedRef.current) setValidatingInterface(false);
+    }
+  };
+
+  const openHistory = async (profile: ModelProfile) => {
+    setHistoryProfile(profile); setProfileHistory([]); setHistoryLoading(true);
+    try { setProfileHistory(await transport.getProfileHistory(profile.id)); }
+    catch (err: any) { addToast({ type: 'error', message: err.message || '读取配置历史失败' }); }
+    finally { setHistoryLoading(false); }
+  };
+
+  const restoreHistory = async (entry: ModelProfile) => {
+    if (!historyProfile || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      await transport.restoreProfile(historyProfile.id, historyProfile.version, entry.version);
+      addToast({ type: 'success', message: `已恢复历史 v${entry.version} 的配置，仅对新任务生效` });
+      setHistoryProfile(null);
+      await loadAll();
+    } catch (err: any) { addToast({ type: 'error', message: err.message || '恢复配置失败' }); }
+    finally { setSavingProfile(false); }
+  };
 
   // Target Profile ID to bind discovered model directly from provider modal (Review 2 point 2)
   const [targetProfileId, setTargetProfileId] = useState<string>('');
@@ -238,6 +292,7 @@ export const ModelsView: React.FC = () => {
   }, [invalidateInFlightDiscovery]);
 
   const openAddProvider = () => {
+    setInterfaceValidation(null);
     invalidateInFlightDiscovery();
     setEditingProvider(null);
     setTargetProfileId('');
@@ -252,6 +307,7 @@ export const ModelsView: React.FC = () => {
   };
 
   const openEditProvider = (p: Provider) => {
+    setInterfaceValidation(null);
     invalidateInFlightDiscovery();
     setEditingProvider(p);
     setTargetProfileId('');
@@ -446,6 +502,7 @@ export const ModelsView: React.FC = () => {
         };
 
         try {
+          await runInterfaceValidation(mergedDraft);
           const val = await transport.validateProfile(mergedDraft);
           if (!val.compatible) {
             const errStr = Object.values(val.fieldErrors).join(', ') || '配置不兼容';
@@ -494,10 +551,11 @@ export const ModelsView: React.FC = () => {
       providerId: prof.providerId,
       modelId: prof.modelId,
       harnessId: prof.harnessId,
-      enableReasoning: prof.enableReasoning,
-      reasoningEffort: prof.reasoningEffort || 'medium',
+      enableReasoning: supportsReasoningOff(prof.harnessId) ? prof.enableReasoning : true,
+      reasoningEffort: reasoningOptions(prof.harnessId).includes(prof.reasoningEffort || 'medium') ? prof.reasoningEffort || 'medium' : reasoningOptions(prof.harnessId)[0],
     });
     setProfileValidation(null);
+    setInterfaceValidation(null);
     setShowProfileModal(true);
   };
 
@@ -508,6 +566,7 @@ export const ModelsView: React.FC = () => {
     setProfileValidation(null);
 
     try {
+      await runInterfaceValidation(profileForm);
       const val = await transport.validateProfile(profileForm);
       setProfileValidation(val);
 
@@ -537,6 +596,7 @@ export const ModelsView: React.FC = () => {
 
   // Harness Session Migration Save Flow (Review 3 Item 6)
   const openMigrationModal = (harness: HarnessDescriptor) => {
+    setInterfaceValidation(null);
     if (harness.availability !== 'ready') return;
     const defaultProfile = profiles.find((p) => p.configuredDefault) || profiles[0];
     setMigrationTargetProfileId(defaultProfile?.id || '');
@@ -556,10 +616,11 @@ export const ModelsView: React.FC = () => {
         providerId: targetProf.providerId,
         modelId: targetProf.modelId,
         harnessId: migrationModalHarness.id,
-        enableReasoning: targetProf.enableReasoning,
-        reasoningEffort: targetProf.reasoningEffort,
+        enableReasoning: supportsReasoningOff(migrationModalHarness.id) ? targetProf.enableReasoning : true,
+        reasoningEffort: reasoningOptions(migrationModalHarness.id).includes(targetProf.reasoningEffort || 'medium') ? targetProf.reasoningEffort : reasoningOptions(migrationModalHarness.id)[0],
       };
 
+      await runInterfaceValidation(updatedForm);
       const val = await transport.validateProfile(updatedForm);
       if (!val.compatible) {
         addToast({
@@ -701,7 +762,7 @@ export const ModelsView: React.FC = () => {
                 </Button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-4">
                 {providers.map((p) => (
                   <div
                     key={p.id}
@@ -752,7 +813,7 @@ export const ModelsView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="pt-2 border-t border-console-800 flex items-center justify-between">
+                    <div className="pt-2 border-t border-console-800 flex flex-wrap gap-2 items-center justify-between">
                       <span className="text-[10px] text-console-500 font-mono">
                         已发现模型: {discoveredModelsByProvider[p.id]?.models.length ?? p.discoveredModelsCount} 个
                       </span>
@@ -780,7 +841,7 @@ export const ModelsView: React.FC = () => {
                 策略支持分别查看“配置默认值”与“当前会话运行值”。修改默认值仅对未来新建任务生效，已在运行中的会话保持不变。
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-4">
                 {profiles.map((prof) => (
                   <div
                     key={prof.id}
@@ -800,13 +861,13 @@ export const ModelsView: React.FC = () => {
                           </span>
                         </div>
                         <Badge
-                          variant={prof.applicationStatus === 'future_only' ? 'warning' : 'success'}
+                          variant={prof.applicationStatus === 'effective' ? 'success' : prof.applicationStatus === 'failed' ? 'danger' : 'warning'}
                         >
                           {({ future_only: '已保存，等待新轮次', pending: '等待执行器确认', effective: '执行器已确认', failed: '应用失败' })[prof.applicationStatus]}
                         </Badge>
                       </div>
 
-                      <div className="space-y-1.5 text-xs bg-console-950 p-3 rounded border border-console-850">
+                      <div className="space-y-1.5 text-xs bg-console-950 p-3 rounded border border-console-850 break-all">
                         <div>
                           <span className="text-console-500">服务商 ID: </span>
                           <span className="font-mono text-console-300">{prof.providerId}</span>
@@ -826,7 +887,7 @@ export const ModelsView: React.FC = () => {
                         <div className="pt-2 border-t border-console-850 text-[11px]">
                           <div className="text-console-400 font-semibold mb-0.5">当前运行中会话生效值:</div>
                           <div className="text-console-400 font-mono">
-                            Harness: {prof.effectiveSessionHarnessId || '尚无执行回执'} · 模型: {prof.effectiveSessionModelId || '尚无执行回执'}
+                            服务商: {prof.effectiveSessionProviderId || '尚无执行回执'} · Harness: {prof.effectiveSessionHarnessId || '尚无执行回执'} · 模型: {prof.effectiveSessionModelId || '尚无执行回执'}
                           </div>
                         </div>
 
@@ -841,7 +902,9 @@ export const ModelsView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="pt-2 border-t border-console-800 flex items-center justify-between">
+                    <ModelValidationResult result={prof.validation} />
+                    <div className="pt-2 border-t border-console-800 flex flex-wrap gap-2 items-center justify-between">
+                      <Button size="sm" variant="ghost" onClick={() => openHistory(prof)}>历史配置</Button>
                       <span className="text-[10px] text-console-500 font-mono">
                         更新: {new Date(prof.updatedAt).toLocaleTimeString('zh-CN')}
                       </span>
@@ -1030,12 +1093,12 @@ export const ModelsView: React.FC = () => {
       {/* Provider Add/Edit & Discovery Modal */}
       <Modal
         isOpen={showProviderModal}
-        onClose={closeProviderModal}
+        onClose={() => { if (!savingProvider) closeProviderModal(); }}
         title={editingProvider ? `编辑服务商: ${editingProvider.label}` : '添加模型服务商与模型发现'}
         maxWidth="2xl"
         footer={
           <>
-            <Button variant="ghost" onClick={closeProviderModal}>
+            <Button variant="ghost" disabled={savingProvider} onClick={closeProviderModal}>
               取消
             </Button>
             <Button
@@ -1049,7 +1112,7 @@ export const ModelsView: React.FC = () => {
           </>
         }
       >
-        <div className="space-y-4 text-xs">
+        <fieldset disabled={savingProvider} className="space-y-4 text-xs min-w-0">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="provider-label" className="block text-console-300 font-medium mb-1">
@@ -1376,18 +1439,19 @@ export const ModelsView: React.FC = () => {
               </div>
             ) : null}
           </div>
-        </div>
+        </fieldset>
+        {interfaceValidation && <ModelValidationResult result={interfaceValidation} />}
       </Modal>
 
       {/* Profile Edit Modal */}
       <Modal
         isOpen={showProfileModal}
-        onClose={() => setShowProfileModal(false)}
+        onClose={() => { if (!savingProfile) setShowProfileModal(false); }}
         title={editingProfile ? `调整模型策略: ${editingProfile.label}` : '新增模型策略'}
         maxWidth="lg"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setShowProfileModal(false)}>
+            <Button variant="ghost" disabled={savingProfile} onClick={() => setShowProfileModal(false)}>
               取消
             </Button>
             <Button
@@ -1396,16 +1460,18 @@ export const ModelsView: React.FC = () => {
               disabled={savingProfile}
               onClick={handleValidateAndSaveProfile}
             >
-              校验并保存策略
+              {validatingInterface ? '正在验证接口能力' : '验证并保存策略'}
             </Button>
           </>
         }
       >
-        <div className="space-y-4 text-xs">
+        <fieldset disabled={savingProfile} className="space-y-4 text-xs min-w-0">
           <div>
             <label htmlFor="profile-label" className="block text-console-300 font-medium mb-1">策略名称</label>
             <input
               id="profile-label"
+              disabled
+              title="现有策略名称由服务器管理"
               type="text"
               value={profileForm.label}
               onChange={(e) => setProfileForm({ ...profileForm, label: e.target.value })}
@@ -1417,6 +1483,8 @@ export const ModelsView: React.FC = () => {
             <label htmlFor="profile-scope" className="block text-console-300 font-medium mb-1">适用范围</label>
             <select
               id="profile-scope"
+              disabled
+              title="现有策略的权限范围不能更改"
               value={profileForm.scope}
               onChange={(e) =>
                 setProfileForm({ ...profileForm, scope: e.target.value as any })
@@ -1511,7 +1579,10 @@ export const ModelsView: React.FC = () => {
             <select
               id="profile-harness"
               value={profileForm.harnessId}
-              onChange={(e) => setProfileForm({ ...profileForm, harnessId: e.target.value })}
+              onChange={(e) => setProfileForm({ ...profileForm, harnessId: e.target.value,
+                enableReasoning: supportsReasoningOff(e.target.value) ? profileForm.enableReasoning : true,
+                reasoningEffort: reasoningOptions(e.target.value).includes(profileForm.reasoningEffort || 'medium') ? profileForm.reasoningEffort : reasoningOptions(e.target.value)[0],
+              })}
               className="w-full bg-console-950 border border-console-700 rounded px-2.5 py-1.5 text-console-200 focus:border-accent focus:outline-none"
             >
               {harnesses.map((h) => (
@@ -1536,6 +1607,8 @@ export const ModelsView: React.FC = () => {
               </label>
               <input
                 id="profile-reasoning"
+                disabled={!supportsReasoningOff(profileForm.harnessId)}
+                title={supportsReasoningOff(profileForm.harnessId) ? undefined : '此执行器使用推理等级设置，暂不支持关闭推理'}
                 type="checkbox"
                 checked={profileForm.enableReasoning}
                 onChange={(e) =>
@@ -1557,13 +1630,7 @@ export const ModelsView: React.FC = () => {
                   }
                   className="bg-console-900 border border-console-700 rounded px-2 py-1 text-console-200"
                 >
-                  <option value="low">低 (Low)</option>
-                  <option value="medium">中 (Medium)</option>
-                  <option value="high">高 (High)</option>
-                  <option value="xhigh">更高 (XHigh)</option>
-                  <option value="max">最大 (Max)</option>
-                  <option value="ultra">Ultra</option>
-                  <option value="off">关闭 (Off)</option>
+                  {reasoningOptions(profileForm.harnessId).map(effort => <option key={effort} value={effort}>{({ low: '低 (Low)', medium: '中 (Medium)', high: '高 (High)', xhigh: '更高 (XHigh)', max: '最大 (Max)', ultra: 'Ultra', off: '关闭' })[effort]}</option>)}
                 </select>
               </div>
             )}
@@ -1602,18 +1669,30 @@ export const ModelsView: React.FC = () => {
               ))}
             </div>
           )}
-        </div>
+        </fieldset>
+        <ModelValidationResult result={interfaceValidation} />
+      </Modal>
+
+      <Modal isOpen={!!historyProfile} onClose={() => { if (!savingProfile) setHistoryProfile(null); }} title={`历史配置: ${historyProfile?.label || ""}`} maxWidth="xl">
+        {historyLoading ? <p className="text-xs text-console-400">正在读取历史配置…</p> : profileHistory.length === 0 ? <p className="text-xs text-console-400">尚无历史配置记录；之后的配置变更会保留版本。</p> : <div className="space-y-3">
+          <p className="text-xs text-console-400">恢复仅影响新任务，运行中的任务继续使用原配置。</p>
+          {profileHistory.map(entry => <div key={entry.version} className="p-3 bg-console-950 rounded border border-console-800 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs">v{entry.version} · {new Date(entry.updatedAt).toLocaleString("zh-CN")}</span>
+              <Button size="sm" variant="outline" disabled={!canManageProfiles || savingProfile} onClick={() => restoreHistory(entry)}>恢复 v{entry.version}</Button></div>
+            <p className="font-mono text-xs text-console-400 break-all">{entry.providerId} / {entry.modelId} / {entry.harnessId}</p>
+          </div>)}
+        </div>}
       </Modal>
 
       {/* Harness Session Migration Notice Modal (Review 3 Item 6) */}
       <Modal
         isOpen={!!migrationModalHarness}
-        onClose={() => setMigrationModalHarness(null)}
+        onClose={() => { if (!savingProfile) setMigrationModalHarness(null); }}
         title="更改执行器 Harness 配置"
         maxWidth="md"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setMigrationModalHarness(null)}>
+            <Button variant="ghost" disabled={savingProfile} onClick={() => setMigrationModalHarness(null)}>
               取消
             </Button>
             <Button
@@ -1644,6 +1723,7 @@ export const ModelsView: React.FC = () => {
               </label>
               <select
                 id="migration-target-profile"
+                disabled={savingProfile}
                 value={migrationTargetProfileId}
                 onChange={(e) => setMigrationTargetProfileId(e.target.value)}
                 className="w-full bg-console-950 border border-console-700 rounded px-2.5 py-1.5 text-xs text-console-200 focus:border-accent focus:outline-none"
@@ -1662,6 +1742,7 @@ export const ModelsView: React.FC = () => {
             </div>
           </div>
         )}
+        {interfaceValidation && <ModelValidationResult result={interfaceValidation} />}
       </Modal>
     </div>
   );

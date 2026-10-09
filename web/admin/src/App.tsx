@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { DemoBanner } from './components/DemoBanner';
@@ -18,10 +18,12 @@ import { LoginView } from './views/LoginView';
 const MainLayout: React.FC = () => {
   const { activeTab, mode, bootstrap } = useApp();
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => { mainRef.current?.scrollTo({ top: 0 }); }, [activeTab, mode]);
   if (mode === 'live' && !bootstrap) return <LoginView />;
 
   return (
-    <div className="min-h-screen bg-console-950 text-console-100 flex flex-col font-sans">
+    <div className="console-shell bg-console-950 text-console-100 flex flex-col font-sans">
       {/* Persistent Demo / Live Indicator Banner */}
       <DemoBanner />
 
@@ -29,7 +31,7 @@ const MainLayout: React.FC = () => {
       <Header onToggleMobileSidebar={() => setMobileSidebarOpen(true)} />
 
       {/* Main Body */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
         {/* Responsive Sidebar */}
         <Sidebar
           mobileOpen={mobileSidebarOpen}
@@ -37,7 +39,8 @@ const MainLayout: React.FC = () => {
         />
 
         {/* Content Destination Area */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 max-w-7xl w-full mx-auto">
+        <main ref={mainRef} id="main-content" tabIndex={-1} className="console-scroll flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden" aria-label="控制台内容">
+          <div className="px-4 sm:px-6 lg:px-8 py-6 max-w-7xl w-full mx-auto">
           {activeTab === 'workbench' && <WorkbenchView />}
           {activeTab === 'tasks' && <TasksView />}
           {activeTab === 'conversations' && <ConversationsView />}
@@ -45,6 +48,7 @@ const MainLayout: React.FC = () => {
           {activeTab === 'models' && <ModelsView />}
           {activeTab === 'knowledge' && <KnowledgeView />}
           {activeTab === 'system' && <SystemView />}
+          </div>
         </main>
       </div>
 

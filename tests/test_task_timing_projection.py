@@ -1,0 +1,84 @@
+import ast
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from infra.admin_panel.projection import LedgerProjection
+
+
+class TimingProjection(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'bridge.db'
+        with self.bridge() as db:
+            for name in ('store.py','task_ledger.py','conversation_state.py'):
+                tree = ast.parse((ROOT/'plugin/astrbot_plugin_codex_qq_bridge'/name).read_text(encoding='utf-8'))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr=='executescript' and isinstance(node.args[0], ast.Constant):
+                        db.executescript(node.args[0].value)
+            db.execute("INSERT INTO chats(umo,scope,peer_id,workspace_id,created_at,updated_at) VALUES('one','private','a','w',100,110)")
+            db.execute("""INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at)
+                VALUES('t','one','a','calculate','hapi','normal','completed','391',100,110,110,110)""")
+        self.projection = LedgerProjection(SimpleNamespace(bridge=self.bridge))
+
+    @contextmanager
+    def bridge(self):
+        db = sqlite3.connect(self.path)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def test_old_database_without_observation_table_keeps_unknown_metrics(self):
+        with self.bridge() as db:
+            db.execute('DROP TABLE task_runtime_observations')
+        item = self.projection.tasks(task_id='t')
+        self.assertEqual(item['timing']['source'], 'ledger')
+        for name in ('firstTokenMs','modelCallCount','queueMs','executionMs','totalMs','toolCallCount'):
+            self.assertIsNone(item['timing'][name], name)
+        self.assertEqual(item['deliveryStatus'], 'unknown')
+
+    def test_real_receipts_and_latest_profile_keep_separate_durations(self):
+        snapshot = {'receivedAt':100,'executionStartedAt':101,'requestAcceptedAt':103,
+                    'firstOutputObservedAt':104,'terminalObservedAt':109,'phase':'awaiting_delivery',
+                    'runtimeSubmissionCount':1,'toolCallCount':2,'sharedRun':True,
+                    'executionProfile':{'modelId':'real-model','runtimeModelId':'route-secret-free','harnessId':'codex','profileVersion':4}}
+        with self.bridge() as db:
+            db.execute('INSERT INTO task_runtime_observations VALUES(?,?,?,?,?)', ('t','r',json.dumps(snapshot),101,109))
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','final','hash','final','sent','[{\"message_id\":7}]',109)")
+            db.execute("INSERT INTO task_receipts VALUES('t','qq_sent','m:final','final',110)")
+        item = self.projection.tasks(task_id='t')
+        timing = item['timing']
+        self.assertEqual(item['assignedModel'], 'real-model')
+        self.assertEqual(timing['queueMs'],1000)
+        self.assertEqual(timing['preparationMs'],2000)
+        self.assertEqual(timing['timeToFirstOutputMs'],1000)
+        self.assertEqual(timing['executionMs'],8000)
+        self.assertEqual(timing['deliveryMs'],1000)
+        self.assertEqual(timing['totalMs'],10000)
+        self.assertTrue(timing['sharedRun'])
+        self.assertEqual(timing['phase'],'completed')
+        self.assertIsNone(timing['modelCallCount'])
+        self.assertIsNone(timing['firstTokenMs'])
+
+    def test_result_without_verified_delivery_cannot_produce_total_or_delivery_duration(self):
+        with self.bridge() as db:
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','final','hash','final','sent','',109)")
+            db.execute("INSERT INTO task_receipts VALUES('t','qq_sent','m:final','final',110)")
+        timing = self.projection.tasks(task_id='t')['timing']
+        self.assertIsNone(timing['replyDeliveredAt'])
+        self.assertIsNone(timing['totalMs'])
+        self.assertIsNone(timing['deliveryMs'])
+
+
+if __name__ == '__main__': unittest.main()

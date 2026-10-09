@@ -129,12 +129,12 @@ export const Modal: React.FC<ModalProps> = ({
       <div
         ref={containerRef}
         tabIndex={-1}
-        className={`w-full ${maxWidthClasses[maxWidth]} bg-console-900 border border-console-700 rounded-lg shadow-2xl flex flex-col max-h-[90vh] overflow-hidden focus:outline-none`}
+        className={`w-full min-w-0 ${maxWidthClasses[maxWidth]} bg-console-900 border border-console-700 rounded-lg shadow-2xl flex flex-col max-h-[calc(100dvh-2rem)] overflow-hidden focus:outline-none`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-console-800 shrink-0">
-          <div>
+          <div className="min-w-0 break-words">
             <h2 id={titleId} className="text-base font-semibold text-console-100">
               {title}
             </h2>
@@ -144,7 +144,7 @@ export const Modal: React.FC<ModalProps> = ({
           </div>
           <button
             onClick={() => onCloseRef.current()}
-            className="text-console-400 hover:text-content-strong p-1 rounded hover:bg-console-800 transition-colors"
+            className="shrink-0 ml-2 text-console-400 hover:text-content-strong p-1 rounded hover:bg-console-800 transition-colors"
             aria-label="关闭对话框 (Escape)"
           >
             <X className="w-5 h-5" />
@@ -152,13 +152,13 @@ export const Modal: React.FC<ModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="p-5 overflow-y-auto space-y-4 text-sm text-console-200">
+        <div className="console-scroll min-h-0 p-4 sm:p-5 overflow-y-auto space-y-4 text-sm text-console-200 break-words">
           {children}
         </div>
 
         {/* Footer */}
         {footer && (
-          <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-console-800 bg-console-950/60 shrink-0">
+          <div className="flex flex-wrap items-center justify-end gap-2 px-4 sm:px-5 py-3 border-t border-console-800 bg-console-950/60 shrink-0">
             {footer}
           </div>
         )}
@@ -280,18 +280,18 @@ export const Drawer: React.FC<DrawerProps> = ({
         className={`relative w-full ${widthClasses[width]} bg-console-900 border-l border-console-700 shadow-2xl flex flex-col h-full overflow-hidden z-10 focus:outline-none`}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-console-800 shrink-0 bg-console-900">
-          <h2 id={titleId} className="text-base font-semibold text-console-100">
+          <h2 id={titleId} className="min-w-0 break-words text-base font-semibold text-console-100">
             {title}
           </h2>
           <button
             onClick={() => onCloseRef.current()}
-            className="text-console-400 hover:text-content-strong p-1 rounded hover:bg-console-800 transition-colors"
+            className="shrink-0 ml-2 text-console-400 hover:text-content-strong p-1 rounded hover:bg-console-800 transition-colors"
             aria-label="关闭抽屉 (Escape)"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto flex-1 space-y-4 text-sm text-console-200">
+        <div className="console-scroll min-h-0 p-4 sm:p-5 overflow-y-auto flex-1 space-y-4 text-sm text-console-200 break-words">
           {children}
         </div>
       </div>

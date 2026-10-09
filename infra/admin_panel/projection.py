@@ -27,6 +27,39 @@ def version(row):
     return int(hashlib.sha256(json.dumps(dict(row), sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
 
 
+def runtime_timing(task, observation, delivered_at):
+    """Unknown measurements stay null; polling output is not the first token."""
+    snapshot = decode(observation['snapshot'], {}) if observation else {}
+    def delta(start, end):
+        if not isinstance(start, (int,float)) or not isinstance(end, (int,float)) or end < start:
+            return None
+        return round((end-start)*1000)
+    received = snapshot.get('receivedAt') or task['created_at']
+    started = snapshot.get('executionStartedAt')
+    accepted = snapshot.get('requestAcceptedAt')
+    first = snapshot.get('firstOutputObservedAt')
+    terminal = snapshot.get('terminalObservedAt')
+    ended = snapshot.get('endedAt')
+    phase = snapshot.get('phase', 'unknown')
+    if task['status'] == 'completed' and delivered_at:
+        phase = 'completed'
+    elif task['status'] in ('failed','blocked','cancelled','interrupted'):
+        phase = 'blocked'
+    elif task['status'] == 'queued':
+        phase = 'queued'
+    return dict(source='runtime_observed' if observation else 'ledger',
+        runId=observation['run_id'] if observation else None, sharedRun=bool(snapshot.get('sharedRun')),
+        phase=phase, **{key:now_iso(value) if value else None for key,value in dict(
+            receivedAt=received, executionStartedAt=started, requestAcceptedAt=accepted,
+            firstOutputObservedAt=first, terminalObservedAt=terminal, replyDeliveredAt=delivered_at).items()},
+        queueMs=delta(received,started), preparationMs=delta(started,accepted),
+        timeToFirstOutputMs=delta(accepted,first), executionMs=delta(started,terminal or ended),
+        deliveryMs=delta(terminal,delivered_at), totalMs=delta(received,delivered_at),
+        runtimeSubmissionCount=snapshot.get('runtimeSubmissionCount'), toolCallCount=snapshot.get('toolCallCount'),
+        modelCallCount=None, firstTokenMs=None,
+        unknownReason='执行器未提供逐次模型调用或首 token 事件；首个输出时间来自轮询观察，非首 token 时间。' if observation else '历史任务未记录执行阶段，不能推算模型调用次数或首 token 时间。')
+
+
 class LedgerProjection:
     def __init__(self, state):
         self.state = state
@@ -34,6 +67,7 @@ class LedgerProjection:
     def tasks(self, query=None, task_id=None):
         query = query or {}
         with self.state.bridge() as db:
+            has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runtime_observations'").fetchone())
             sql = 'SELECT t.*,c.scope,c.peer_id FROM tracked_tasks t LEFT JOIN chats c ON c.umo=t.umo'
             rows = db.execute(sql + (' WHERE t.id=?' if task_id else ' ORDER BY t.updated_at DESC LIMIT 500'), (task_id,) if task_id else ()).fetchall()
             output = []
@@ -53,6 +87,9 @@ class LedgerProjection:
                     else:
                         delivery = 'pending'
                 result = 'success' if status == 'completed' and r['result'] else 'failure' if status == 'failed' else 'partial' if r['result'] else 'none'
+                observation = db.execute('SELECT * FROM task_runtime_observations WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1', (r['id'],)).fetchone() if has_observations else None
+                profile = decode(observation['snapshot'], {}).get('executionProfile') if observation else None
+                delivered = db.execute("SELECT MAX(created_at) FROM task_receipts WHERE task_id=? AND kind='qq_sent' AND detail='final'", (r['id'],)).fetchone()[0] if delivery == 'delivered' else None
                 original = '\n\n'.join(safe(m['text']) for m in messages) or safe(r['title'])
                 item = dict(id=r['id'], title=safe(r['title'],160), originalGoal=original,
                     ownerId=r['owner'], ownerName=next((m['sender_name'] for m in messages if m['sender_id']==r['owner']),r['owner']),
@@ -63,6 +100,11 @@ class LedgerProjection:
                     createdAt=now_iso(r['created_at']),updatedAt=now_iso(r['updated_at']),version=version(r),
                     activeTurnId=r['turn_id'] or None, messages=[],attachments=[],events=[],childTaskIds=[],outputArtifacts=[],allowedActions=[],
                     deliveryReceipt={'unknownReason':'账本尚无可确认的 QQ 送达回执'} if delivery=='unknown' else None)
+                item['timing'] = runtime_timing(r, observation, delivered)
+                item['executionProfile'] = profile
+                if profile:
+                    item['assignedModel'] = profile.get('modelId', '')
+                    item['assignedHarness'] = profile.get('harnessId', item['assignedHarness'])
                 item['messages'] = [dict(id=str(m['id']),taskId=r['id'],senderId=m['sender_id'],senderName=m['sender_name'],senderRole='user',content=safe(m['text']),timestamp=now_iso(m['sent_at']),rawMessageId=m['message_id']) for m in messages]
                 if r['result']:
                     item['messages'].append(dict(id=r['id']+'-result',taskId=r['id'],senderId='executor',senderName='执行器',senderRole='assistant',content=safe(r['result']),timestamp=now_iso(r['updated_at'])))

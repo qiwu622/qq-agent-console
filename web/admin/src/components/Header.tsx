@@ -31,13 +31,13 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileSidebar }) => {
           <Menu className="w-5 h-5" />
         </button>
 
-        <div className="flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded bg-accent/20 border border-accent/40 flex items-center justify-center text-accent">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="hidden sm:flex shrink-0 w-7 h-7 rounded bg-accent/20 border border-accent/40 items-center justify-center text-accent">
             <Terminal className="w-4 h-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold tracking-wide text-console-100">
+              <h1 className="text-sm font-semibold tracking-wide text-console-100 truncate">
                 QQ Agent 控制台
               </h1>
               {bootstrap && (

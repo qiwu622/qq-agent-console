@@ -30,6 +30,7 @@ from .stream_io import read_stream_limited
 from .turn_queue import QueueRejected
 from .reply_contract import unrelated_clock_reply
 from .runtime_profiles import read_profile, acknowledge_profile
+from .deployment_guard import DeploymentDeferred, active_deployment_lease
 
 
 QQ_REPLY_RE = re.compile(r"\[\[QQ_REPLY\]\](.*?)\[\[/QQ_REPLY\]\]", re.S)
@@ -48,6 +49,10 @@ class CodexTurnError(RuntimeError):
         self.history_rejected = history_rejected
 
 
+class SessionTransitionBlocked(RuntimeError):
+    """A previous run must remain intact while a new profile waits."""
+
+
 @dataclass
 class BridgeResult:
     text: str = ""
@@ -63,6 +68,12 @@ class BridgeResult:
 
 
 class CodexBridgeRuntime:
+    DeploymentDeferred = DeploymentDeferred
+
+    @staticmethod
+    def deployment_paused(db_path):
+        return active_deployment_lease(db_path) is not None
+
     def __init__(
         self,
         config,
@@ -70,6 +81,7 @@ class CodexBridgeRuntime:
         permission_callback,
         progress_callback=None,
         run_context_callback=None,
+        observation_callback=None,
     ):
         self.config = config
         self._panel_profile = ContextVar('qq_panel_profile', default={})
@@ -77,6 +89,8 @@ class CodexBridgeRuntime:
         self.permission_callback = permission_callback
         self.progress_callback = progress_callback
         self.run_context_callback = run_context_callback
+        self.observation_callback = observation_callback
+        self._observation = ContextVar('qq_runtime_observation', default=None)
         self.admin_client = AsyncHapiClient(
             endpoint=str(config.get("hapi_endpoint", "")).rstrip("/"),
             access_token=str(config.get("access_token", "")),
@@ -109,8 +123,53 @@ class CodexBridgeRuntime:
     def _runtime_setting(self, key, default):
         variable = getattr(self, '_panel_profile', None)
         profile = variable.get() if variable else {}
+        if key == 'model' and profile.get('runtimeModelId'):
+            return profile['runtimeModelId']
         name = {'model':'modelId','reasoning_effort':'reasoningEffort'}.get(key)
         return profile.get(name, self.config.get(key, default))
+
+    async def _observe(self, **fields):
+        variable = getattr(self, '_observation', None)
+        observation = variable.get() if variable else None
+        if observation is None:
+            return
+        observation.update(fields)
+        callback = getattr(self, 'observation_callback', None)
+        if callback:
+            # Telemetry is best-effort and cannot retry an operation or turn a
+            # successfully delivered result into a failed user task.
+            try:
+                result = callback(observation['_chat'], {k:v for k,v in observation.items() if not k.startswith('_')})
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.warning('Runtime observation could not be persisted')
+
+    def _observed_profile(self):
+        variable = getattr(self, '_panel_profile', None)
+        profile = variable.get() if variable else {}
+        return {'modelId':profile.get('modelId', self.config.get('model', 'gpt-5.6-sol')),
+                'providerId':profile.get('providerId', ''), 'harnessId':profile.get('harnessId', 'codex'),
+                'profileVersion':profile.get('version'), 'runtimeModelId':profile.get('runtimeModelId')}
+
+    async def _observe_messages(self, sid, messages):
+        variable = getattr(self, '_observation', None)
+        observation = variable.get() if variable else None
+        if observation is None or not messages:
+            return
+        seen = observation.setdefault('_tool_ids', set())
+        for message in messages:
+            content = message.get('content') or {}
+            if content.get('role') not in ('agent', 'assistant'):
+                continue
+            inner = content.get('content') or {}
+            data = inner.get('data') or {} if isinstance(inner, dict) else {}
+            if data.get('type') == 'tool-call':
+                reference = data.get('callId') or data.get('call_id') or data.get('id') or str(message.get('seq'))
+                seen.add((sid, str(reference)))
+            if self._codex_message(content) and not observation.get('firstOutputObservedAt'):
+                observation['firstOutputObservedAt'] = time.time()
+        await self._observe(toolCallCount=len(seen), phase='executing')
 
     async def run(
         self, **kwargs,
@@ -119,24 +178,39 @@ class CodexBridgeRuntime:
         gates = getattr(self, '_request_gates', None)
         gate = gates['normal' if mode == 'normal' else 'admin'] if gates else self._request_gate
         await gate.acquire()
+        if active_deployment_lease(getattr(getattr(self, 'store', None), 'path', None)):
+            gate.release()
+            raise DeploymentDeferred('deployment lease active; executor input was not submitted')
         profile_token = None
+        observation_token = None
         profile = {}
         try:
+            if not hasattr(self, '_observation'):
+                self._observation = ContextVar('qq_runtime_observation', default=None)
+            observation_token = self._observation.set({'runId':uuid.uuid4().hex, '_chat':chat,
+                'runtimeSubmissionCount':0, 'toolCallCount':0, 'executionStartedAt':time.time()})
             if getattr(self, '_panel_profile', None) is not None and getattr(self.store, 'path', None):
                 profile_token = self._panel_profile.set(read_profile(self.store.path, mode))
             timeout = max(300, min(int(self.config.get('task_execution_timeout', 1800)), 1800))
             budget=asyncio.timeout(timeout)
             async with budget:
                 profile = self._panel_profile.get() if getattr(self, '_panel_profile', None) else {}
+                await self._observe(phase='preparing')
                 if profile.get('harnessId') in ('claude-code', 'deepseek-harness'):
                     from .native_runtime import run_native
-                    return await run_native(self, **kwargs)
-                return await self._run(**kwargs)
+                    await self._observe(runtimeSubmissionCount=None, toolCallCount=None)
+                    result = await run_native(self, **kwargs)
+                else:
+                    result = await self._run(**kwargs)
+                await self._observe(phase='awaiting_delivery', terminalObservedAt=time.time())
+                return result
         except TimeoutError as exc:
+            await self._observe(phase='blocked')
             reason=f'任务达到 {timeout} 秒执行上限' if budget.expired() else '执行器接口连接超时'
             raise TimeoutError(str(exc) or reason+'，进度已保留，需核对后继续') from exc
-        except (Exception, asyncio.CancelledError):
-            if mode == 'normal' and profile.get('harnessId', 'codex') == 'codex':
+        except (Exception, asyncio.CancelledError) as exc:
+            await self._observe(phase='blocked')
+            if mode == 'normal' and profile.get('harnessId', 'codex') == 'codex' and not isinstance(exc, SessionTransitionBlocked):
                 # A failed/cancelled turn must never become the next user's session.
                 sid = chat.get('public_session_id')
                 self.store.set_session(chat['umo'], mode, None)
@@ -150,6 +224,9 @@ class CodexBridgeRuntime:
                         logger.warning('Public session cleanup timed out for %s', sid[:8])
             raise
         finally:
+            await self._observe(endedAt=time.time())
+            if observation_token is not None:
+                self._observation.reset(observation_token)
             if profile_token is not None:
                 self._panel_profile.reset(profile_token)
             restore=getattr(self,'_correction_modes',{}).pop(chat.get('umo',''),None)
@@ -179,9 +256,9 @@ class CodexBridgeRuntime:
             sid = await self._ensure_session(client, chat, mode, workspace, project, task)
             variable = getattr(self, '_panel_profile', None)
             if variable and variable.get():
-                observed = await session_ops.fetch_session_detail(client, sid)
-                if self._session_uses_defaults(observed):
-                    acknowledge_profile(self.store.path, mode, variable.get(), sid)
+                await self._confirm_session_profile(client, sid)
+                acknowledge_profile(self.store.path, mode, variable.get(), sid)
+                await self._observe(executionProfile=self._observed_profile())
             self.store.audit('runtime_stage','session_ready',umo=chat['umo'])
             if '@@QQ_CONTEXT_ENDPOINT@@' in prompt:
                 detail = await session_ops.fetch_session_detail(client,sid)
@@ -200,10 +277,15 @@ class CodexBridgeRuntime:
             wire_attachments=[{k:v for k,v in a.items() if k in ('id','filename','mimeType','size','path')} for a in attachments]
             request_id='qq-'+uuid.uuid4().hex
             self.store.audit('runtime_stage','message_send_started request='+request_id,umo=chat['umo'])
+            observation = self._observation.get() if getattr(self, '_observation', None) else None
+            await self._observe(runtimeSubmissionCount=(observation or {}).get('runtimeSubmissionCount',0)+1,
+                                sessionId=sid)
             ok, description = await session_ops.send_message(client, sid, prompt, wire_attachments, request_id=request_id)
             if not ok:
                 raise RuntimeError(description)
             self.store.audit('runtime_stage','message_accepted request='+request_id,umo=chat['umo'])
+            if observation is not None and not observation.get('requestAcceptedAt'):
+                await self._observe(requestAcceptedAt=time.time(), phase='waiting_model')
             await self._publish_run_context(chat['umo'], client, sid, workspace, mode, input_ready=True,
                                             attachment_receipts=attachments, baseline=baseline, request_id=request_id,
                                             correction_readonly=corrected)
@@ -317,6 +399,23 @@ class CodexBridgeRuntime:
             raise RuntimeError("电脑管理员任务上下文缺失")
         key = "admin_session_id" if mode == "server" else "public_session_id"
         sid = (task or {}).get("session_id") if mode == "pc_admin" else chat.get(key)
+        profile_variable = getattr(self, '_panel_profile', None)
+        route_id = (profile_variable.get() if profile_variable else {}).get('runtimeModelId')
+        if sid and route_id:
+            # Provider histories can contain opaque provider-specific reasoning.
+            # A route change affects a new idle conversation, never a live turn.
+            # Keep the old session intact for inspection instead of abort/replay.
+            try:
+                detail = await session_ops.fetch_session_detail(client, sid)
+            except Exception as exc:
+                raise SessionTransitionBlocked('无法确认旧模型会话状态，新配置尚未接管；旧任务和请求保留') from exc
+            if str(detail.get('model') or '') != route_id:
+                if detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
+                    raise SessionTransitionBlocked('旧模型会话仍在执行、等待审批或状态未知，新配置等待该轮结束；未重放请求')
+                self.store.audit('profile_session_detached', f'mode={mode} sid={sid}', umo=chat['umo'])
+                self.store.set_session(chat['umo'], mode, None)
+                chat[key] = None
+                sid = None
         if sid:
             try:
                 detail = await session_ops.fetch_session_detail(client, sid)
@@ -382,6 +481,23 @@ class CodexBridgeRuntime:
                 "无法为历史 Codex 会话应用默认模型设置: "
                 f"model={model_message}; effort={effort_message}"
             )
+
+    async def _confirm_session_profile(self, client, sid):
+        """Do not send a user's task until the executor confirms the choice."""
+        monotonic = getattr(self, '_monotonic', time.monotonic)
+        deadline = monotonic() + 5
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                detail = await asyncio.wait_for(session_ops.fetch_session_detail(client, sid), remaining)
+            except asyncio.TimeoutError:
+                break
+            if self._session_uses_defaults(detail):
+                return
+            await asyncio.sleep(min(.5, remaining))
+        raise CodexTurnError('执行器尚未确认所选模型与推理设置，本次请求未发送；请核对配置后继续')
 
     def _session_uses_defaults(self, detail: dict) -> bool:
         return (
@@ -578,10 +694,11 @@ class CodexBridgeRuntime:
             if new_messages and min(int(m.get("seq", 0)) for m in new_messages) > last_seen_seq + 1:
                 saw_execution = True  # Incomplete history cannot prove replay is safe.
             saw_execution = saw_execution or self._has_execution(new_messages)
-            self._raise_turn_failure(new_messages, allow_retry=not saw_execution)
             unseen_messages = [
                 m for m in new_messages if int(m.get("seq", 0)) > last_seen_seq
             ]
+            await self._observe_messages(sid, unseen_messages)
+            self._raise_turn_failure(new_messages, allow_retry=not saw_execution)
             text = self._best_agent_text(new_messages)
             ready_after = self._has_ready_after_reply(new_messages)
             now = monotonic()
@@ -603,6 +720,7 @@ class CodexBridgeRuntime:
                     stable_text, stable_count = text, 0
                 if not thinking and ready_after:
                     self._terminal_seq=max(int(m.get('seq',0)) for m in new_messages)
+                    await self._observe(phase='awaiting_delivery', terminalObservedAt=time.time())
                     return text
             if inactive_since is not None and now - inactive_since >= 5:
                 raise CodexTurnError('Codex 执行器已离线，本轮未完成')

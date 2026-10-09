@@ -19,6 +19,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from infra.admin_panel.app import create_app, PREFIX
 from infra.admin_panel.state import ApiFailure, PanelState
 from infra.admin_panel.integrations import validate_url
+from infra.admin_panel.model_validation import fingerprint
 
 
 def canonical_schema(path):
@@ -113,6 +114,8 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_profiles_wait_for_matching_runtime_ack(self):
         await self.login()
+        candidate={**self.panel.state.get('profile','admin'),'modelId':'next-model'}
+        self.panel.state.put('model_validation','next-model-observation',dict(status='passed',fingerprint=fingerprint(self.panel.state,candidate),createdAt='today',checks=[dict(capability=c,status='passed') for c in ('text','tools','images')]),create=True)
         r,p=await self.mutate('PUT','/profiles/admin',dict(expectedVersion=1,modelId='next-model'))
         self.assertEqual(r.status,200);self.assertEqual(p['applicationStatus'],'future_only')
         handoff=json.loads((self.root/'admin-panel/runtime-profiles.json').read_text())

@@ -44,6 +44,10 @@ class TaskLedger:
               id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL,
               detail TEXT NOT NULL, created_at REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS task_event_task ON task_events(task_id,id DESC);
+            CREATE TABLE IF NOT EXISTS task_runtime_observations (
+              task_id TEXT NOT NULL, run_id TEXT NOT NULL, snapshot TEXT NOT NULL,
+              created_at REAL NOT NULL, updated_at REAL NOT NULL,
+              PRIMARY KEY(task_id,run_id));
             CREATE TABLE IF NOT EXISTS knowledge_entries (
               id TEXT PRIMARY KEY, umo TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL,
               value TEXT NOT NULL, source TEXT NOT NULL, owner TEXT NOT NULL,
@@ -135,6 +139,38 @@ class TaskLedger:
     def events(self, task_id, limit=12):
         with self.db() as db:
             return [dict(r) for r in db.execute('SELECT kind,detail,created_at FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT ?', (task_id, limit))]
+
+    def observe_runtime(self, task_id, run_id, snapshot):
+        """Persist executor observations without treating them as task completion.
+
+        A shared group run may serve several tasks. Its counts belong to the run,
+        not individually attributable model API calls. Never persist prompts or
+        credentials in this telemetry table.
+        """
+        self.observe_runtimes(run_id, {task_id: snapshot})
+
+    def observe_runtimes(self, run_id, snapshots):
+        """One transaction per poll even when many people share an execution."""
+        allowed = {'phase', 'receivedAt', 'executionStartedAt', 'requestAcceptedAt',
+                   'firstOutputObservedAt', 'terminalObservedAt', 'endedAt',
+                   'runtimeSubmissionCount', 'toolCallCount', 'sharedRun',
+                   'executionProfile', 'sessionId'}
+        now = self.clock()
+        with self.db() as db:
+            for task_id, snapshot in snapshots.items():
+                clean = {key: value for key, value in snapshot.items() if key in allowed}
+                if isinstance(clean.get('executionProfile'), dict):
+                    clean['executionProfile'] = {key: value for key, value in clean['executionProfile'].items()
+                        if key in {'providerId', 'modelId', 'harnessId', 'profileVersion', 'runtimeModelId'}}
+                if not db.execute('SELECT 1 FROM tracked_tasks WHERE id=?', (task_id,)).fetchone():
+                    continue
+                previous = db.execute('SELECT snapshot FROM task_runtime_observations WHERE task_id=? AND run_id=?',
+                                      (task_id, run_id)).fetchone()
+                merged = json.loads(previous['snapshot']) if previous else {}
+                merged.update(clean)
+                db.execute('''INSERT INTO task_runtime_observations VALUES(?,?,?,?,?)
+                    ON CONFLICT(task_id,run_id) DO UPDATE SET snapshot=excluded.snapshot,updated_at=excluded.updated_at''',
+                    (task_id, run_id, json.dumps(merged, ensure_ascii=False), now, now))
 
     def finish(self, task_id, status='completed', *, result='', error='', artifacts=None):
         children = self.children(task_id)

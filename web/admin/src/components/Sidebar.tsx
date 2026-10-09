@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useApp, NavigationTab } from '../context/AppContext';
 import {
   LayoutDashboard,
@@ -35,6 +35,24 @@ const NAV_ITEMS: NavItem[] = [
 
 export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) => {
   const { activeTab, setActiveTab, mode, bootstrap } = useApp();
+  const mobileRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const frame = requestAnimationFrame(() => mobileRef.current?.querySelector<HTMLButtonElement>('button')?.focus());
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); onCloseMobile(); }
+      if (event.key === 'Tab') {
+        const buttons = mobileRef.current?.querySelectorAll<HTMLButtonElement>('button');
+        if (!buttons?.length) return;
+        const first = buttons[0], last = buttons[buttons.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
+    window.addEventListener('keydown', keydown);
+    return () => { cancelAnimationFrame(frame); window.removeEventListener('keydown', keydown); previous?.focus(); };
+  }, [mobileOpen, onCloseMobile]);
 
   const handleNav = (tab: NavigationTab) => {
     setActiveTab(tab);
@@ -56,7 +74,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
       </div>
 
       {/* Navigation List */}
-      <nav className="flex-1 py-3 px-2 space-y-1 overflow-y-auto" aria-label="控制台主要导航">
+      <nav className="console-scroll flex-1 min-h-0 py-3 px-2 space-y-1 overflow-y-auto" aria-label="控制台主要导航">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.key;
@@ -65,6 +83,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
               key={item.key}
               onClick={() => handleNav(item.key)}
               data-testid={`nav-item-${item.key}`}
+              aria-current={isActive ? 'page' : undefined}
               className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md text-left text-sm font-medium transition-colors ${
                 isActive
                   ? 'bg-accent/15 text-accent border border-accent/30 font-semibold'
@@ -88,10 +107,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
       </nav>
 
       {/* Footer / Truthful Status (Review point 6) */}
-      <div className="p-3 border-t border-console-800 text-[11px] text-console-400 space-y-1">
+      <div className="shrink-0 p-3 border-t border-console-800 text-[11px] text-console-400 space-y-1">
         <div className="flex items-center justify-between">
           <span className="text-console-500">控制台版本:</span>
-          <span className="font-mono text-console-300">v1.0.0</span>
+          <span className="font-mono text-console-300">{bootstrap?.instance.version || '尚未读取'}</span>
         </div>
         <div className="flex items-center justify-between">
           <span className="text-console-500">运行模式:</span>
@@ -120,7 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
   return (
     <>
       {/* Desktop static sidebar */}
-      <aside className="hidden md:block w-56 lg:w-60 shrink-0 h-[calc(100vh-3.5rem)] sticky top-14">
+      <aside className="hidden md:block w-56 lg:w-60 shrink-0 min-h-0 h-full">
         {navContent}
       </aside>
 
@@ -132,7 +151,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onCloseMobile }) =
           aria-modal="true"
           aria-label="手机端导航抽屉"
         >
-          <div className="w-64 max-w-[80vw] h-full shadow-2xl">
+          <div ref={mobileRef} className="w-64 max-w-[80vw] h-full shadow-2xl">
             {navContent}
           </div>
           <div className="flex-1" onClick={onCloseMobile} aria-hidden="true" />

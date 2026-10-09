@@ -37,6 +37,7 @@ from .event_routing import (
     should_dispatch,
 )
 from .context_server import ScopedContextServer
+from .transport_health import probe_transport
 from .desktop_codex_tools import DesktopCodexTools
 from .favorite_emoji import QQFavoriteEmojiService
 from .qq_tool_bridge import AstrBotQQToolBridge
@@ -125,6 +126,7 @@ class CodexQQBridgePlugin(Star):
             self._permission_decision,
             self._admin_progress,
             self._register_active_run,
+            self._record_runtime_observation,
         )
         self.favorite_emoji_service = QQFavoriteEmojiService(
             run_resolver=self._resolve_favorite_run,
@@ -160,6 +162,7 @@ class CodexQQBridgePlugin(Star):
             int(config.get("max_file_mb", 10)),
             tool_lister=self._list_qq_tools,
             tool_caller=self._call_qq_tool,
+            health_reader=lambda platform_id: probe_transport(self.context, platform_id),
         )
         self._turn_queue = TurnQueue(config)
         self._group_inboxes = {}
@@ -326,6 +329,10 @@ class CodexQQBridgePlugin(Star):
             return
 
         event.stop_event()
+        if not command and self._deployment_paused():
+            self._conversation_state().admit(message_row_id)
+            self.store.audit('deployment_deferred',f'message_row_id={message_row_id}',umo=umo)
+            return
         if not command and ((scope == 'group' and self.config.get('group_live_inbox', True)) or
                             (scope == 'private' and self.config.get('private_live_inbox', True))):
             await self._accept_group_message(event, message_row_id, clean_text, sources)
@@ -351,7 +358,7 @@ class CodexQQBridgePlugin(Star):
             else:
                 self.store.audit('request_started', f'message_row_id={message_row_id}', umo=umo, sender_id=sender_id)
                 success = await self._dispatch(event, chat, sender_id, clean_text, sources)
-                if ticket.limited:
+                if ticket.limited and success is not None:
                     self._turn_queue.record_result(umo, success is True)
         except QueueRejected as exc:
             self.store.audit('request_rejected', str(exc), umo=umo, sender_id=sender_id)
@@ -371,6 +378,8 @@ class CodexQQBridgePlugin(Star):
 
     async def _accept_group_message(self, event, row_id, text, sources):
         umo = str(event.unified_msg_origin)
+        if self._deployment_paused():
+            return  # Already durably admitted; the scheduler resumes after expiry.
         if not hasattr(self, '_group_inboxes'):
             self._group_inboxes = {}
         inbox = self._group_inboxes.get(umo)
@@ -413,6 +422,8 @@ class CodexQQBridgePlugin(Star):
             # Coalesce a burst without a public queue acknowledgement.
             await asyncio.sleep(.3)
             while inbox.pending():
+                if self._deployment_paused():
+                    return
                 batch = list(inbox.pending())
                 chat = self.store.get_chat(umo)
                 if self._server_mode_allowed(chat, batch[0]['sender_id']) and chat.get('mode') != 'pc_admin':
@@ -426,7 +437,8 @@ class CodexQQBridgePlugin(Star):
                 prompt = json.dumps(inbox.snapshot(), ensure_ascii=False)
                 success = await self._dispatch(batch[0]['event'], chat, batch[0]['sender_id'], prompt,
                                                [s for x in batch for s in x['sources']])
-                self._turn_queue.record_result(umo, success is True)
+                if success is not None:
+                    self._turn_queue.record_result(umo, success is True)
                 # A delivered request is never replayed after ambiguous tool/transport failure.
                 notified=set()
                 for item in inbox.pending():
@@ -865,6 +877,21 @@ class CodexQQBridgePlugin(Star):
                 sender_id=sender_id,
             )
             return True
+        except CodexBridgeRuntime.DeploymentDeferred:
+            # This exception is emitted only before runtime submission. Never
+            # reset a task after model/tool work has started.
+            inbox = chat.get('_group_inbox')
+            if inbox:
+                for message_id in chat.get('_group_batch', []):
+                    item = inbox.items[message_id]
+                    item['seen'] = False
+                    inbox.mark(item, 'queued')
+            elif chat.get('_message_row_id'):
+                self._conversation_state().admit(chat['_message_row_id'])
+            if task:
+                self.store.update_admin_task(task['id'],status='waiting',progress='部署维护结束后继续执行')
+            self.store.audit('deployment_deferred','executor input was not submitted',umo=chat['umo'])
+            return None
         except QueueRejected:
             raise
         except TimeoutError as exc:
@@ -1336,6 +1363,35 @@ class CodexQQBridgePlugin(Star):
                     for item in inbox.items.values():
                         if any(s.get('_attachment_id')==aid for s in item['sources']):
                             state.receipt(item['task_id'],'attachment_uploaded',aid,receipt.get('sha256',''))
+
+    def _record_runtime_observation(self, chat, snapshot):
+        inbox = chat.get('_group_inbox')
+        if not inbox:
+            return
+        # A late unread insertion belongs to the next round, not to this run's
+        # timings. Already answered members remain part of a shared run.
+        members = chat.setdefault('_runtime_members', {})
+        if members.get('run_id') != snapshot['runId']:
+            members.update(run_id=snapshot['runId'], tasks={}, messages=set())
+        batch = set(chat.get('_group_batch', []))
+        state = self._conversation_state()
+        additions = [(message_id,item) for message_id,item in inbox.items.items()
+            if message_id not in members['messages'] and item.get('task_id') and
+            (message_id in batch or (item.get('seen') and not item.get('done')
+                                    and item.get('status') in ('queued', 'running')))]
+        if additions:
+            with state.db() as db:
+                records = {r['message_row_id']:r for r in db.execute(
+                    'SELECT message_row_id,created_at FROM conversation_inbox WHERE message_row_id IN ('+
+                    ','.join('?' for _ in additions)+')', tuple(item['row_id'] for _,item in additions))}
+            for message_id, item in additions:
+                record = records.get(item['row_id'])
+                received = record['created_at'] if record else None
+                previous = members['tasks'].get(item['task_id'])
+                members['tasks'][item['task_id']] = min(previous, received) if previous and received else previous or received
+                members['messages'].add(message_id)
+        state.observe_runtimes(snapshot['runId'], {task_id:{**snapshot, 'receivedAt':received,
+            'sharedRun':len(members['tasks']) > 1} for task_id,received in members['tasks'].items()})
 
     async def _materialize_tool_images(self, umo, event, result):
         import base64
@@ -1844,6 +1900,9 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
                 if time.monotonic()-getattr(self,'_external_poll_at',0)>=20:
                     self._external_poll_at=time.monotonic()
                     await self._reconcile_external_tasks()
+                if self._deployment_paused():
+                    await asyncio.sleep(1)
+                    continue
                 with self.store._connect() as db:
                     windows=[r[0] for r in db.execute("SELECT DISTINCT umo FROM conversation_inbox WHERE state='queued'")]
                 for umo in windows:
@@ -1861,6 +1920,9 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
             except Exception as exc:
                 self.store.audit('inbox_maintenance_error',sanitise_error(exc))
             await asyncio.sleep(5)
+
+    def _deployment_paused(self):
+        return CodexBridgeRuntime.deployment_paused(getattr(self.store,'path',None))
 
     async def _reconcile_external_tasks(self):
         state=self._conversation_state()

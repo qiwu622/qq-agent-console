@@ -12,7 +12,7 @@ export const DemoBanner: React.FC = () => {
 
     return (
       <div
-        className={`border-b px-4 py-2 text-xs flex items-center justify-between flex-wrap gap-2 sticky top-0 z-40 ${
+        className={`shrink-0 border-b px-4 py-2 text-xs flex items-center justify-between flex-wrap gap-2 z-30 ${
           isError
             ? 'bg-rose-950/80 border-rose-800/80 text-rose-200'
             : isConnected
@@ -56,7 +56,7 @@ export const DemoBanner: React.FC = () => {
 
   return (
     <div
-      className="bg-amber-950/80 border-b border-amber-800/80 px-4 py-2 text-xs text-amber-200 flex items-center justify-between flex-wrap gap-2 sticky top-0 z-40"
+      className="shrink-0 bg-amber-950/80 border-b border-amber-800/80 px-4 py-2 text-xs text-amber-200 flex items-center justify-between flex-wrap gap-2 z-30"
       data-testid="mode-banner-demo"
     >
       <div className="flex items-center gap-2">

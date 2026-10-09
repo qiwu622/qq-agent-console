@@ -11,12 +11,13 @@ import {
   Provider,
   HarnessDescriptor,
   ModelProfile,
+  ModelValidation,
   BehaviorPolicy,
   ProviderDiscoverPayload,
   ProviderDiscoverResult,
 } from '../types/model';
 import { KnowledgeEntry } from '../types/knowledge';
-import { SystemInfo, SystemDiagnosticEvent, AuditLog } from '../types/system';
+import { SystemInfo, SystemDiagnosticEvent, AuditLog, QQLoginState } from '../types/system';
 import {
   MOCK_BOOTSTRAP,
   MOCK_OVERVIEW,
@@ -64,6 +65,10 @@ export interface Transport {
   ): Promise<Provider>;
   getHarnesses(): Promise<HarnessDescriptor[]>;
   getProfiles(): Promise<ModelProfile[]>;
+  startModelValidation(draft: Partial<ModelProfile>, requestId: string): Promise<ModelValidation>;
+  getModelValidation(id: string): Promise<ModelValidation>;
+  getProfileHistory(id: string): Promise<ModelProfile[]>;
+  restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile>;
   updateProfile(
     id: string,
     expectedVersion: number,
@@ -82,6 +87,8 @@ export interface Transport {
   ): Promise<KnowledgeEntry>;
   deleteKnowledge(id: string, expectedVersion: number): Promise<{ id: string; success: boolean }>;
   getSystemInfo(): Promise<SystemInfo>;
+  getQQLogin(): Promise<QQLoginState>;
+  refreshQQLogin(): Promise<QQLoginState>;
   getDiagnosticEvents(): Promise<SystemDiagnosticEvent[]>;
   getAuditLogs(): Promise<AuditLog[]>;
 }
@@ -97,6 +104,36 @@ export class MockTransport implements Transport {
   private conversations: Conversation[] = JSON.parse(JSON.stringify(MOCK_CONVERSATIONS));
   private deviceState: DeviceState = JSON.parse(JSON.stringify(MOCK_DEVICE_STATE));
   private operations: Map<string, Operation> = new Map();
+  private validations: Map<string, ModelValidation> = new Map();
+  private profileHistory: Map<string, ModelProfile[]> = new Map();
+
+  async startModelValidation(_draft: Partial<ModelProfile>, requestId: string): Promise<ModelValidation> {
+    const result: ModelValidation = {
+      id: requestId, status: 'passed', level: 'provider_endpoint', executorStatus: 'not_verified',
+      checks: (['text', 'tools', 'images'] as const).map(capability => ({ capability, status: 'passed', durationMs: 600, message: '演示验证结果；未向模型接口发送请求' })),
+      observedAt: new Date().toISOString(), completedAt: new Date().toISOString(), totalDurationMs: 1800,
+    };
+    this.validations.set(result.id, result);
+    return result;
+  }
+  async getModelValidation(id: string): Promise<ModelValidation> {
+    const result = this.validations.get(id);
+    if (!result) throw new Error('未找到接口验证记录');
+    return result;
+  }
+  async getProfileHistory(id: string): Promise<ModelProfile[]> { return [...(this.profileHistory.get(id) || [])].reverse(); }
+  async restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile> {
+    const entry = this.profileHistory.get(id)?.find(profile => profile.version === historyVersion);
+    if (!entry) throw new Error('未找到历史配置');
+    const { providerId, modelId, harnessId, enableReasoning, reasoningEffort } = entry;
+    return this.updateProfile(id, expectedVersion, { providerId, modelId, harnessId, enableReasoning, reasoningEffort });
+  }
+
+  async getQQLogin(): Promise<QQLoginState> {
+    return { configured: true, isLogin: true, isOffline: false, accountMatches: true, expectedAccount: '演示账号', observedAt: new Date().toISOString() };
+  }
+
+  async refreshQQLogin(): Promise<QQLoginState> { return this.getQQLogin(); }
 
   async getBootstrap(): Promise<Bootstrap> {
     return { ...MOCK_BOOTSTRAP, mode: 'demo' };
@@ -483,6 +520,7 @@ export class MockTransport implements Transport {
     }
 
     // Important: Distinct default vs effective runtime session (Review point 3)
+    this.profileHistory.set(id, [...(this.profileHistory.get(id) || []), { ...current }]);
     const isChangingDefault = patch.harnessId !== current.effectiveSessionHarnessId || patch.modelId !== current.effectiveSessionModelId;
     
     const updated: ModelProfile = {
@@ -638,6 +676,21 @@ export class MockTransport implements Transport {
 export class HttpTransport implements Transport {
   private baseUrl = '/admin/api/v1';
   private csrfToken: string | null = null;
+
+  async startModelValidation(draft: Partial<ModelProfile>, requestId: string): Promise<ModelValidation> {
+    return this.request('/model-validations', { method: 'POST', body: JSON.stringify({ ...draft, requestId }) });
+  }
+  async getModelValidation(id: string): Promise<ModelValidation> { return this.request(`/model-validations/${encodeURIComponent(id)}`); }
+  async getProfileHistory(id: string): Promise<ModelProfile[]> {
+    const result = await this.request<{ items: ModelProfile[] }>(`/profiles/${encodeURIComponent(id)}/history`);
+    return result.items;
+  }
+  async restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile> {
+    return this.request(`/profiles/${encodeURIComponent(id)}/restore`, { method: 'POST', body: JSON.stringify({ expectedVersion, historyVersion }) });
+  }
+
+  async getQQLogin(): Promise<QQLoginState> { return this.request('/qq/login'); }
+  async refreshQQLogin(): Promise<QQLoginState> { return this.request('/qq/login/refresh', { method: 'POST', body: '{}' }); }
 
   private async request<T>(
     path: string,

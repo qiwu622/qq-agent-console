@@ -22,6 +22,7 @@ import {
 import { Button } from '../components/Button';
 import { Modal, Drawer } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
+import { TaskTiming } from '../components/TaskTiming';
 
 export const TasksView: React.FC = () => {
   const {
@@ -56,10 +57,18 @@ export const TasksView: React.FC = () => {
   const [filterQuery, setFilterQuery] = useState(taskFilter.query || '');
   const [statusFilter, setStatusFilter] = useState<string>(taskFilter.executionStatus || 'all');
   const [deliveryFilter, setDeliveryFilter] = useState<string>(taskFilter.deliveryStatus || 'all');
+  const listRequestRef = useRef(0);
+
+  useEffect(() => {
+    setFilterQuery(taskFilter.query || '');
+    setStatusFilter(taskFilter.executionStatus || 'all');
+    setDeliveryFilter(taskFilter.deliveryStatus || 'all');
+  }, [taskFilter]);
 
   const canMutate = bootstrap?.capabilities.canMutateTasks ?? false;
 
   const loadTasks = useCallback(async () => {
+    const request = ++listRequestRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -69,11 +78,11 @@ export const TasksView: React.FC = () => {
         deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
       };
       const list = await transport.getTasks(filter);
-      setTasks(list);
+      if (request === listRequestRef.current) setTasks(list);
     } catch (err: any) {
-      setError(err.message || '加载任务列表失败');
+      if (request === listRequestRef.current) setError(err.message || '加载任务列表失败');
     } finally {
-      setLoading(false);
+      if (request === listRequestRef.current) setLoading(false);
     }
   }, [transport, filterQuery, statusFilter, deliveryFilter]);
 
@@ -99,6 +108,11 @@ export const TasksView: React.FC = () => {
 
   // Sync selectedTaskId from context if available
   useEffect(() => {
+    if (!selectedTaskId) {
+      setActiveTask(null);
+      activeTaskIdRef.current = null;
+      return;
+    }
     if (selectedTaskId && (!activeTask || activeTask.id !== selectedTaskId)) {
       handleSelectTask(selectedTaskId);
     }
@@ -470,6 +484,7 @@ export const TasksView: React.FC = () => {
             setFilterQuery('');
             setStatusFilter('all');
             setDeliveryFilter('all');
+            setTaskFilter({});
           }}
         />
       ) : (
@@ -765,6 +780,7 @@ export const TasksView: React.FC = () => {
             </div>
 
             {/* Task Overview Metadata */}
+            <TaskTiming task={activeTask} />
             <div className="space-y-3">
               <h3 className="text-xs font-semibold text-console-400 uppercase tracking-wider">
                 任务概览

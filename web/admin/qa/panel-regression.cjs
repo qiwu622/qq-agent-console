@@ -10,6 +10,7 @@ const F = require('../src/mock/fixtures.ts');
 const playwrightPath = process.env.PLAYWRIGHT_MODULE || 'playwright';
 const { chromium } = require(playwrightPath);
 const base = process.env.PANEL_URL || 'http://127.0.0.1:5178';
+assert(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname), 'QA only runs against a local server');
 const output = path.join(__dirname, 'results');
 fs.mkdirSync(output, { recursive: true });
 const results = [];
@@ -30,7 +31,7 @@ async function run(name, fn) {
   console.log(JSON.stringify(results.at(-1)));
 }
 
-async function liveApi(page, { viewer = false, actionResponse = 'pending', failValidation = false } = {}) {
+async function liveApi(page, { viewer = false, actionResponse = 'pending', failValidation = false, capabilityFailure = false } = {}) {
   const state = { calls: [], profiles: clone(F.MOCK_PROFILES), providers: clone(F.MOCK_PROVIDERS) };
   await page.route('**/admin/api/v1/**', async route => {
     const req = route.request(); const url = new URL(req.url()); const p = url.pathname.replace('/admin/api/v1', '');
@@ -51,11 +52,15 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
     if (p === '/providers/discover') return ok({ source: 'remote', models: [{ id: 'qa-fetched-model', name: 'QA Fetched Model', providerId: body.providerId || 'qa-provider', capabilities: ['tools', 'vision'] }], requestId: 'qa-discovery', observedAt: new Date().toISOString() });
     if (p === '/harnesses') return ok({ items: F.MOCK_HARNESSES });
     if (p === '/profiles') return ok({ items: state.profiles });
+    if (p === '/model-validations' || p.startsWith('/model-validations/')) return ok({ id: 'qa-validation', status: capabilityFailure ? 'failed' : 'passed', level: 'provider_endpoint', executorStatus: 'not_verified', checks: ['text', 'tools', 'images'].map(capability => ({ capability, status: capabilityFailure && capability === 'tools' ? 'failed' : 'passed', durationMs: 600, message: 'Synthetic validation result' })) });
+    if (p.endsWith('/history')) return ok({ items: [{ ...state.profiles[0], version: 1, modelId: 'previous-model' }] });
+    if (p.endsWith('/restore')) return ok({ ...state.profiles[0], version: 3, modelId: 'previous-model', applicationStatus: 'future_only' });
     if (p === '/profiles/validate') { if (failValidation) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'UNAVAILABLE', message: 'QA validation unavailable' } }) }); return ok({ compatible: true, warnings: [], fieldErrors: {} }); }
     if (p.startsWith('/profiles/') && req.method() === 'PUT') { const i = state.profiles.findIndex(x => x.id === p.split('/')[2]); state.profiles[i] = { ...state.profiles[i], ...body, applicationStatus: 'future_only' }; return ok(state.profiles[i]); }
     if (p === '/behavior/policy') return ok(F.MOCK_BEHAVIOR_POLICY);
     if (p === '/knowledge') return ok({ items: F.MOCK_KNOWLEDGE });
     if (p === '/system') return ok(F.MOCK_SYSTEM_INFO);
+    if (p === '/qq/login') return ok({ configured: true, isLogin: true, isOffline: false, accountMatches: true, expectedAccount: 'QA account', observedAt: new Date().toISOString() });
     if (p === '/system/diagnostics') return ok({ items: F.MOCK_SYSTEM_DIAGNOSTICS });
     if (p === '/system/audit-logs') return ok({ items: F.MOCK_AUDIT_LOGS });
     return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEST_UNKNOWN_ROUTE', message: p } }) });
@@ -138,7 +143,7 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
     const state = await liveApi(page, { failValidation: true });
     await page.goto(base + '/?mode=live&tab=models');
     await page.getByRole('button', { name: /模型配置.*Profiles/ }).click(); await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
-    await page.getByRole('button', { name: /校验并保存/ }).click();
+    await page.getByRole('button', { name: /验证并保存/ }).click();
     await page.getByText('QA validation unavailable', { exact: true }).waitFor();
     assert.equal(state.calls.filter(c => c.method === 'PUT').length, 0); assert.equal(await page.getByRole('dialog').count(), 1);
   });
@@ -334,6 +339,121 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
         }
       }
     }
+  });
+
+  await run('viewport-owned-scrollbar-and-fixed-header', async page => {
+    for (const size of [{ width: 1280, height: 720 }, { width: 390, height: 844 }, { width: 768, height: 600 }]) {
+      await page.setViewportSize(size);
+      await page.goto(base + '/?mode=demo'); await page.getByTestId('workbench-container').waitFor();
+      const before = await page.evaluate(() => {
+        const main = document.querySelector('main'); return { headerTop: document.querySelector('header').getBoundingClientRect().top, height: main.clientHeight, content: main.scrollHeight, documentHeight: document.documentElement.scrollHeight, viewport: innerHeight };
+      });
+      assert(before.content > before.height, 'workbench must overflow inside main, not stretch main');
+      assert(before.documentHeight <= before.viewport + 1, 'body must not steal main scrolling');
+      await page.locator('main').hover(); await page.mouse.wheel(0, 700);
+      await page.waitForFunction(() => document.querySelector('main').scrollTop > 0);
+      const after = await page.evaluate(() => ({ body: scrollY, headerTop: document.querySelector('header').getBoundingClientRect().top, gutter: getComputedStyle(document.querySelector('main')).scrollbarGutter }));
+      assert.equal(after.body, 0); assert.equal(after.headerTop, before.headerTop); assert.equal(after.gutter, 'stable');
+      await page.screenshot({ path: path.join(output, `scroll-${size.width}.png`) });
+    }
+  });
+  await run('short-viewport-modal-and-mobile-navigation', async page => {
+    await page.setViewportSize({ width: 390, height: 500 });
+    await page.goto(base + '/?mode=demo&tab=models');
+    await page.getByRole('button', { name: '打开侧边导航菜单' }).click();
+    await page.getByRole('dialog', { name: '手机端导航抽屉' }).waitFor();
+    await page.keyboard.press('Escape'); assert.equal(await page.getByRole('dialog').count(), 0);
+    await page.getByRole('button', { name: '添加服务商', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    const scroll = dialog.locator('.console-scroll');
+    assert(await scroll.evaluate(el => el.scrollHeight > el.clientHeight), 'long modal must have an inner scroll area');
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const save = dialog.getByRole('button', { name: '保存服务商', exact: true });
+    assert(await save.isVisible());
+    const bounds = await save.boundingBox(); assert(bounds.y + bounds.height < 500, 'footer is reachable without scrolling the document');
+    await page.screenshot({ path: path.join(output, 'mobile-short-modal.png') });
+  });
+  await run('task-history-navigation-and-clear-filter', async page => {
+    await page.goto(base + '/?mode=demo&tab=tasks');
+    await page.getByRole('button', { name: '查看任务 task-20260920-001 详情', exact: true }).click();
+    await page.getByRole('dialog').waitFor();
+    await page.goBack(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByLabel('搜索任务', { exact: true }).fill('no-such-task-qa');
+    await page.getByRole('button', { name: '清除过滤', exact: true }).click();
+    assert(!new URL(page.url()).searchParams.has('q'), 'clear must remove URL filter too');
+    await page.reload(); await page.getByLabel('搜索任务', { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('搜索任务', { exact: true }).inputValue(), '');
+  });
+  await run('offline-and-degraded-never-green', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/overview', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_OVERVIEW, componentHealth: ['offline', 'degraded', 'unknown'].map(status => ({ name: status, status, summary: 'QA transport state', lastCheckTime: new Date().toISOString() })) }) }));
+    await page.goto(base + '/?mode=live'); await page.getByTestId('workbench-container').waitFor();
+    for (const status of ['offline', 'degraded', 'unknown']) {
+      const row = page.locator(`[data-health-status="${status}"]`); assert(!(await row.innerText()).includes('正常')); assert.equal(await row.locator('.text-emerald-400').count(), 0);
+    }
+  });
+  await run('capability-failure-blocks-profile-save', async page => {
+    const state = await liveApi(page, { capabilityFailure: true });
+    await page.goto(base + '/?mode=live&tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    await page.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await page.getByRole('dialog').getByText('验证失败', { exact: true }).waitFor();
+    assert.equal(state.calls.filter(call => call.method === 'PUT').length, 0);
+    assert((await page.getByRole('dialog').innerText()).includes('工具调用'));
+  });
+  await run('profile-history-restore-versioned', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?mode=live&tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '历史配置', exact: true }).first().click();
+    await page.getByRole('button', { name: '恢复 v1', exact: true }).click(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const restore = state.calls.find(call => call.path.endsWith('/restore'));
+    assert.equal(restore.body.historyVersion, 1); assert.equal(restore.body.expectedVersion, F.MOCK_PROFILES[0].version);
+  });
+  await run('qr-expired-displays-recovery-action', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/qq/login', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ configured: true, isLogin: false, isOffline: false, accountMatches: null, expectedAccount: 'QA', qrImageUrl: '/admin/api/v1/qq/login/qr', observedAt: new Date().toISOString() }) }));
+    await page.route('**/admin/api/v1/qq/login/qr?*', route => route.fulfill({ status: 410, body: '' }));
+    await page.goto(base + '/?mode=live&tab=system');
+    await page.getByText('二维码已失效或暂时无法读取，请刷新后重试。', { exact: true }).waitFor();
+    assert(await page.getByRole('button', { name: '刷新登录二维码', exact: true }).isEnabled());
+    assert.equal(await page.getByAltText('机器人 QQ 登录二维码').count(), 0, 'broken QR image removed');
+  });
+
+  await run('workbench-quick-search-survives-reload', async page => {
+    await page.goto(base + '/?mode=demo');
+    await page.getByPlaceholder('快速检索任务 ID / 发送人 / 标题...').fill('task-20260920-001');
+    await page.getByRole('button', { name: '检索', exact: true }).click();
+    assert.equal(new URL(page.url()).searchParams.get('q'), 'task-20260920-001');
+    await page.reload(); await page.getByLabel('搜索任务', { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('搜索任务', { exact: true }).inputValue(), 'task-20260920-001');
+  });
+  await run('task-timing-observed-and-missing', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/tasks/task-20260920-001', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_TASKS[0], executionProfile: { providerId: 'qa-provider', modelId: 'qa-model', harnessId: 'codex', profileVersion: 4 }, timing: { phase: 'completed', totalMs: 65000, queueMs: 0, preparationMs: null, executionMs: 62000, deliveryMs: 1000, timeToFirstOutputMs: null, toolCallCount: 2, runtimeSubmissionCount: 1, sharedRun: true } }) }));
+    await page.goto(base + '/?mode=live&tab=tasks&taskId=task-20260920-001');
+    const timing = page.getByTestId('task-timing'); await timing.waitFor();
+    const text = await timing.innerText(); assert(text.includes('1 分 5 秒')); assert(text.includes('0 ms')); assert(text.includes('尚无记录')); assert(text.includes('共享执行轮次')); assert(text.includes('实际配置 v4'));
+  });
+
+  await run('qq-offline-and-unconfigured-no-misleading-actions', async page => {
+    await liveApi(page);
+    let login = { configured: true, isLogin: false, isOffline: true, accountMatches: false, expectedAccount: 'QA', observedAt: new Date().toISOString() };
+    await page.route('**/admin/api/v1/qq/login', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify(login) }));
+    await page.goto(base + '/?mode=live&tab=system'); await page.getByTestId('qq-login-card').waitFor();
+    await page.getByText('已有离线登录会话，请先检查 QQ 连接；不会重新登录或切换账号。', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: '刷新登录二维码', exact: true }).count(), 0);
+    assert(!(await page.getByTestId('qq-login-card').innerText()).includes('当前登录账号与配置账号不一致'));
+    login = { ...login, configured: false };
+    await page.getByRole('button', { name: '检查登录状态', exact: true }).click();
+    await page.getByTestId('qq-login-card').getByText('未配置', { exact: true }).waitFor();
+    assert(!(await page.getByTestId('qq-login-card').innerText()).includes('当前登录账号与配置账号不一致'));
+  });
+  await run('profile-inputs-match-harness-contract', async page => {
+    await liveApi(page);
+    await page.goto(base + '/?mode=live&tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    assert(await page.locator('#profile-label').isDisabled()); assert(await page.locator('#profile-scope').isDisabled());
+    assert(await page.locator('#profile-reasoning').isDisabled()); assert.equal(await page.locator('#profile-reasoning-effort option[value="off"]').count(), 0);
   });
   fs.writeFileSync(path.join(output, 'regression.json'), JSON.stringify({ testedAt: new Date().toISOString(), base, results }, null, 2));
   await browser.close();

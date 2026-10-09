@@ -14,11 +14,16 @@ export interface ActionItem {
 }
 
 export interface ComponentHealth {
+  id?: string;
   name: string;
-  status: 'healthy' | 'warning' | 'stale' | 'offline' | 'unknown';
+  status: 'healthy' | 'warning' | 'degraded' | 'stale' | 'offline' | 'unknown';
   lastCheckTime: string;
   summary: string;
   metrics?: Record<string, string | number>;
+  actionRequired?: boolean;
+  actionLabel?: string;
+  reasonCode?: string;
+  latencyMs?: number | null;
 }
 
 export interface OverviewCounts {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check QQ gateway responsiveness
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=qq-gateway-watchdog.service
+
+[Install]
+WantedBy=timers.target

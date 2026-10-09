@@ -1,0 +1,27 @@
+[Unit]
+Description=QQ immutable model provider relay
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qq-agent-admin/current
+ExecStart=/usr/bin/python3 -m infra.admin_panel.provider_relay
+Environment=PYTHONPATH=/opt/qq-agent-admin/deps:/opt/qq-agent-admin/current
+Environment=QQ_PANEL_CONFIG=/etc/qq-agent-admin/config.json
+Environment=QQ_PROVIDER_RELAY_CONFIG=/etc/qq-provider-relay/config.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/data/plugin_data/astrbot_plugin_codex_qq_bridge/admin-panel
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryHigh=160M
+MemoryMax=256M
+TasksMax=40
+
+[Install]
+WantedBy=multi-user.target

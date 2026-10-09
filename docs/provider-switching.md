@@ -1,0 +1,50 @@
+# 模型验证与安全切换
+
+## 状态含义
+
+模型发现仅说明 `/models` 返回了名称。`POST /admin/api/v1/model-validations` 发起独立接口验证：文字随机码、真实工具调用与随机工具结果续接、四张原生 PNG 图片的颜色和顺序。模型只会获得合成验证数据，不会获得 QQ 历史或可执行的 QQ 工具。图像失败单独显示；文本和工具必须都通过才能选择新组合。
+
+验证携带 `providerId / modelId / harnessId / reasoningEffort / enableReasoning / requestId`，返回 202 和验证 ID；`GET /model-validations/{id}` 读取结果。每项的 `durationMs` 是整个请求耗时，不是纯生成 token 速度。`level=provider_endpoint` 和 `executorStatus=not_verified` 表示并未启动实际 Harness。真正执行后的 profile 回执才表示新配置已用于任务。
+
+一次只执行一项验证。相同 requestId 不重复发起；相同 requestId 搭配不同配置返回 409。服务重启将未完成验证标为 interrupted，不重放请求。服务商地址、协议、凭据、模型、Harness 或推理配置变化都会使旧验证不再匹配。
+
+## Codex 模型路由
+
+HAPI 当前只支持设置 model，不支持逐会话设置 Provider。独立 `infra.admin_panel.provider_relay` 将随机的 `qqroute_<32hex>` 当作运行时 model ID。这个 ID 对应不可变的真实 Provider、Model、API 地址和加密凭据快照。QQ 任务只拿路由编号，不拿上游密钥；每个 scope 有独立的网关凭据，公共执行器不能使用管理员路由。
+
+网关只支持 `/v1/responses`，不会把 Anthropic 或未经验证的 Chat-only 入口假称兼容。现有 opencode-proxy 的 Responses 适配器继续负责其 Chat/Responses 转换。网关不跟随重定向、不重试请求、不执行工具，只有真实上游终止事件才能到达执行器。流中断保持中断，不能生成假的 completed。
+
+保存配置仅创建新路由，不改旧路由；进行中的任务保留启动时的路由。修改服务商凭据不会改写已存在路由，必须完成新验证并保存模型配置才能应用。旧凭据可能保留在加密的历史快照中，以便进行中任务继续和明确回退。
+
+## 服务端安装
+
+由管理员在维护窗口部署；先确认没有正在执行的 QQ 任务。电脑电源控制不涉及本变更。
+
+1. 备份面板数据库、配置、QQ 专用 CODEX_HOME 的 config.toml 和启动配置。
+2. 同步后端、桥接 runtime_profiles.py 及支持 runtimeModelId 的 bridge_runtime.py。
+3. 创建 `/etc/qq-provider-relay/config.json`，仅 root 可读，内容结构如下（令牌需要分别随机生成，不用示例文本）：
+
+   ```json
+   {
+     "stateDir": "/root/data/plugin_data/astrbot_plugin_codex_qq_bridge/admin-panel",
+     "bridgeDb": "/root/data/plugin_data/astrbot_plugin_codex_qq_bridge/bridge.db",
+     "host": "172.21.0.1",
+     "port": 6196,
+     "scopeTokens": { "admin": "独立随机值，至少24字符", "public": "另一个独立随机值，至少24字符" }
+   }
+   ```
+
+4. `infra/qq-provider-relay.service` 使用当前 `/opt/qq-agent-admin/current` 和独立 deps 目录。只绑定现有 Docker 内网网关地址，不监听公网。启动服务后分别用两条 scope 凭据请求 `/health`，应准确返回 admin/public；无凭据必须 401。迁移前可为旧默认配置分别调用 `PanelState.create_route(scope, provider, modelId, fingerprint)` 创建快照，在网关配置加入 `legacyRoutes: {admin: routeId, public: routeId}`。这个兼容入口只接受对应快照的原模型名，避免 CODEX_HOME 与面板切换时间差导致旧任务拒绝；其他 literal model 仍拒绝，旧路由绝不跟随新配置改写。
+5. 将两份 **QQ 专用** CODEX_HOME Provider URL 改为 `http://172.21.0.1:6196/v1`，各自配置对应 scope 的网关令牌；保留原配置备份，不修改其他任务的全局 Codex 配置。
+6. 面板配置增加 `providerRelayEnabled: true`。网关通过 `QQ_PROVIDER_RELAY_CONFIG` 读取独立配置；面板不需要读取网关认证令牌。先给当前组合创建快照并保存 runtimeModelId，再发布 runtime-profiles.json。桥接会在新任务建立或迁移会话时传入 runtimeModelId，校验执行器确认后才提交任务；部署兼容入口可继续接受原默认模型名，不必为此修改全局 Codex 配置或重启整个机器人容器。
+7. 先以隔离、只读 HAPI 任务验证同一 scope 的两个 Provider 配置分别调用对应接口，复验旧会话仍保持旧路由；再用新的管理员和公共 QQ 任务检查真实结果及 provider/model/route 回执。仅接口探测通过不足以宣布上线成功。
+
+首次接入网关是一次维护窗口操作；之后切换 Provider 不需要重启 Runner 或修改 CODEX_HOME。
+
+## 配置回退
+
+`GET /profiles/{id}/history` 返回最近三十个历史配置；`POST /profiles/{id}/restore` 使用 `expectedVersion / historyVersion` 新建一个版本，并恢复历史 route 快照。该操作不会取消已有任务或重放任何消息。早于网关部署且没有快照的 Codex 历史配置不能假装还原旧凭据，需要重新验证后保存。
+
+撤回整个网关部署时，在空闲窗口恢复备份的 QQ 专用 Provider/config、关闭 providerRelayEnabled 并恢复原模型配置。保留任务与配置历史，不恢复整个旧数据库，不批量重放未完成任务。
+
+现有服务器的增量部署脚本位于 `deploy/panel-reliability/`，包含源文件哈希预检、SQLite 在线备份、临时派发维护租约、插件热重载和回滚。回滚会解除空闲 QQ 会话绑定，使下一次请求按恢复后的入口建立新会话；原始任务与消息记录保留。首次安装维护租约功能时仍需短暂空闲窗口，后续升级可先暂停派发并等待已有任务结束。

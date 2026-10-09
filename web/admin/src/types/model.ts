@@ -58,9 +58,23 @@ export interface ModelProfile {
   configuredDefault: boolean;
   effectiveSessionHarnessId?: string; // Currently active runtime session Harness
   effectiveSessionModelId?: string;
+  effectiveSessionProviderId?: string;
+  validation?: ModelValidation | null;
+  appliedAt?: string | null;
   applicationStatus: 'effective' | 'pending' | 'failed' | 'future_only';
   version: number;
   updatedAt: string;
+}
+
+export interface ModelValidation {
+  id: string;
+  status: 'queued' | 'running' | 'passed' | 'failed' | 'interrupted' | 'stale';
+  level: 'provider_endpoint';
+  executorStatus: 'not_verified';
+  checks: { capability: 'text' | 'tools' | 'images'; status: 'passed' | 'failed'; durationMs: number; message: string }[];
+  observedAt?: string;
+  completedAt?: string;
+  totalDurationMs?: number;
 }
 
 export interface BehaviorPolicy {

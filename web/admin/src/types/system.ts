@@ -20,6 +20,7 @@ export interface AuditLog {
 }
 
 export interface SystemInfo {
+  componentHealth?: ComponentHealth[];
   version: string;
   commitHash: string;
   buildTime: string;
@@ -41,4 +42,16 @@ export interface SystemInfo {
     canDeleteKnowledge: boolean;
     canRestartServices: false; // explicitly explain unimplemented in web UI!
   };
+}
+import { ComponentHealth } from './workbench';
+
+export interface QQLoginState {
+  configured: boolean;
+  isLogin: boolean | null;
+  isOffline: boolean | null;
+  accountMatches: boolean | null;
+  expectedAccount?: string;
+  loginError?: string | null;
+  qrImageUrl?: string;
+  observedAt: string;
 }

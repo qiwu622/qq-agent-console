@@ -3,18 +3,16 @@ import { useApp } from '../context/AppContext';
 import { OverviewData, ActionItem } from '../types/workbench';
 import {
   AlertTriangle,
-  Clock,
   ArrowRight,
   Search,
-  CheckCircle2,
   Activity,
   Cpu,
-  FileQuestion,
   Loader2,
 } from 'lucide-react';
 import { Badge, ExecutionStatusBadge, DeliveryStatusBadge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
+import { ComponentHealthList } from '../components/ComponentHealthList';
 
 export const WorkbenchView: React.FC = () => {
   const { transport, openTaskDetail, setActiveTab, setTaskFilter } = useApp();
@@ -325,45 +323,7 @@ export const WorkbenchView: React.FC = () => {
             </span>
           </div>
 
-          <div className="border border-console-800 rounded-lg bg-console-900 divide-y divide-console-850">
-            {data.componentHealth.map((comp) => {
-              let statusIcon = <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />;
-              let statusText = '正常 (healthy)';
-              if (comp.status === 'warning') {
-                statusIcon = <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />;
-                statusText = '异常警告 (warning)';
-              } else if (comp.status === 'unknown') {
-                statusIcon = <FileQuestion className="w-4 h-4 text-console-500 shrink-0" />;
-                statusText = '未接入/未知 (unknown)';
-              } else if (comp.status === 'stale') {
-                statusIcon = <Clock className="w-4 h-4 text-amber-500 shrink-0" />;
-                statusText = '样本过旧 (stale)';
-              }
-
-              return (
-                <div key={comp.name} className="p-3 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      {statusIcon}
-                      <span className="text-xs font-semibold text-console-200">
-                        {comp.name}
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-mono text-console-400">
-                      {statusText}
-                    </span>
-                  </div>
-                  <p className="text-xs text-console-400 pl-6">{comp.summary}</p>
-                  <div className="pl-6 text-[10px] text-console-500 font-mono flex items-center justify-between">
-                    <span>上次心跳: {new Date(comp.lastCheckTime).toLocaleTimeString('zh-CN')}</span>
-                    {comp.metrics && (
-                      <span>指标: {JSON.stringify(comp.metrics).replace(/[{"}]/g, '')}</span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <ComponentHealthList components={data.componentHealth} />
         </section>
       </div>
     </div>

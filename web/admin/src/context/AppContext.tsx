@@ -96,6 +96,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [activeTab, setActiveTabState] = useState<NavigationTab>(initialUrl.tab);
   const [selectedTaskId, setSelectedTaskIdState] = useState<string | null>(initialUrl.taskId);
   const [taskFilter, setTaskFilterState] = useState<TaskFilter>(initialUrl.filters);
+  const taskFilterRef = useRef(taskFilter);
+  taskFilterRef.current = taskFilter;
   const [taskOperations, setTaskOperations] = useState<Record<string, TaskOpState>>({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -168,7 +170,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setActiveTab = useCallback(
     (tab: NavigationTab) => {
       setActiveTabState(tab);
-      updateUrl(mode, tab, selectedTaskId, taskFilter, true);
+      updateUrl(mode, tab, selectedTaskId, taskFilterRef.current, true);
     },
     [mode, selectedTaskId, taskFilter, updateUrl]
   );
@@ -192,6 +194,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setTaskFilter = useCallback(
     (filter: TaskFilter) => {
+      taskFilterRef.current = filter;
       setTaskFilterState(filter);
       updateUrl(mode, activeTab, selectedTaskId, filter, false);
     },
@@ -213,6 +216,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setActiveTabState(state.tab);
       setSelectedTaskIdState(state.taskId);
       setTaskFilterState(state.filters);
+      taskFilterRef.current = state.filters;
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);

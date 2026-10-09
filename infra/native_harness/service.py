@@ -18,6 +18,7 @@ from contextlib import contextmanager
 
 from aiohttp import web
 from infra.admin_panel.state import PanelState
+from infra.admin_panel.model_validation import latest_validation
 
 
 TERMINAL = {'completed', 'failed', 'blocked', 'cancelled'}
@@ -128,8 +129,10 @@ class Broker:
                 raise web.HTTPConflict(text='execution lane occupied')
             db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',
                        (draft['id'], fingerprint, draft['scope'], draft['umo'], 'queued', '{}', time.time()))
+        validation = latest_validation(self.state, profile)
+        supports_images = any(c.get('capability')=='images' and c.get('status')=='passed' for c in validation.get('checks',[])) if validation else profile['modelId'] in self.config.get('verifiedImageModels', {}).get(provider['id'], [])
         job = {**draft, 'apiKey': self.state.secret(provider['id']), 'baseUrl': provider['baseUrl'],
-               'supportsImages': profile['modelId'] in self.config.get('verifiedImageModels', {}).get(provider['id'], []),
+               'supportsImages': supports_images,
                **{k:self.config[k] for k in ('claude','dsh','node','mcp','contextSocket')}}
         self.tasks[draft['id']] = asyncio.create_task(self.execute(job))
         return web.json_response(self.get(draft['id']), status=202)

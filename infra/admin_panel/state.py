@@ -50,6 +50,8 @@ class PanelState:
             CREATE TABLE IF NOT EXISTS attempts(ip TEXT NOT NULL,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,scope TEXT,umo TEXT,harness TEXT,model TEXT,status TEXT,body TEXT,created REAL,updated REAL);
             CREATE TABLE IF NOT EXISTS runtime_bindings(umo TEXT PRIMARY KEY,profile_version INTEGER NOT NULL,harness TEXT NOT NULL,model TEXT NOT NULL,session_id TEXT NOT NULL,updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS profile_history(profile_id TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(profile_id,version));
+            CREATE TABLE IF NOT EXISTS provider_routes(id TEXT PRIMARY KEY,scope TEXT NOT NULL,body TEXT NOT NULL,secret BLOB NOT NULL,created REAL NOT NULL);
             ''')
         self.path.chmod(0o600)
 
@@ -103,8 +105,38 @@ class PanelState:
                 clean.pop(key, None)
             clean.update(id=item_id, version=old['version'] + 1 if old else 1, updatedAt=now_iso())
             encrypted = self.vault.encrypt(secret.encode()) if secret is not None else old['secret'] if old else None
+            if kind == 'profile' and old:
+                db.execute('INSERT OR IGNORE INTO profile_history VALUES(?,?,?,?)', (item_id, old['version'], old['body'], time.time()))
             db.execute('INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?)', (kind, item_id, json.dumps(clean, ensure_ascii=False), clean['version'], encrypted))
         return clean
+
+    def profile_history(self, profile_id):
+        with self.db() as db:
+            rows = db.execute('SELECT body FROM profile_history WHERE profile_id=? ORDER BY version DESC LIMIT 30', (profile_id,)).fetchall()
+        return [json.loads(row['body']) for row in rows]
+
+    def create_route(self, scope, provider, model, fingerprint):
+        """Immutable per-profile endpoint and credential. Never consult a mutable provider while forwarding."""
+        if scope not in ('admin', 'public') or provider['protocol'] != 'openai_compatible':
+            raise ApiFailure(422, 'ROUTE_UNSUPPORTED', '该执行器路由仅支持管理员或公共 Responses 协议')
+        key = self.secret(provider['id'])
+        if not key:
+            raise ApiFailure(422, 'CREDENTIAL_REQUIRED', '服务商凭据缺失')
+        route_id = 'qqroute_' + secrets.token_hex(16)
+        value = dict(providerId=provider['id'], modelId=model, baseUrl=provider['baseUrl'],
+                     protocol=provider['protocol'], trustedLocalEndpoint=bool(provider.get('trustedLocalEndpoint')),
+                     fingerprint=fingerprint)
+        with self.db() as db:
+            db.execute('INSERT INTO provider_routes VALUES(?,?,?,?,?)',
+                       (route_id, scope, json.dumps(value), self.vault.encrypt(key.encode()), time.time()))
+        return route_id
+
+    def route(self, route_id, scope):
+        with self.db() as db:
+            row = db.execute('SELECT body,secret FROM provider_routes WHERE id=? AND scope=?', (route_id, scope)).fetchone()
+        if not row:
+            raise ApiFailure(404, 'ROUTE_UNKNOWN', '模型路由不存在或不属于当前执行范围')
+        return {**json.loads(row['body']), 'apiKey': self.vault.decrypt(row['secret']).decode()}
 
     def secret(self, provider_id):
         with self.db() as db:
@@ -178,3 +210,8 @@ class PanelState:
                     op.update(status='unknown', message='管理服务已重启，执行结果需核对，未自动重放')
                     db.execute('UPDATE operations SET body=? WHERE id=?', (json.dumps(op, ensure_ascii=False), row['id']))
             db.execute("UPDATE runs SET status='unknown',updated=? WHERE status='running'", (time.time(),))
+            for row in db.execute("SELECT id,body FROM entities WHERE kind='model_validation'").fetchall():
+                value = json.loads(row['body'])
+                if value.get('status') in ('queued', 'running'):
+                    value.update(status='interrupted', completedAt=now_iso(), message='验证服务重启；原验证未自动重试')
+                    db.execute("UPDATE entities SET body=? WHERE kind='model_validation' AND id=?", (json.dumps(value), row['id']))

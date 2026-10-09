@@ -24,17 +24,21 @@ Send a request in QQ, add images or follow-up instructions while it runs, and in
 
 ### A console for operating the bot
 
-The interface defaults to **light mode**, with an optional **cyberpunk dark mode**.
+The interface defaults to **light mode**, with an optional **cyberpunk dark mode**. Content and navigation scroll independently while the header stays in place. Small-screen dialogs keep their controls reachable, and task filters survive navigation and refresh.
 
 | Page | What it provides |
 |---|---|
-| Workbench | Active work, items requiring attention, and component health |
-| Tasks | Task state, progress, results, attachments, and available task actions |
+| Workbench | Active work, items requiring attention, and independently checked component health |
+| Tasks | Task state, progress, results, attachments, observed execution timings, and available task actions |
 | Conversations | Group and private conversation records linked to tasks |
 | Devices & Nodes | Execution nodes and their reported connectivity |
-| Models & Harness | Provider connections, model discovery, and administrator/public execution profiles |
+| Models & Harness | Provider connections, model discovery, capability checks, and versioned administrator/public profiles |
 | Memory & Docs | Saved information with scope and editing controls |
-| System & Audit | Diagnostics, integration information, and management audit records |
+| System & Audit | QQ login and QR recovery, component checks, diagnostics, and management audit records |
+
+QQ login, the OneBot message connection, and the desktop bridge are checked separately and carry their observation time. An unknown or offline connection is not shown as healthy merely because a process exists. When the configured QQ login integration requires authentication, administrators can view or refresh its QR code in the panel; an existing offline session is not automatically replaced with a new account.
+
+Task details distinguish queueing, preparation, execution, first observed output, and QQ delivery when those events were recorded. Missing measurements remain unknown, and shared group turns are identified. First observed output is not a first-token measurement; executor submissions are not a model API call count.
 
 ### Providers, models, and Harnesses are separate
 
@@ -47,7 +51,11 @@ The interface defaults to **light mode**, with an optional **cyberpunk dark mode
 
 In **Models & Harness**, add a provider, test model discovery, select a returned model ID or enter one manually, then save a compatible execution profile. A website address is informational; discovery connects to the provider's **API**, not a scraped webpage.
 
-Discovery supports OpenAI-compatible, Anthropic, and Gemini model-list endpoints. Custom protocols require manual model IDs. Discovery support does **not** imply that a Harness supports that provider. Profile validation checks adapter restrictions; changes apply to **new turns**, while running turns retain their original configuration.
+Discovery supports OpenAI-compatible, Anthropic, and Gemini model-list endpoints. Custom protocols require manual model IDs. Discovery support does **not** imply that a Harness supports that provider.
+
+Before selecting a new combination, the panel runs separate **text, tool-call round-trip, and four-image checks** against the corresponding inference endpoint. Text and tools must pass; image results are shown separately and a failed image check does not imply vision support. Tests use synthetic inputs, without QQ history or executable QQ tools. An **endpoint capability check is not a live Harness acceptance test**: the profile's execution acknowledgement identifies what an actual task used.
+
+Changes apply to **new turns**, while running turns retain their original configuration. For Codex, an immutable Responses route records the provider, model, and credential snapshot for each selected configuration. Profile history can restore an earlier version for subsequent turns without replaying tasks. See [model validation and provider switching](docs/provider-switching.md) for installation, supported protocols, and recovery boundaries.
 
 ## Architecture
 
@@ -60,6 +68,8 @@ flowchart LR
     API --> Profiles[Providers and execution profiles]
     Profiles --> Bot
     Bot --> HAPI[HAPI / Codex]
+    HAPI --> Relay[Immutable Responses relay]
+    Relay --> Upstream[Responses model endpoint]
     Bot --> Native[Native worker broker]
     Native --> Claude[Claude Code]
     Native --> DSH[DeepSeek Harness]
@@ -76,11 +86,11 @@ Native workers use a dynamic system user and a private temporary directory. They
 
 ## Harness support
 
-This table describes the implemented adapters and the recorded acceptance run on **2026-09-21**, not every possible upstream model.
+This table describes the current adapter boundaries and earlier recorded acceptance runs. Claude Code and DSH results below come from **2026-09-21**; they do not establish compatibility with every upstream model or validate a later deployment.
 
 | Harness | Provider requirement | Verified behavior | Current boundary |
 |---|---|---|---|
-| **Codex** | The provider configured on the connected HAPI/Codex node | Existing QQ execution chain; post-deployment model and reasoning confirmation | Creating a provider in the panel does not reconfigure the node's upstream connection |
+| **Codex** | An OpenAI-compatible Responses endpoint through the QQ-only immutable relay | Existing QQ execution chain and model/reasoning confirmation; relay implementation and regression coverage are included | The relay must be installed first. A model list or Chat Completions endpoint alone is insufficient; verify the actual provider/Harness combination before rollout |
 | **Claude Code** | Anthropic-compatible API | Private chat, four interleaved senders, and four separate images with `glm-5.3-flash` | Images require an explicitly verified provider/model pair |
 | **DeepSeek Harness** | DeepSeek-compatible Chat Completions API, including its thinking fields | Private chat and four interleaved senders with `deepseek-v4-pro` | The tested image route was unsupported and is not enabled |
 
@@ -161,6 +171,8 @@ python -m infra.admin_panel.app
 
 The API listens on `127.0.0.1:6193` by default. Serve the frontend and proxy **`/admin/api/v1`** on the **same HTTPS origin**. The panel reuses AstrBot administrator authentication and issues its own session with CSRF protection. Vite has no development API proxy configured; use demo mode for a standalone preview or configure a same-origin proxy for integration work.
 
+To switch Codex between providers from the panel, deploy the dedicated [Responses relay and versioned profile handoff](docs/provider-switching.md). Installing the panel alone does not enable that route. QQ login and component probes also need their internal endpoints configured; missing integrations remain explicitly unknown or unconfigured.
+
 ### 3. Enable additional Harnesses
 
 Follow the [native worker guide](infra/native_harness/README.md) to install the CLIs, configure the broker and task-scoped Unix socket, and connect the bot. Run isolated acceptance tests before adding a Harness to `nativeHarnesses` or enabling an image-capable model.
@@ -185,6 +197,8 @@ npm run build
 ```
 
 Browser checks live in [`panel-regression.cjs`](web/admin/qa/panel-regression.cjs). With Playwright installed in a test environment and a frontend server running, set `PANEL_URL` to that server and, if necessary, `PLAYWRIGHT_MODULE` to the installed package, then run the script with Node.
+
+The **2026-10-10 frontend update passed 39 browser regression cases** and its production build. Coverage includes desktop/mobile scrolling, both themes, modal controls, filters and browser history, offline health presentation, failed capability checks blocking profile changes, versioned restoration, and expired QR handling. These tests use local fixtures and intercepted API responses; they do **not** establish production QQ delivery or live compatibility of a new provider. Deployment-specific model/Harness and QQ receipt checks remain separate acceptance steps.
 
 The [acceptance record](docs/native-harness-acceptance.md) includes **33 passing Python test files**, a **20-sender / 50-message simulation**, and real Claude Code/DSH runs through the QQ processing code. Integration runs used a **capturing QQ send endpoint**, not delivery to real users. They verify model/tool execution without claiming real QQ delivery coverage.
 
@@ -218,7 +232,9 @@ See the [deployment guide](deploy/opencode-proxy/README.md) for setup and limita
 |---|---|
 | Preview requests login or reports API errors | Use `?mode=demo` for a frontend-only preview; otherwise check the same-origin API proxy |
 | A Harness is installed but unavailable | Verify broker connectivity and activation; finding a CLI binary is insufficient |
+| Services are running but QQ does not reply | Check QQ account login and the OneBot acknowledgement separately; use the configured QR recovery view only when login is required |
 | Model discovery fails | Check API URL, protocol, credential, and model-list support; use manual entry if the provider has no discovery endpoint |
+| A discovered model cannot be selected | Inspect the text/tool/image validation results and Harness protocol restrictions; discovery alone is insufficient |
 | A saved profile has not changed a running task | Changes apply on the next turn; inspect the profile's observed runtime status |
 | An image task remains incomplete | Check the exact provider/model's image capability and each attachment's receipt |
 | A task becomes blocked after restart | Inspect recorded results and tool receipts before resuming; interrupted external operations are not automatically replayed |
