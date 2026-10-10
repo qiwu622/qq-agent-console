@@ -1,0 +1,39 @@
+[Unit]
+Description=Private outbound proxy for official Codex
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=codex-egress
+StateDirectoryMode=0700
+LoadCredential=config.json:/etc/codex-egress/config.json
+ExecStart=/opt/codex-egress/mihomo -d /var/lib/codex-egress -f %d/config.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryHigh=96M
+MemoryMax=160M
+CPUQuota=30%
+TasksMax=96
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

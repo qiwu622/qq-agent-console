@@ -1,0 +1,24 @@
+#!/usr/bin/python3
+"""Use a separate ChatGPT login and a private, authenticated egress proxy."""
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import quote
+
+if os.geteuid() != 0:
+    sys.exit("codex-official is configured for the server administrator only")
+config = json.loads(Path('/etc/codex-egress/client.json').read_text())
+token = config['token']
+proxy = 'http://codex:' + quote(token, safe='') + '@127.0.0.1:17891'
+env = dict(os.environ)
+for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CHATGPT_BASE_URL'):
+    env.pop(key, None)
+env['CODEX_HOME'] = '/root/.codex-official'
+for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+    env[key] = proxy
+env['NO_PROXY'] = env['no_proxy'] = 'localhost,127.0.0.1,::1'
+binary = '/opt/codex-official-cli/node_modules/.bin/codex'
+if not os.access(binary, os.X_OK):
+    sys.exit('Official Codex CLI is missing; install the pinned version in /opt/codex-official-cli')
+os.execve(binary, ['codex', *sys.argv[1:]], env)
