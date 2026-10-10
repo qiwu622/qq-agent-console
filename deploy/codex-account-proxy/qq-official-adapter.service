@@ -1,0 +1,39 @@
+[Unit]
+Description=Private official Codex account adapter for scoped QQ workers
+After=network-online.target codex-egress.service
+Wants=network-online.target
+Requires=codex-egress.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/qq-official-adapter
+Environment=PYTHONPATH=/opt/qq-agent-admin/deps
+ExecStart=/usr/bin/python3 /opt/qq-official-adapter/official_adapter.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StateDirectory=qq-official-adapter
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/root/.codex-official
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryHigh=256M
+MemoryMax=384M
+TasksMax=64
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

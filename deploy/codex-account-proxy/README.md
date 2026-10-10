@@ -12,7 +12,7 @@ codex-official（独立 ChatGPT 登录）
 
 服务器管理员运行 `codex-official`；非交互任务使用 `codex-official exec ...`。登录状态用 `codex-official login status` 查看。
 
-原有 `codex`、QQ 管理员/公共执行器及其 `qq-opencode` 配置不修改。此入口默认使用独立目录 `/root/.codex-official`，模型和推理强度从该目录的 `config.toml` 读取。代理环境变量只设置给该入口及其子进程，不写入系统全局环境。
+`codex-official` 使用独立目录 `/root/.codex-official`。全局 `codex` 安装不替换；QQ 的两个 HAPI runner 可以通过独立 drop-in 使用同一新版 CLI，仍保留各自 `qq-opencode` 目录、工作区及权限。代理环境变量只设置给官方入口及其子进程，不写入系统全局环境。
 
 | 位置 | 用途 |
 | --- | --- |
@@ -20,8 +20,34 @@ codex-official（独立 ChatGPT 登录）
 | `/etc/codex-egress/config.json` | 节点、认证、白名单，root 0600 |
 | `/etc/codex-egress/client.json` | 本机代理密码，root 0600 |
 | `/root/.codex-official/auth.json` | 官方登录缓存，root 0600 |
-| `/opt/codex-official-cli` | 独立 CLI，不覆盖机器人依赖 |
+| `/opt/codex-official-cli` | 独立 CLI，通过 runner 环境显式选择 |
 | `codex-egress.service` | 开机启动、异常重启的低权限服务 |
+
+## QQ 群聊与私聊接入
+
+```
+QQ → 管理员 / 公共 HAPI runner（各自权限）
+   → 按执行范围认证的 provider relay :6196
+   → 回环官方账号适配服务 127.0.0.1:6197
+   → 独立代理 :17891 → 官方 Codex
+```
+
+`official_adapter.py` 固定使用 `gpt-6-astra`、`high` 和 Fast 请求参数 `priority`。这是 CLI 0.162.1 的 `service_tier="fast"` 实际序列化值。上游仍决定实际服务等级；审计中的 `tier` 是请求值，`returnedTier` 是回执值。回执为 `default` 时不能宣称实际加速，也不保证固定 1.5 倍。[官方速度说明](https://learn.chatgpt.com/docs/agent-configuration/speed)
+
+适配服务只提供认证后的健康检查、模型列表和 Responses 接口；不开放任意转发地址，不重试推理请求，不跟随跳转。每条工具调用和 namespace 保留原样；只有合法的完成事件和正常流结束才会交付完成结果。官方接口省略 Content-Type 时仍严格解析事件，HTML、截断和错误不能被当成完成。
+
+OAuth 和代理密码始终保留在 root 私有目录。QQ 执行器只持有自身范围的 relay 凭据；面板保险库保存独立适配服务令牌。`oauth_refresh.py` 在到期前通过官方 app-server 续期，失败冷却且不重放用户任务。适配服务仅运行一个实例，由 systemd 重启恢复。
+
+已有代理及登录后，依次操作：
+
+1. `python3 install_adapter.py STAGE` 安装适配服务源码和 unit；备份到 `/root/qq-official-backups`，不修改 QQ 默认模型。
+2. `python3 upgrade_qq_runners.py --check`；然后 `--apply`，使用部署租约等待闲置后更新独立 CLI 路径。新 QQ 消息持久保存，旧任务不被强杀。
+3. `python3 select_official_profiles.py stage`，使用现有面板验证文字、工具续接、四张原生图片，生成暂存配置；尚不切换默认项。
+4. 在 AstrBot 内用 `deploy/panel-reliability/verify_runtime.py --profiles STAGED --scopes admin public --cases direct tools` 测试真实 HAPI、权限和 MCP，保留结果。此测试不发送 QQ 消息。
+5. 将四项通过结果与 `acceptance-binding.json` 的暂存哈希、验证 ID、路由 fingerprint 绑定，写入 `runtime-acceptance.json`；运行 `publish_qq_official.py`，它在部署租约下排空任务、备份并打开两份 CLI 配置的原生 Fast，调用 `select_official_profiles.py publish` 切换两份默认配置。发布失败核对已提交状态，避免响应丢失造成单边切换。
+6. 真实 QQ 新消息到来后，分别核对任务、实际配置回执和发送回执。隔离执行成功不等于 QQ 消息已送达。
+
+配置和验证记录在 `/root/qq-official-cutover`；不入库。面板中的原有服务商保留，历史未完成消息不批量重放。回退用 `rollback_qq_official.py` 在排空后恢复原选择及两份原生 Fast 配置，不覆盖任务数据库；后续发生其他配置变更时拒绝盲目覆盖。CLI 本身保留新版，不自动降级或重启 runner。
 
 ## 安全边界
 
@@ -55,6 +81,6 @@ codex-official（独立 ChatGPT 登录）
 python -m unittest discover -s deploy/codex-account-proxy/tests -v
 ```
 
-一键停用：`sudo /opt/codex-egress/rollback.sh`。它停用代理自启和服务，禁用独立 CLI 包装入口，保留受保护的账号缓存及配置供管理员恢复或明确删除，不修改 QQ 服务和原 Codex。
+QQ 已接入时，先恢复原 QQ 模型选择、确认旧链路可用，再停用 `qq-official-adapter.service`。随后可运行 `sudo /opt/codex-egress/rollback.sh` 停用代理自启和服务、禁用独立 CLI 包装入口。它保留受保护的账号缓存及配置，不自动恢复 QQ 配置；不能把单独停代理当作完整的 QQ 回滚。
 
 恢复时执行 `chmod 755 /usr/local/bin/codex-official`、`systemctl enable --now codex-egress.service`，再重新验证。服务自启已经配置，但真实服务器重启应另选维护窗口验证。
