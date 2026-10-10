@@ -26,16 +26,30 @@ def read_profile(db_path, mode):
         raise RuntimeError('管理面板配置与当前执行器适配器不匹配，未降级到其他模型')
     if not isinstance(value.get('modelId'), str) or not value['modelId']:
         raise RuntimeError('管理面板模型配置无效')
-    return dict(value)
+    profile = dict(value)
+    # Worker eligibility is deployment policy, never a user-editable profile
+    # field. A route alias only works on runners connected to that scope's relay.
+    profile.pop('eligibleMachineNames', None)
+    if codex_ok and relay_ok:
+        scope = 'public' if mode == 'normal' else 'admin'
+        policy = document.get('providerRelayMachines', {'admin': ['server-admin'], 'public': ['qq-public']})
+        names = policy.get(scope) if isinstance(policy, dict) else None
+        if (not isinstance(names, list) or not names
+                or any(not isinstance(name, str) or not name.strip() for name in names)):
+            raise RuntimeError(f'{scope} 模型中继运行器配置无效，未回退到其他机器')
+        profile['eligibleMachineNames'] = list(dict.fromkeys(name.strip() for name in names))
+    return profile
 
 
-def acknowledge_profile(db_path, mode, profile, session_id):
+def acknowledge_profile(db_path, mode, profile, session_id, *, session_detail=None):
     if not profile:
         return
     directory = Path(db_path).parent / 'admin-panel'
     scope = 'public' if mode == 'normal' else 'admin'
     target = directory / ('applied-' + scope + '.json')
     temporary = target.with_suffix('.tmp')
-    temporary.write_text(json.dumps(dict(profileVersion=profile['version'], modelId=profile['modelId'], harnessId=profile['harnessId'], providerId=profile.get('providerId'), runtimeModelId=profile.get('runtimeModelId'), sessionId=session_id, appliedAt=time.time())), encoding='utf-8')
+    metadata = (session_detail or {}).get('metadata') or {}
+    temporary.write_text(json.dumps(dict(profileVersion=profile['version'], modelId=profile['modelId'], harnessId=profile['harnessId'], providerId=profile.get('providerId'), runtimeModelId=profile.get('runtimeModelId'), sessionId=session_id,
+                                        machineId=metadata.get('machineId'), machineHost=metadata.get('host'), appliedAt=time.time())), encoding='utf-8')
     temporary.chmod(0o600)
     os.replace(temporary, target)

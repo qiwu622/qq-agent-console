@@ -161,7 +161,8 @@ class TaskLedger:
                 clean = {key: value for key, value in snapshot.items() if key in allowed}
                 if isinstance(clean.get('executionProfile'), dict):
                     clean['executionProfile'] = {key: value for key, value in clean['executionProfile'].items()
-                        if key in {'providerId', 'modelId', 'harnessId', 'profileVersion', 'runtimeModelId'}}
+                        if key in {'providerId', 'modelId', 'harnessId', 'profileVersion', 'runtimeModelId',
+                                   'machineId', 'machineHost'}}
                 if not db.execute('SELECT 1 FROM tracked_tasks WHERE id=?', (task_id,)).fetchone():
                     continue
                 previous = db.execute('SELECT snapshot FROM task_runtime_observations WHERE task_id=? AND run_id=?',

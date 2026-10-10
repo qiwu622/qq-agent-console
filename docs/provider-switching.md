@@ -36,10 +36,12 @@ HAPI 当前只支持设置 model，不支持逐会话设置 Provider。独立 `i
 
 4. `infra/qq-provider-relay.service` 使用当前 `/opt/qq-agent-admin/current` 和独立 deps 目录。只绑定现有 Docker 内网网关地址，不监听公网。启动服务后分别用两条 scope 凭据请求 `/health`，应准确返回 admin/public；无凭据必须 401。迁移前可为旧默认配置分别调用 `PanelState.create_route(scope, provider, modelId, fingerprint)` 创建快照，在网关配置加入 `legacyRoutes: {admin: routeId, public: routeId}`。这个兼容入口只接受对应快照的原模型名，避免 CODEX_HOME 与面板切换时间差导致旧任务拒绝；其他 literal model 仍拒绝，旧路由绝不跟随新配置改写。
 5. 将两份 **QQ 专用** CODEX_HOME Provider URL 改为 `http://172.21.0.1:6196/v1`，各自配置对应 scope 的网关令牌；保留原配置备份，不修改其他任务的全局 Codex 配置。
-6. 面板配置增加 `providerRelayEnabled: true`。网关通过 `QQ_PROVIDER_RELAY_CONFIG` 读取独立配置；面板不需要读取网关认证令牌。先给当前组合创建快照并保存 runtimeModelId，再发布 runtime-profiles.json。桥接会在新任务建立或迁移会话时传入 runtimeModelId，校验执行器确认后才提交任务；部署兼容入口可继续接受原默认模型名，不必为此修改全局 Codex 配置或重启整个机器人容器。
+6. 面板配置增加 `providerRelayEnabled: true` 和 `providerRelayMachines: {"admin": ["server-admin"], "public": ["qq-public"]}`；机器名称必须对应已配置本 scope 网关的 Runner。网关通过 `QQ_PROVIDER_RELAY_CONFIG` 读取独立配置；面板不需要读取网关认证令牌。先给当前组合创建快照并保存 runtimeModelId，再发布 runtime-profiles.json。桥接在选择和复用会话时同时核对模型、机器 host 和 machineId，确认机器仍在线后才提交任务。机器白名单无效或没有可用节点时明确拒绝，不回退到电脑上的旧 Provider；不要把 `pc_machine_name` 改成服务器名称，它还用于识别电脑工具入口。
 7. 先以隔离、只读 HAPI 任务验证同一 scope 的两个 Provider 配置分别调用对应接口，复验旧会话仍保持旧路由；再用新的管理员和公共 QQ 任务检查真实结果及 provider/model/route 回执。仅接口探测通过不足以宣布上线成功。
 
 首次接入网关是一次维护窗口操作；之后切换 Provider 不需要重启 Runner 或修改 CODEX_HOME。
+
+`providerRelayMachines` 属于部署策略，模型选择请求不能改写。旧会话的机器不符合策略且已明确空闲时，只解除绑定并创建新会话；旧会话忙、等待审批或状态未知时保留并阻止新提交。执行回执与任务账本记录 `machineHost / machineId`，旧回执缺少机器证据时，面板显示待后续任务应用。隔离验收必须保留真实机器选择配置，不能强制指定某个节点后宣称已覆盖生产路径。
 
 ## 配置回退
 

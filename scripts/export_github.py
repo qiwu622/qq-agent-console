@@ -15,7 +15,7 @@ destination=Path(sys.argv[1]).resolve()
 if destination.exists():raise SystemExit('Destination already exists; review it instead of overwriting')
 destination.mkdir(parents=True)
 allowed_suffixes={'.py','.mjs','.cjs','.js','.ts','.tsx','.css','.html','.json','.yaml','.yml','.toml','.txt','.md','.sh','.ps1','.service','.socket','.timer','.target','.apparmor','.jq','.patch','.conf','.svg'}
-trees=('plugin','infra','deploy','tests','reference/astrbot_plugin_hapi_connector','web/admin/src')
+trees=('plugin','infra','deploy','tests','reference/astrbot_plugin_hapi_connector','web/admin/src','codex-skills/qq-astrbot-tools')
 sources=[]
 for tree in trees:
     for path in (root/tree).rglob('*'):

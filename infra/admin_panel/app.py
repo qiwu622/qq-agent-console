@@ -86,7 +86,9 @@ class Panel:
                     provider = self.state.get('provider', profile['providerId'])
                     profile['runtimeModelId'] = self.state.create_route(profile['scope'], provider, profile['modelId'], fingerprint(self.state, profile))
                     profiles[index] = self.state.put('profile', profile['id'], profile, expected=profile['version'])
-        data=dict(nativeProviderId=self.config.get('nativeProviderId'),nativeHarnesses=self.config.get('nativeHarnesses', []),providerRelayEnabled=bool(self.config.get('providerRelayEnabled')),profiles={p['scope']:p for p in profiles if p['scope'] in ('admin','public')})
+        data=dict(nativeProviderId=self.config.get('nativeProviderId'),nativeHarnesses=self.config.get('nativeHarnesses', []),providerRelayEnabled=bool(self.config.get('providerRelayEnabled')),
+                  providerRelayMachines=self.config.get('providerRelayMachines', {'admin':['server-admin'],'public':['qq-public']}),
+                  profiles={p['scope']:p for p in profiles if p['scope'] in ('admin','public')})
         temporary=target.with_suffix('.tmp')
         temporary.write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
         temporary.chmod(0o600)
@@ -108,6 +110,10 @@ class Panel:
             matches = ack.get('profileVersion')==profile['version'] and ack.get('modelId')==profile['modelId'] and ack.get('harnessId')==profile['harnessId']
             if profile.get('runtimeModelId'):
                 matches = matches and ack.get('runtimeModelId')==profile['runtimeModelId'] and ack.get('providerId')==profile['providerId']
+                policy = self.config.get('providerRelayMachines', {'admin':['server-admin'],'public':['qq-public']})
+                names = policy.get(profile['scope']) if isinstance(policy, dict) else None
+                machines_valid = isinstance(names, list) and bool(names) and all(isinstance(name, str) and name.strip() for name in names)
+                matches = matches and machines_valid and ack.get('machineHost') in [name.strip() for name in names] and isinstance(ack.get('machineId'), str) and bool(ack['machineId'].strip())
             profile['applicationStatus']='effective' if matches else 'future_only'
         return result
 

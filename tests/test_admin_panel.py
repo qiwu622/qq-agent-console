@@ -129,6 +129,34 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         r,d=await self.mutate('PUT','/profiles/admin',dict(expectedVersion=p['version'],harnessId='deepseek-harness'))
         self.assertEqual(r.status,422)
 
+    async def test_published_relay_machine_policy_comes_from_server_config(self):
+        self.panel.publish_profiles()
+        path = self.root/'admin-panel/runtime-profiles.json'
+        self.assertEqual(json.loads(path.read_text())['providerRelayMachines'],
+                         {'admin':['server-admin'],'public':['qq-public']})
+        self.panel.config['providerRelayMachines'] = {'admin':['custom-admin'],'public':['custom-public']}
+        self.panel.publish_profiles()
+        self.assertEqual(json.loads(path.read_text())['providerRelayMachines'],
+                         self.panel.config['providerRelayMachines'])
+
+    async def test_routed_ack_needs_matching_worker_evidence(self):
+        self.panel.config['providerRelayEnabled'] = True
+        self.panel.publish_profiles()
+        profile = self.panel.state.get('profile', 'admin')
+        path = self.root/'admin-panel/applied-admin.json'
+        ack = dict(profileVersion=profile['version'], modelId=profile['modelId'],
+                   harnessId=profile['harnessId'], providerId=profile['providerId'],
+                   runtimeModelId=profile['runtimeModelId'])
+        for evidence in ({}, {'machineHost':'qq-pc','machineId':'pc-id'},
+                         {'machineHost':'server-admin','machineId':''}):
+            with self.subTest(evidence=evidence):
+                path.write_text(json.dumps({**ack, **evidence}))
+                self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'], 'future_only')
+        path.write_text(json.dumps({**ack, 'machineHost':'server-admin', 'machineId':'admin-id'}))
+        self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'], 'effective')
+        self.panel.config['providerRelayMachines'] = {'admin':['new-admin'], 'public':['qq-public']}
+        self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'], 'future_only')
+
     async def test_task_completion_and_delivery_independent(self):
         await self.login(); now=time.time()
         with self.panel.state.bridge(True) as db:

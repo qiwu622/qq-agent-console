@@ -55,7 +55,7 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
     async def test_route_change_starts_fresh_session_and_keeps_old_history(self):
         runtime = CodexBridgeRuntime.__new__(CodexBridgeRuntime)
         runtime.config = {}
-        runtime._panel_profile = ContextVar('profile', default={'modelId':'real-model','runtimeModelId':'qqroute_new'})
+        runtime._panel_profile = ContextVar('profile', default={'modelId':'real-model','runtimeModelId':'qqroute_new','eligibleMachineNames':['server-admin']})
         runtime.store = SimpleNamespace(set_session=Mock(), audit=Mock())
         runtime._select_machine = AsyncMock(return_value={'id':'machine'})
         runtime._apply_session_defaults = AsyncMock()
@@ -72,7 +72,7 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
     async def test_route_change_cannot_detach_a_busy_session(self):
         runtime = CodexBridgeRuntime.__new__(CodexBridgeRuntime)
         runtime.config = {}
-        runtime._panel_profile = ContextVar('profile', default={'runtimeModelId':'qqroute_new'})
+        runtime._panel_profile = ContextVar('profile', default={'runtimeModelId':'qqroute_new','eligibleMachineNames':['server-admin']})
         runtime.store = SimpleNamespace(set_session=Mock(), audit=Mock())
         chat = {'umo':'one','peer_id':'a','admin_session_id':'old'}
         with patch.object(runtime_mod.session_ops,'fetch_session_detail',AsyncMock(return_value={'active':True,'thinking':True,'model':'qqroute_old'}),create=True):
@@ -118,7 +118,7 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
             ledger = ledger_mod.TaskLedger(path, clock=lambda:100)
             task = ledger.create(umo='one', owner='a', title='calculate', mode='normal')
             ledger.observe_runtime(task['id'], 'run-1', {'phase':'preparing','executionStartedAt':100,
-                'executionProfile':{'modelId':'real','apiKey':'secret'}, 'prompt':'secret'})
+                'executionProfile':{'modelId':'real','machineId':'public-id','machineHost':'qq-public','apiKey':'secret'}, 'prompt':'secret'})
             ledger.observe_runtime(task['id'], 'run-1', {'terminalObservedAt':103,'toolCallCount':0})
             restarted = ledger_mod.TaskLedger(path)
             with restarted.db() as db:
@@ -127,6 +127,8 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
             data = json.loads(rows[0]['snapshot'])
             self.assertEqual(data['executionStartedAt'], 100)
             self.assertEqual(data['terminalObservedAt'], 103)
+            self.assertEqual(data['executionProfile']['machineId'], 'public-id')
+            self.assertEqual(data['executionProfile']['machineHost'], 'qq-public')
             self.assertNotIn('secret', json.dumps(data))
             self.assertEqual(restarted.get(task['id'])['status'], 'queued')
 

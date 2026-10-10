@@ -30,6 +30,10 @@ def report(**values):
     print(json.dumps(values, ensure_ascii=False), flush=True)
 
 
+class AcceptanceFailure(RuntimeError):
+    """Only static, locally generated diagnostics may be printed."""
+
+
 def load_runtime(data):
     # Loading all of AstrBot would boot a second embedding/plugin stack inside
     # the production memory cgroup. The bridge runtime only needs its logger.
@@ -66,7 +70,9 @@ async def verify(args):
     config = json.loads((data / 'config/astrbot_plugin_codex_qq_bridge_config.json').read_text())
     prefix = 'panel-validation:' + uuid.uuid4().hex
     workspace = '/root/data/tmp/' + prefix.replace(':', '-')
-    config.update(admin_workspace=workspace, task_execution_timeout=min(1800,args.timeout), pc_machine_name='qq-public')
+    # Isolate storage only. Never override machine preference: doing so previously
+    # tested qq-public while real group traffic selected an unconfigured qq-pc.
+    config.update(admin_workspace=workspace, task_execution_timeout=min(1800,args.timeout))
     production = store_module.BridgeStore(str(base / 'bridge.db'))
     document = json.loads(Path(args.profiles or base / 'admin-panel/runtime-profiles.json').read_text())
     failures = []
@@ -130,40 +136,48 @@ async def verify(args):
                                 'Do not call any sending or writing tool. Do not disclose the token.')
                         result = await asyncio.wait_for(runtime.run(chat=chat,mode=mode,prompt=prompt,upload_sources=[]),args.timeout)
                         if not result.terminal:
-                            raise RuntimeError('Missing terminal confirmation')
+                            raise AcceptanceFailure('Missing terminal confirmation')
                         if case == 'direct':
                             if not re.fullmatch(r'(?:\[\[QQ_MESSAGE:1\]\])?\s*(?:17\s*[×x*]\s*23\s*[=＝]\s*)?391[。.!！]?\s*(?:\[\[/QQ_MESSAGE\]\])?',result.text):
-                                raise RuntimeError('Unexpected direct result (content withheld)')
+                                raise AcceptanceFailure('Unexpected direct result (content withheld)')
                         elif result.text != marker:
-                            raise RuntimeError('Read-only MCP result does not match temporary message')
+                            raise AcceptanceFailure('Read-only MCP result does not match temporary message')
                         ack = json.loads((directory / f'admin-panel/applied-{scope}.json').read_text())
                         for key, expected in {'profileVersion':profile['version'],'modelId':profile['modelId'],
                             'providerId':profile['providerId'],'runtimeModelId':profile.get('runtimeModelId')}.items():
                             if ack.get(key) != expected:
-                                raise RuntimeError('Profile acknowledgement mismatch: '+key)
+                                raise AcceptanceFailure('Profile acknowledgement mismatch: '+key)
                         snapshot = observations.get(umo,{})
                         observed_calls = snapshot.get('toolCallCount')
+                        execution_machine = {}
                         if profile['harnessId'] == 'codex':
                             client = runtime.client_for_mode(mode)
                             detail = await runtime_module.session_ops.fetch_session_detail(client,result.session_id)
                             if detail.get('model') != (profile.get('runtimeModelId') or profile['modelId']):
-                                raise RuntimeError('Effective executor model mismatch')
+                                raise AcceptanceFailure('Effective executor model mismatch')
+                            metadata = detail.get('metadata') or {}
+                            execution_machine = {key: metadata.get(key) for key in ('host', 'machineId')}
+                            if profile.get('runtimeModelId'):
+                                allowed = document.get('providerRelayMachines', {}).get(scope, [])
+                                if metadata.get('host') not in allowed or not metadata.get('machineId'):
+                                    raise AcceptanceFailure('Executor machine is not configured for the selected provider relay')
                             messages = await runtime_module.session_ops.fetch_messages(client,result.session_id,limit=100)
                             raw = json.dumps(messages)
                             if case == 'tools' and ('tool-call-result' not in raw or 'qq_context' not in raw):
-                                raise RuntimeError('No actual MCP tool result in executor history')
+                                raise AcceptanceFailure('No actual MCP tool result in executor history')
                             if case == 'direct' and observed_calls != 0:
-                                raise RuntimeError('Direct reply still made unnecessary tool calls')
+                                raise AcceptanceFailure('Direct reply still made unnecessary tool calls')
                         if len(permission_denials) != prior_denials:
-                            raise RuntimeError('Model attempted a non-permitted operation during read-only acceptance')
+                            raise AcceptanceFailure('Model attempted a non-permitted operation during read-only acceptance')
                         report(status='PASS',scope=scope,case=case,model=profile['modelId'],provider=profile['providerId'],
-                            harness=profile['harnessId'],QQSends=0,elapsedMs=round((time.monotonic()-started)*1000),**metrics(snapshot))
+                            harness=profile['harnessId'],executionMachine=execution_machine,QQSends=0,elapsedMs=round((time.monotonic()-started)*1000),**metrics(snapshot))
                     except Exception as exc:
                         failures.append(scope+':'+case)
                         # Never dump upstream content, exception response bodies, or
                         # request prompts containing a short-lived context token.
                         report(status='FAIL',scope=scope,case=case,errorType=type(exc).__name__,
-                            reason='Acceptance failed; inspect the isolated executor records (upstream content withheld).',
+                            reason=str(exc) if isinstance(exc, AcceptanceFailure) else 'Executor failed (upstream content withheld).',
+                            permissionDeniedCount=len(permission_denials)-prior_denials,
                             elapsedMs=round((time.monotonic()-started)*1000),**metrics(observations.get(umo,{})))
                     finally:
                         production.revoke_context_token(token)

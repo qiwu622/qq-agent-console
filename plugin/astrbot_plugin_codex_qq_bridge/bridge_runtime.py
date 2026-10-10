@@ -145,12 +145,14 @@ class CodexBridgeRuntime:
             except Exception:
                 logger.warning('Runtime observation could not be persisted')
 
-    def _observed_profile(self):
+    def _observed_profile(self, session_detail=None):
         variable = getattr(self, '_panel_profile', None)
         profile = variable.get() if variable else {}
+        metadata = (session_detail or {}).get('metadata') or {}
         return {'modelId':profile.get('modelId', self.config.get('model', 'gpt-5.6-sol')),
                 'providerId':profile.get('providerId', ''), 'harnessId':profile.get('harnessId', 'codex'),
-                'profileVersion':profile.get('version'), 'runtimeModelId':profile.get('runtimeModelId')}
+                'profileVersion':profile.get('version'), 'runtimeModelId':profile.get('runtimeModelId'),
+                'machineId':metadata.get('machineId'), 'machineHost':metadata.get('host')}
 
     async def _observe_messages(self, sid, messages):
         variable = getattr(self, '_observation', None)
@@ -256,9 +258,9 @@ class CodexBridgeRuntime:
             sid = await self._ensure_session(client, chat, mode, workspace, project, task)
             variable = getattr(self, '_panel_profile', None)
             if variable and variable.get():
-                await self._confirm_session_profile(client, sid)
-                acknowledge_profile(self.store.path, mode, variable.get(), sid)
-                await self._observe(executionProfile=self._observed_profile())
+                confirmed = await self._confirm_session_profile(client, sid, mode)
+                acknowledge_profile(self.store.path, mode, variable.get(), sid, session_detail=confirmed)
+                await self._observe(executionProfile=self._observed_profile(confirmed))
             self.store.audit('runtime_stage','session_ready',umo=chat['umo'])
             if '@@QQ_CONTEXT_ENDPOINT@@' in prompt:
                 detail = await session_ops.fetch_session_detail(client,sid)
@@ -400,25 +402,29 @@ class CodexBridgeRuntime:
         key = "admin_session_id" if mode == "server" else "public_session_id"
         sid = (task or {}).get("session_id") if mode == "pc_admin" else chat.get(key)
         profile_variable = getattr(self, '_panel_profile', None)
-        route_id = (profile_variable.get() if profile_variable else {}).get('runtimeModelId')
+        route_id = (profile_variable.get() if profile_variable and mode in ('normal', 'server') else {}).get('runtimeModelId')
         if sid and route_id:
             # Provider histories can contain opaque provider-specific reasoning.
             # A route change affects a new idle conversation, never a live turn.
             # Keep the old session intact for inspection instead of abort/replay.
             try:
                 detail = await session_ops.fetch_session_detail(client, sid)
+                machine_matches = await self._session_matches_relay_machine(client, detail, mode)
             except Exception as exc:
                 raise SessionTransitionBlocked('无法确认旧模型会话状态，新配置尚未接管；旧任务和请求保留') from exc
-            if str(detail.get('model') or '') != route_id:
-                if detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
-                    raise SessionTransitionBlocked('旧模型会话仍在执行、等待审批或状态未知，新配置等待该轮结束；未重放请求')
+            if detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
+                raise SessionTransitionBlocked('旧模型会话仍在执行、等待审批或状态未知，新配置等待该轮结束；未重放请求')
+            if str(detail.get('model') or '') != route_id or not machine_matches:
                 self.store.audit('profile_session_detached', f'mode={mode} sid={sid}', umo=chat['umo'])
                 self.store.set_session(chat['umo'], mode, None)
                 chat[key] = None
                 sid = None
         if sid:
             try:
-                detail = await session_ops.fetch_session_detail(client, sid)
+                # Routed sessions were already checked above; retain that
+                # consistent identity/state snapshot until final confirmation.
+                if not route_id:
+                    detail = await session_ops.fetch_session_detail(client, sid)
                 if detail.get("active", False):
                     if self._session_uses_defaults(detail):
                         return sid
@@ -426,6 +432,12 @@ class CodexBridgeRuntime:
                     return sid
                 ok, _, resumed_sid = await session_ops.resume_session(client, sid)
                 if ok and resumed_sid:
+                    if route_id:
+                        resumed = await session_ops.fetch_session_detail(client, resumed_sid)
+                        if (resumed.get('thinking') is not False
+                                or (resumed.get('agentState') or {}).get('requests')
+                                or not await self._session_matches_relay_machine(client, resumed, mode)):
+                            raise SessionTransitionBlocked('恢复会话的运行器或任务状态未确认，本次请求未发送；旧会话保留')
                     if mode == "pc_admin" and task:
                         self.store.update_admin_task(task["id"], session_id=resumed_sid)
                         task["session_id"] = resumed_sid
@@ -434,7 +446,11 @@ class CodexBridgeRuntime:
                         chat[key] = resumed_sid
                     await self._apply_session_defaults(client, resumed_sid)
                     return resumed_sid
-            except Exception:
+            except SessionTransitionBlocked:
+                raise
+            except Exception as exc:
+                if route_id:
+                    raise SessionTransitionBlocked('无法确认模型会话的恢复状态，本次请求未发送；旧会话保留') from exc
                 logger.info("Codex QQ session %s is unavailable; creating a replacement", str(sid)[:8])
 
         preferred_machine = str(
@@ -482,22 +498,69 @@ class CodexBridgeRuntime:
                 f"model={model_message}; effort={effort_message}"
             )
 
-    async def _confirm_session_profile(self, client, sid):
+    async def _confirm_session_profile(self, client, sid, mode=None):
         """Do not send a user's task until the executor confirms the choice."""
         monotonic = getattr(self, '_monotonic', time.monotonic)
         deadline = monotonic() + 5
+        routed = self._relay_machine_names(mode) is not None
+        detail = {}
         while True:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             try:
                 detail = await asyncio.wait_for(session_ops.fetch_session_detail(client, sid), remaining)
+                if routed and (detail.get('thinking') is True or (detail.get('agentState') or {}).get('requests')):
+                    raise SessionTransitionBlocked('会话仍在执行、等待审批或状态未知，本次请求未发送；旧任务保留')
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                machine_matches = await asyncio.wait_for(
+                    self._session_matches_relay_machine(client, detail, mode), remaining)
             except asyncio.TimeoutError:
+                if routed:
+                    raise SessionTransitionBlocked('执行器状态确认超时，本次请求未发送；旧会话保留')
                 break
-            if self._session_uses_defaults(detail):
-                return
+            except SessionTransitionBlocked:
+                raise
+            except Exception as exc:
+                if routed:
+                    raise SessionTransitionBlocked('无法确认执行器状态，本次请求未发送；旧会话保留') from exc
+                raise
+            if self._session_uses_defaults(detail) and machine_matches and (not routed or detail.get('thinking') is False):
+                return detail
             await asyncio.sleep(min(.5, remaining))
-        raise CodexTurnError('执行器尚未确认所选模型与推理设置，本次请求未发送；请核对配置后继续')
+        if routed and detail.get('thinking') is not False:
+            raise SessionTransitionBlocked('执行器任务状态尚未确认，本次请求未发送；旧会话保留')
+        raise CodexTurnError('执行器尚未确认所选模型、推理设置与运行器，本次请求未发送；请核对配置后继续')
+
+    def _relay_machine_names(self, mode=None):
+        variable = getattr(self, '_panel_profile', None)
+        profile = variable.get() if variable else {}
+        if mode == 'pc_admin' or not profile.get('runtimeModelId'):
+            return None
+        names = profile.get('eligibleMachineNames')
+        if not isinstance(names, list) or not names or any(not isinstance(name, str) or not name.strip() for name in names):
+            raise RuntimeError('模型中继运行器配置缺失，未回退到其他机器')
+        return names
+
+    @staticmethod
+    def _machine_names(machine):
+        return {str(machine.get('hostname') or ''), str(machine.get('name') or ''),
+                str((machine.get('metadata') or {}).get('host') or '')} - {''}
+
+    async def _session_matches_relay_machine(self, client, detail, mode=None):
+        names = self._relay_machine_names(mode)
+        if names is None:
+            return True
+        metadata = detail.get('metadata') or {}
+        host, machine_id = metadata.get('host'), metadata.get('machineId')
+        if host not in names or not machine_id:
+            return False
+        machines = await session_ops.fetch_machines(client)
+        return any(machine.get('id') == machine_id
+                   and (machine.get('metadata') or {}).get('host') == host
+                   for machine in machines)
 
     def _session_uses_defaults(self, detail: dict) -> bool:
         return (
@@ -528,7 +591,8 @@ class CodexBridgeRuntime:
 
     async def _select_machine(self, client, mode: str, preferred_name: str = "") -> dict:
         machines = await session_ops.fetch_machines(client)
-        configured = (
+        relay_names = self._relay_machine_names(mode)
+        configured = relay_names if relay_names is not None else (
             [preferred_name or self.config.get("pc_admin_machine_name", "pc-admin")]
             if mode == "pc_admin"
             else [self.config.get("admin_machine_name", "server-admin")]
@@ -538,25 +602,21 @@ class CodexBridgeRuntime:
                 self.config.get("public_machine_name", "qq-public"),
             ]
         )
-        expected_names = []
-        for value in configured:
-            values = value if isinstance(value, (list, tuple)) else re.split(r"[,;\s]+", str(value or ""))
-            for name in values:
-                name = str(name).strip()
-                if name and name not in expected_names:
-                    expected_names.append(name)
+        expected_names = list(relay_names) if relay_names is not None else []
+        if relay_names is None:
+            for value in configured:
+                values = value if isinstance(value, (list, tuple)) else re.split(r"[,;\s]+", str(value or ""))
+                for name in values:
+                    name = str(name).strip()
+                    if name and name not in expected_names:
+                        expected_names.append(name)
 
         for expected in expected_names:
             for machine in machines:
-                metadata = machine.get("metadata") or {}
-                names = {
-                    str(machine.get("hostname") or ""),
-                    str(machine.get("name") or ""),
-                    str(metadata.get("host") or ""),
-                }
+                names = {(machine.get('metadata') or {}).get('host')} if relay_names is not None else self._machine_names(machine)
                 if expected in names:
                     return machine
-        if mode == "server":
+        if mode == "server" and relay_names is None:
             root_machines = [m for m in machines if (m.get("metadata") or {}).get("homeDir") == "/root"]
             if len(root_machines) == 1:
                 return root_machines[0]

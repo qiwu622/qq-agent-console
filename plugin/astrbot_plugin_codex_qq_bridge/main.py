@@ -982,6 +982,7 @@ class CodexQQBridgePlugin(Star):
 
     async def _call_qq_tool(self, umo: str, name: str, arguments: dict) -> dict:
         inbox = getattr(self, '_group_inboxes', {}).get(umo)
+        watch_request = name == 'desktop_codex_watch_thread'
         if name=='qq_task_status':
             return {'text':json.dumps(self._conversation_state().list(umo,limit=30),ensure_ascii=False),'image_urls':[]}
         if inbox and name=='qq_watch_followups':
@@ -999,7 +1000,9 @@ class CodexQQBridgePlugin(Star):
             if not origin:
                 raise ValueError('qq_message_id 必须是本轮收件箱中的原消息 ID')
             event = origin['event']
-            operation, cached = self._conversation_state().begin_tool(origin['task_id'],name,arguments)
+            # Watching reads current status then idempotently registers a live
+            # in-process monitor. An old tool receipt cannot prove it still lives.
+            operation, cached = (uuid.uuid4().hex, None) if watch_request else self._conversation_state().begin_tool(origin['task_id'],name,arguments)
             if cached is not None:
                 return cached
             context_token = self._tool_event.set(event)
@@ -1008,7 +1011,12 @@ class CodexQQBridgePlugin(Star):
             finally:
                 self._tool_event.reset(context_token)
             result = await self._materialize_tool_images(umo,event,result)
-            self._conversation_state().tool_result(origin['task_id'],operation,result)
+            if watch_request:
+                # The status query has no side effects. Record the operation
+                # only once it succeeds, immediately before registration.
+                self._conversation_state().receipt(origin['task_id'],'tool_started',operation,name)
+            else:
+                self._conversation_state().tool_result(origin['task_id'],operation,result)
         else:
             result = await self.qq_tool_bridge.call_tool(umo, name, arguments)
         sender_id = str(event.get_sender_id() or "") if event else ""
@@ -1038,10 +1046,20 @@ class CodexQQBridgePlugin(Star):
             should_watch = bool(turn_id)
             if name == "desktop_codex_send_message" and isinstance(payload, dict) and payload.get("queued"):
                 should_watch = True
-            if name == "desktop_codex_watch_thread":
-                turn_id = str(payload.get("turn_id") or "") if isinstance(payload, dict) else ""
-                should_watch = bool(payload.get("active")) if isinstance(payload, dict) else False
-            if thread_id and should_watch:
+            if watch_request:
+                payload = payload if isinstance(payload, dict) else {}
+                outcome = self._desktop_watch_acceptance(umo, thread_id, payload)
+                payload['monitor'] = outcome
+                result = dict(result, text=json.dumps(payload, ensure_ascii=False))
+                if inbox:
+                    state = self._conversation_state()
+                    # Keep acceptance even when a long status snapshot exceeds
+                    # the normal tool-result retention limit.
+                    state.receipt(origin['task_id'],'desktop_monitor',operation,json.dumps(outcome,ensure_ascii=False))
+                    state.tool_result(origin['task_id'],operation,result)
+                    if outcome['accepted']:
+                        state.track_external(origin['task_id'],'desktop',thread_id,outcome['turn_id'],title='跟踪桌面任务')
+            elif thread_id and should_watch:
                 if inbox:
                     self._conversation_state().track_external(origin['task_id'],'desktop',thread_id,turn_id,
                         title=arguments.get('message') or '跟踪桌面任务')
@@ -1063,13 +1081,50 @@ class CodexQQBridgePlugin(Star):
                     state.update(child['id'],status='blocked',error=sanitise_error(exc,300))
         return result
 
+    @staticmethod
+    def _desktop_monitor_is_live(task) -> bool:
+        return task is not None and not task.done() and not task.cancelling()
+
+    def _desktop_watch_acceptance(self, umo: str, thread_id: str, snapshot: dict) -> dict:
+        key = f"{umo}\x00{thread_id}"
+        existing = self._desktop_monitor_is_live(self._desktop_monitors.get(key))
+        existing_turn = self._desktop_monitor_turns.get(key, '')
+        turn_id = str(snapshot.get('turn_id') or '')
+        outcome = dict(accepted=False, status='not_started', reason='STATE_UNCONFIRMED',
+            retryable=True, existing=existing, thread_id=thread_id, turn_id=turn_id,
+            message='实时状态尚未确认，本次未受理监控；可稍后重试，不能声称已开始监控或会持续推送。')
+        active = snapshot.get('active')
+        if snapshot.get('status_known') is False or not isinstance(active, bool):
+            if existing:
+                outcome.update(accepted=True, status='recovering', reason='EXISTING_MONITOR_RECOVERING',
+                    turn_id=existing_turn,
+                    message='已有监控仍在运行并等待状态恢复；当前进度未知，没有创建重复监控。')
+            return outcome
+        if not active:
+            terminal = str(snapshot.get('turn_status') or '').lower() in {'completed','failed','cancelled','canceled','interrupted'}
+            outcome.update(status='already_terminal' if terminal else 'not_running',
+                reason='TARGET_TERMINAL' if terminal else 'TARGET_NOT_ACTIVE', retryable=False,
+                message='目标轮次已结束，本次未开启新的监控；可报告已确认的结果，不能承诺持续推送。' if terminal
+                    else '已确认目标当前没有活动轮次，本次未开启监控，不能承诺持续推送。')
+            return outcome
+        try:
+            self._start_desktop_monitor(umo, thread_id, turn_id)
+        except Exception as exc:
+            self.store.audit('desktop_monitor_start_failed',sanitise_error(exc,300),umo=umo)
+        registered = self._desktop_monitor_is_live(self._desktop_monitors.get(key)) and self._desktop_monitor_turns.get(key, '') == turn_id
+        outcome.update(accepted=bool(registered), status='watching' if registered else 'not_started',
+            reason='MONITOR_REGISTERED' if registered else 'START_FAILED', retryable=not registered,
+            existing=existing and existing_turn == turn_id,
+            message='监控已受理，后台监控当前轮次。' if registered else '后台监控未成功注册，本次未受理；可稍后重试。')
+        return outcome
+
     def _start_desktop_monitor(self, umo: str, thread_id: str, turn_id: str = "") -> None:
         if not self.desktop_codex_tools.enabled or not umo or not thread_id:
             return
         key = f"{umo}\x00{thread_id}"
         current = self._desktop_monitors.get(key)
         current_turn = self._desktop_monitor_turns.get(key, "")
-        if current is not None and not current.done() and current_turn == turn_id:
+        if self._desktop_monitor_is_live(current) and current_turn == turn_id:
             return
         if current is not None and not current.done():
             current.cancel()
@@ -1646,8 +1701,13 @@ class CodexQQBridgePlugin(Star):
                 "历史 notLoaded/interrupted 不能当成任务已经停止，也不能据此说没有任务运行。"
                 "能确认目标旧任务时，调用 desktop_codex_send_message，把管理员原始需求完整发送并将该任务"
                 "显示到屏幕；任务正在运行时该工具会追加指令。管理员要求观察电脑中已经运行的任务时，调用"
-                " desktop_codex_watch_thread。单纯打开时调用 desktop_codex_open_thread。发送或监控后，进度、"
-                "最终结果和审批请求会由后台桥接主动发送到当前管理员私聊。监控默认临时保持 Windows 亮屏和唤醒，"
+                " desktop_codex_watch_thread。单纯打开时调用 desktop_codex_open_thread。监控工具返回的"
+                " monitor.accepted 才表示后台监控已受理，状态读取成功不等于已开启监控。"
+                "accepted=false 时按 monitor.message 如实报告：STATE_UNCONFIRMED 用 kind=error 说明未受理且可重试；"
+                "already_terminal/not_running 可正常给出已确认结果或没有活动轮次，不能承诺后续持续推送。"
+                "status=recovering 表示已有监控仍在等待恢复、当前进度未知，不得声称新建成功。"
+                "只有监控已受理时，进度、最终结果和审批请求会由后台桥接主动发送到当前管理员私聊。"
+                "监控默认临时保持 Windows 亮屏和唤醒，"
                 "监控结束后释放，不修改原有电源计划；无需另行运行修改熄屏时间的命令。只有管理员明确说‘新对话’或‘新任务’"
                 "时，才可在已经确认的真实 Windows 绝对项目目录调用 desktop_codex_create_thread。"
                 "关闭对话只调用 desktop_codex_archive_thread，归档而不删除。打开、查询、切换和发送电脑"
