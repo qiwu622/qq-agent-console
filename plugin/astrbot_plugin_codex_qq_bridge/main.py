@@ -413,6 +413,7 @@ class CodexQQBridgePlugin(Star):
         pump = asyncio.create_task(self._pump_group_insertions(umo, inbox))
         request_task = asyncio.current_task()
         self._request_tasks.add(request_task)
+        interruption = ''
         try:
             chat = self.store.get_chat(umo)
             ticket = self._turn_queue.reserve(umo, str(event.get_sender_id()), group=chat['scope']=='group',
@@ -454,8 +455,11 @@ class CodexQQBridgePlugin(Star):
         except QueueRejected as exc:
             self.store.audit('inbox_deferred',sanitise_error(exc),umo=umo)
         except asyncio.CancelledError:
+            interruption = '执行轮次中断，结果尚未确认；请先核对已有操作和 QQ 回执再继续'
+            self.store.audit('inbox_interrupted', interruption, umo=umo)
             raise
         except Exception as exc:
+            interruption = '执行轮次异常中断，需先核对已有结果：' + sanitise_error(exc)
             self.store.audit('group_inbox_error', sanitise_error(exc), umo=umo)
             logger.error('Group inbox failed: %s', sanitise_error(exc))
         finally:
@@ -463,10 +467,18 @@ class CodexQQBridgePlugin(Star):
             if self._group_inboxes.get(umo) is inbox:
                 self._group_inboxes.pop(umo, None)
             pump.cancel()
-            await asyncio.gather(pump, return_exceptions=True)
-            if ticket:
-                self._turn_queue.release(ticket)
-            self._request_tasks.discard(request_task)
+            try:
+                if interruption:
+                    for item in inbox.pending():
+                        # Read insertions can still be queued locally. Retire them
+                        # too; only genuinely unread arrivals are safe to schedule.
+                        if item['seen'] or item['status'] == 'running':
+                            inbox.mark(item, 'blocked', interruption)
+            finally:
+                if ticket:
+                    self._turn_queue.release(ticket)
+                self._request_tasks.discard(request_task)
+                await asyncio.gather(pump, return_exceptions=True)
 
     async def _pump_group_insertions(self, umo, inbox):
         """Steer the live HAPI turn once per coalesced burst; the inbox is authoritative."""
@@ -924,6 +936,10 @@ class CodexQQBridgePlugin(Star):
             self.store.audit('deployment_deferred','executor input was not submitted',umo=chat['umo'])
             return None
         except QueueRejected:
+            raise
+        except asyncio.CancelledError:
+            if task:
+                self.store.update_admin_task(task['id'], status='waiting', progress='执行轮次中断，请先核对已有操作和 QQ 回执再继续')
             raise
         except TimeoutError as exc:
             safe_error = sanitise_error(exc) or '执行停滞，需核对后继续'
