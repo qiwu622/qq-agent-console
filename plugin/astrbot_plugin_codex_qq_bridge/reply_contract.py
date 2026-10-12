@@ -84,8 +84,16 @@ class ReceiptEvent:
                         for key in ('message_id','id','retcode','status'):
                             if key in result:receipt[key]=result[key]
                     owner.receipts.append(receipt);owner.on_receipt(receipt)
+                    if not (type(receipt.get('message_id')) in (int, str)
+                            and str(receipt['message_id']).strip()
+                            and receipt.get('retcode', 0) == 0
+                            and receipt.get('status', 'ok') in ('ok', 'success')):
+                        raise RuntimeError('QQ 发送未取得有效消息回执，送达结果未确认；请先核对 QQ 记录，不要自动重发')
                     return result
                 return call
         isolated=copy.copy(original)
         isolated.bot=BotProxy()
+        previous_count = len(self.receipts)
         await isolated.send(chain)
+        if len(self.receipts) == previous_count:
+            raise RuntimeError('QQ 适配器没有返回本次发送的消息回执，送达结果未确认；请先核对 QQ 记录')

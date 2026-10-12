@@ -206,8 +206,11 @@ class ConversationState(TaskLedger):
         return True
 
     def sent_reply(self, umo, task_id, message_id, reply_id, receipt=''):
+        raw = str(receipt)
+        if len(raw) > 65536:
+            raise ValueError('QQ 回执记录过大，送达结果仍待核对')
         with self.db() as db:
-            db.execute("UPDATE qq_reply_outbox SET state='sent',receipt=? WHERE umo=? AND task_id=? AND message_id=? AND reply_id=?", (str(receipt)[:1000],umo,task_id,message_id,reply_id))
+            db.execute("UPDATE qq_reply_outbox SET state='sent',receipt=? WHERE umo=? AND task_id=? AND message_id=? AND reply_id=?", (raw,umo,task_id,message_id,reply_id))
 
     def start_watch(self, umo, task_id, origin_row, seconds=300, count=12):
         task = self.get(task_id,umo)
