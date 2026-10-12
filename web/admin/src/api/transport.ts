@@ -61,15 +61,16 @@ export interface Transport {
   getDeviceState(): Promise<DeviceState>;
   renewKeepAwakeLease(minutes: number): Promise<Operation>;
   getProviders(): Promise<Provider[]>;
+  getProviderSave(requestId: string): Promise<Provider>;
   discoverModels(
     payload: ProviderDiscoverPayload,
     abortSignal?: AbortSignal
   ): Promise<ProviderDiscoverResult>;
-  saveProvider(provider: Partial<Provider> & { apiKey?: string }): Promise<Provider>;
+  saveProvider(provider: Partial<Provider> & { apiKey?: string; requestId?: string }): Promise<Provider>;
   updateProvider(
     id: string,
     expectedVersion: number,
-    patch: Partial<Provider> & { apiKey?: string }
+    patch: Partial<Provider> & { apiKey?: string; requestId?: string }
   ): Promise<Provider>;
   getHarnesses(): Promise<HarnessDescriptor[]>;
   getProfiles(): Promise<ModelProfile[]>;
@@ -105,6 +106,12 @@ export interface Transport {
  * Mock Transport - Operates completely in-memory with persistent synthetic data for demo sessions
  */
 export class MockTransport implements Transport {
+  private providerSaves = new Map<string, Provider>();
+  async getProviderSave(requestId: string): Promise<Provider> {
+    const saved = this.providerSaves.get(requestId);
+    if (!saved) throw { code: 'SAVE_UNKNOWN', status: 404, message: '尚未查到保存凭据' } as ApiError;
+    return saved;
+  }
   private tasks: Task[] = JSON.parse(JSON.stringify(MOCK_TASKS));
   private providers: Provider[] = JSON.parse(JSON.stringify(MOCK_PROVIDERS));
   private profiles: ModelProfile[] = JSON.parse(JSON.stringify(MOCK_PROFILES));
@@ -453,7 +460,7 @@ export class MockTransport implements Transport {
     };
   }
 
-  async saveProvider(providerDraft: Partial<Provider> & { apiKey?: string }): Promise<Provider> {
+  async saveProvider(providerDraft: Partial<Provider> & { apiKey?: string; requestId?: string }): Promise<Provider> {
     const newId = `provider-${Date.now()}`;
     const newProvider: Provider = {
       id: newId,
@@ -470,13 +477,14 @@ export class MockTransport implements Transport {
       version: 1,
     };
     this.providers.push(newProvider);
+    if (providerDraft.requestId) this.providerSaves.set(providerDraft.requestId, newProvider);
     return newProvider;
   }
 
   async updateProvider(
     id: string,
     expectedVersion: number,
-    patch: Partial<Provider> & { apiKey?: string }
+    patch: Partial<Provider> & { apiKey?: string; requestId?: string }
   ): Promise<Provider> {
     const idx = this.providers.findIndex((p) => p.id === id);
     if (idx === -1) {
@@ -506,6 +514,7 @@ export class MockTransport implements Transport {
       version: current.version + 1,
     };
     this.providers[idx] = updated;
+    if (patch.requestId) this.providerSaves.set(patch.requestId, updated);
     return updated;
   }
 
@@ -696,6 +705,10 @@ export class MockTransport implements Transport {
 export class HttpTransport implements Transport {
   private baseUrl = '/admin/api/v1';
   private csrfToken: string | null = null;
+
+  async getProviderSave(requestId: string): Promise<Provider> {
+    return this.request(`/provider-saves/${encodeURIComponent(requestId)}`);
+  }
 
   async startModelValidation(draft: Partial<ModelProfile>, requestId: string): Promise<ModelValidation> {
     return this.request('/model-validations', { method: 'POST', body: JSON.stringify({ ...draft, requestId }) });
@@ -905,7 +918,7 @@ export class HttpTransport implements Transport {
     });
   }
 
-  async saveProvider(provider: Partial<Provider> & { apiKey?: string }): Promise<Provider> {
+  async saveProvider(provider: Partial<Provider> & { apiKey?: string; requestId?: string }): Promise<Provider> {
     return this.request<Provider>('/providers', {
       method: 'POST',
       body: JSON.stringify(provider),
@@ -915,7 +928,7 @@ export class HttpTransport implements Transport {
   async updateProvider(
     id: string,
     expectedVersion: number,
-    patch: Partial<Provider> & { apiKey?: string }
+    patch: Partial<Provider> & { apiKey?: string; requestId?: string }
   ): Promise<Provider> {
     return this.request<Provider>(`/providers/${id}`, {
       method: 'PUT',

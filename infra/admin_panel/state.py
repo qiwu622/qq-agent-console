@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -40,7 +41,9 @@ class PanelState:
             fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as f:
                 f.write(Fernet.generate_key())
-        self.vault = Fernet(key.read_bytes())
+        key_bytes = key.read_bytes()
+        self.vault = Fernet(key_bytes)
+        self.receipt_key = hashlib.sha256(b'panel-save-receipts\0' + key_bytes).digest()
         with self.db() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS entities(kind TEXT,id TEXT,body TEXT NOT NULL,version INTEGER NOT NULL,secret BLOB,PRIMARY KEY(kind,id));
@@ -52,6 +55,7 @@ class PanelState:
             CREATE TABLE IF NOT EXISTS runtime_bindings(umo TEXT PRIMARY KEY,profile_version INTEGER NOT NULL,harness TEXT NOT NULL,model TEXT NOT NULL,session_id TEXT NOT NULL,updated REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS profile_history(profile_id TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(profile_id,version));
             CREATE TABLE IF NOT EXISTS provider_routes(id TEXT PRIMARY KEY,scope TEXT NOT NULL,body TEXT NOT NULL,secret BLOB NOT NULL,created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS save_receipts(request_id TEXT PRIMARY KEY,identity TEXT NOT NULL,body TEXT NOT NULL);
             ''')
         self.path.chmod(0o600)
 
@@ -92,9 +96,40 @@ class PanelState:
             return None
         return json.loads(row['body'])
 
-    def put(self, kind, item_id, body, expected=None, secret=None, create=False):
+    def save_identity(self, request_id, payload):
+        self.validate_save_id(request_id)
+        # The payload can contain a credential. Persist only a keyed digest,
+        # never a plaintext draft or a guessable credential hash.
+        return hmac.new(self.receipt_key, json.dumps(payload, sort_keys=True, ensure_ascii=False).encode(), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def validate_save_id(request_id):
+        if not isinstance(request_id, str) or not 8 <= len(request_id) <= 160:
+            raise ApiFailure(400, 'REQUEST_ID_REQUIRED', '保存操作必须携带有效 requestId')
+
+    def saved_request(self, request_id, fingerprint=None, required=True):
+        self.validate_save_id(request_id)
+        with self.db() as db:
+            row = db.execute('SELECT identity,body FROM save_receipts WHERE request_id=?', (request_id,)).fetchone()
+        if not row:
+            if required:
+                raise ApiFailure(404, 'SAVE_UNKNOWN', '尚未查到保存凭据；不能据此断定保存失败')
+            return None
+        if fingerprint is not None and not hmac.compare_digest(row['identity'], fingerprint):
+            raise ApiFailure(409, 'IDEMPOTENCY_CONFLICT', '相同保存编号不能用于不同请求')
+        return json.loads(row['body'])
+
+    def put(self, kind, item_id, body, expected=None, secret=None, create=False, receipt=None):
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if receipt is not None:
+                request_id, fingerprint = receipt
+                self.validate_save_id(request_id)
+                prior = db.execute('SELECT identity,body FROM save_receipts WHERE request_id=?', (request_id,)).fetchone()
+                if prior:
+                    if not hmac.compare_digest(prior['identity'], fingerprint):
+                        raise ApiFailure(409, 'IDEMPOTENCY_CONFLICT', '相同保存编号不能用于不同请求')
+                    return json.loads(prior['body'])
             old = db.execute('SELECT * FROM entities WHERE kind=? AND id=?', (kind, item_id)).fetchone()
             if create and old:
                 raise ApiFailure(409, 'ALREADY_EXISTS', '记录已存在')
@@ -108,6 +143,8 @@ class PanelState:
             if kind == 'profile' and old:
                 db.execute('INSERT OR IGNORE INTO profile_history VALUES(?,?,?,?)', (item_id, old['version'], old['body'], time.time()))
             db.execute('INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?)', (kind, item_id, json.dumps(clean, ensure_ascii=False), clean['version'], encrypted))
+            if receipt is not None:
+                db.execute('INSERT INTO save_receipts VALUES(?,?,?)', (request_id, fingerprint, json.dumps(clean, ensure_ascii=False)))
         return clean
 
     def profile_history(self, profile_id):

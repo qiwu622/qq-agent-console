@@ -72,6 +72,93 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-provider-save-retry-keeps-original-draft-and-id', async page => {
+    const state = await liveApi(page);
+    let applied, requests = [];
+    await page.route('**/admin/api/v1/providers', async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      const payload = route.request().postDataJSON(); requests.push(payload);
+      if (requests.length === 1) return route.abort('connectionfailed');
+      applied = { ...payload, id: 'retry-once-provider', version: 1 };
+      delete applied.apiKey; delete applied.requestId;
+      state.providers.push(applied);
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(applied) });
+    });
+    await page.route('**/admin/api/v1/provider-saves/*', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Not received' } }) }));
+    await page.goto(base + '/?tab=models');
+    await page.getByRole('button', { name: '添加服务商', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('服务商名称', { exact: true }).fill('Retry original');
+    await dialog.locator('#provider-api-key').fill('qa-secret-never-stored');
+    await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+    await dialog.getByText(/保存结果尚未确认/).waitFor();
+    await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: '继续核对保存', exact: true }).click();
+    assert(await dialog.getByLabel('服务商名称', { exact: true }).isDisabled());
+    await dialog.getByRole('button', { name: '重试同一保存', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(requests.length, 2); assert.deepEqual(requests[1], requests[0]);
+    assert.equal(state.providers.filter(p => p.id === applied.id).length, 1);
+    assert(!JSON.stringify(await page.evaluate(() => ({ ...sessionStorage, ...localStorage }))).includes('qa-secret'));
+  });
+  await run('fourhour-provider-save-validation-rejection-allows-edit', async page => {
+    await liveApi(page);
+    let writes = 0, reads = 0;
+    await page.route('**/admin/api/v1/providers', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      writes++;
+      return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'INVALID_FIELD', message: 'QA invalid endpoint' } }) });
+    });
+    await page.route('**/admin/api/v1/provider-saves/*', route => { reads++; return route.abort(); });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: '添加服务商', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+    await page.getByText('QA invalid endpoint', { exact: true }).waitFor();
+    assert(await dialog.getByLabel('服务商名称', { exact: true }).isEnabled());
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(writes, 1); assert.equal(reads, 0);
+  });
+  for (const initiallyUnknown of [false, true]) await run(`fourhour-provider-save-lost-response-${initiallyUnknown ? 'unknown' : 'confirmed'}`, async page => {
+    if (initiallyUnknown) await page.setViewportSize({ width: 390, height: 500 });
+    const state = await liveApi(page);
+    let saved, payload, writes = 0, reads = 0, visible = !initiallyUnknown;
+    await page.route('**/admin/api/v1/providers', async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      writes++;
+      payload = route.request().postDataJSON();
+      saved = { ...payload, id: 'saved-before-disconnect', version: 1 };
+      delete saved.apiKey; delete saved.requestId;
+      state.providers.push(saved);
+      await route.abort('connectionfailed');
+    });
+    await page.route('**/admin/api/v1/provider-saves/*', async route => {
+      reads++;
+      assert.equal(decodeURIComponent(new URL(route.request().url()).pathname.split('/').at(-1)), payload.requestId);
+      return route.fulfill({ status: visible ? 200 : 404, contentType: 'application/json', body: JSON.stringify(visible ? saved : { error: { code: 'SAVE_UNKNOWN', message: '结果尚未确认' } }) });
+    });
+    await page.goto(base + '/?tab=models');
+    await page.getByRole('button', { name: '添加服务商', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('服务商名称', { exact: true }).fill('Recovered provider');
+    await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+    if (initiallyUnknown) {
+      await dialog.getByText(/保存结果尚未确认/).waitFor();
+      assert(await dialog.getByLabel('服务商名称', { exact: true }).isDisabled());
+      for (const name of ['核对保存结果', '重试同一保存']) {
+        const bounds = await dialog.getByRole('button', { name, exact: true }).boundingBox();
+        assert(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y + bounds.height <= 500, 'recovery action must fit mobile viewport');
+      }
+      await page.screenshot({ path: path.join(output, 'provider-save-mobile-unknown.png'), fullPage: true });
+      visible = true;
+      await dialog.getByRole('button', { name: '核对保存结果', exact: true }).click();
+    }
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(writes, 1, 'receipt recovery never repeats the POST');
+    assert(reads >= 1, 'lost response must reconcile durable receipt');
+    assert.equal(state.providers.filter(p => p.id === saved.id).length, 1);
+    assert.equal(typeof payload.requestId, 'string');
+    assert(!JSON.stringify(await page.evaluate(() => ({ ...sessionStorage, ...localStorage }))).includes('apiKey'));
+  });
   await run('fourhour-workbench-cards-use-complete-task-groups', async page => {
     const state = await liveApi(page);
     const tasks = ['running', 'waiting', 'blocked', 'completed'].map((executionStatus, i) => ({ ...state.tasks[0], id: `group-task-${i}`, executionStatus, deliveryStatus: i === 3 ? 'failed' : 'pending' }));

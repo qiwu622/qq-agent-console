@@ -68,6 +68,11 @@ export const ModelsView: React.FC = () => {
 
   // Pending guards for saves (Review 2 point 4)
   const [savingProvider, setSavingProvider] = useState(false);
+  const [providerSaveUnknown, setProviderSaveUnknown] = useState(false);
+  const providerSaveRef = useRef<{
+    requestId: string; id?: string; version?: number;
+    draft: Partial<Provider> & { apiKey?: string; requestId: string };
+  } | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [interfaceValidation, setInterfaceValidation] = useState<ModelValidation | null>(null);
   const [validatingInterface, setValidatingInterface] = useState(false);
@@ -303,6 +308,12 @@ export const ModelsView: React.FC = () => {
 
   // Clean up draft secret & abort in-flight requests on modal close or unmount
   const closeProviderModal = () => {
+    if (providerSaveUnknown && providerSaveRef.current) {
+      setShowProviderModal(false);
+      return;
+    }
+    providerSaveRef.current = null;
+    setProviderSaveUnknown(false);
     invalidateInFlightDiscovery();
     setShowProviderModal(false);
     setEditingProvider(null);
@@ -328,6 +339,7 @@ export const ModelsView: React.FC = () => {
   }, [invalidateInFlightDiscovery]);
 
   const openAddProvider = () => {
+    if (providerSaveRef.current) { setShowProviderModal(true); return; }
     setInterfaceValidation(null);
     invalidateInFlightDiscovery();
     setEditingProvider(null);
@@ -343,6 +355,7 @@ export const ModelsView: React.FC = () => {
   };
 
   const openEditProvider = (p: Provider) => {
+    if (providerSaveRef.current) { setShowProviderModal(true); return; }
     setInterfaceValidation(null);
     invalidateInFlightDiscovery();
     setEditingProvider(p);
@@ -458,7 +471,7 @@ export const ModelsView: React.FC = () => {
     }
   };
 
-  const handleSaveProvider = async () => {
+  const handleSaveProvider = async (action: 'save' | 'reconcile' | 'retry' = 'save') => {
     if (savingProvider) return;
     if (!providerForm.label.trim() || !providerForm.baseUrl.trim()) {
       addToast({ type: 'warn', message: '请填写服务商名称与 Base URL' });
@@ -472,27 +485,40 @@ export const ModelsView: React.FC = () => {
     }
 
     setSavingProvider(true);
+    const pending = providerSaveRef.current || {
+      requestId: crypto.randomUUID(), id: editingProvider?.id, version: editingProvider?.version,
+      draft: { ...providerForm, apiKey: providerForm.apiKey || undefined, requestId: '' },
+    };
+    pending.draft.requestId = pending.requestId;
+    providerSaveRef.current = pending;
     let saved: Provider;
     try {
-      if (editingProvider) {
-        saved = await transport.updateProvider(editingProvider.id, editingProvider.version, {
-          label: providerForm.label,
-          protocol: providerForm.protocol,
-          baseUrl: providerForm.baseUrl,
-          websiteUrl: providerForm.websiteUrl,
-          apiKey: providerForm.apiKey || undefined,
-        });
-        addToast({ type: 'success', message: '服务商信息已更新' });
+      const write = () => pending.id
+        ? transport.updateProvider(pending.id, pending.version!, pending.draft)
+        : transport.saveProvider(pending.draft);
+      if (action !== 'save') {
+        try { saved = await transport.getProviderSave(pending.requestId); }
+        catch (err: any) {
+          if (action !== 'retry' || err.code !== 'SAVE_UNKNOWN') throw err;
+          saved = await write();
+        }
       } else {
-        saved = await transport.saveProvider({
-          label: providerForm.label,
-          protocol: providerForm.protocol,
-          baseUrl: providerForm.baseUrl,
-          websiteUrl: providerForm.websiteUrl,
-          apiKey: providerForm.apiKey || undefined,
-        });
-        addToast({ type: 'success', message: '新服务商已保存' });
+        try { saved = await write(); }
+        catch (err: any) {
+          // A definite validation/auth rejection has no committed save. A lost
+          // response, invalid JSON or upstream 5xx must be reconciled first.
+          if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+            providerSaveRef.current = null;
+            throw err;
+          }
+          saved = await transport.getProviderSave(pending.requestId);
+        }
       }
+      if (!mountedRef.current) return;
+      providerSaveRef.current = null;
+      setProviderSaveUnknown(false);
+      setProviderForm(prev => ({ ...prev, apiKey: '' }));
+      addToast({ type: 'success', message: pending.id ? '服务商信息已更新' : '新服务商已保存' });
 
       // Crucial (Review 4 Item 3): Retain saved provider identity so partial profile failures do not create duplicates on retry
       setEditingProvider(saved);
@@ -514,7 +540,10 @@ export const ModelsView: React.FC = () => {
         }));
       }
     } catch (err: any) {
-      addToast({ type: 'error', message: err.message || '保存服务商失败' });
+      if (!mountedRef.current) return;
+      const unknown = providerSaveRef.current !== null;
+      setProviderSaveUnknown(unknown);
+      if (!unknown) addToast({ type: 'error', message: err.message || '保存服务商失败' });
       setSavingProvider(false);
       return;
     }
@@ -1132,6 +1161,10 @@ export const ModelsView: React.FC = () => {
       )}
 
       {/* Provider Add/Edit & Discovery Modal */}
+      {providerSaveUnknown && !showProviderModal && <div role="status" className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-console-200 flex flex-wrap items-center gap-3">
+        <span>有一项服务商保存结果尚未确认，原草稿仍保留在本页。</span>
+        <Button size="sm" onClick={() => setShowProviderModal(true)}>继续核对保存</Button>
+      </div>}
       <Modal
         isOpen={showProviderModal}
         onClose={() => { if (!savingProvider) closeProviderModal(); }}
@@ -1140,20 +1173,24 @@ export const ModelsView: React.FC = () => {
         footer={
           <>
             <Button variant="ghost" disabled={savingProvider} onClick={closeProviderModal}>
-              取消
+              {providerSaveUnknown ? '稍后核对' : '取消'}
             </Button>
+            {providerSaveUnknown && <Button variant="ghost" disabled={savingProvider} onClick={() => handleSaveProvider('retry')}>重试同一保存</Button>}
             <Button
               variant="primary"
               loading={savingProvider}
               disabled={savingProvider}
-              onClick={handleSaveProvider}
+              onClick={() => handleSaveProvider(providerSaveUnknown ? 'reconcile' : 'save')}
             >
-              保存服务商
+              {providerSaveUnknown ? '核对保存结果' : '保存服务商'}
             </Button>
           </>
         }
       >
-        <fieldset disabled={savingProvider} className="space-y-4 text-xs min-w-0">
+        {providerSaveUnknown && <div role="status" className="mb-4 rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-console-200">
+          保存结果尚未确认。服务器可能已经保存，请先核对；如仍未查到凭据，可用原编号重试同一保存。核对期间保留原草稿，避免重复创建。
+        </div>}
+        <fieldset disabled={savingProvider || providerSaveUnknown} className="space-y-4 text-xs min-w-0">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="provider-label" className="block text-console-300 font-medium mb-1">

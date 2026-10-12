@@ -233,6 +233,14 @@ class Panel:
             return web.json_response(self.list_response(self.state.list('provider')))
         draft = await body(request)
         item_id = request.match_info.get('id')
+        receipt = None
+        if 'requestId' in draft:
+            request_id = draft['requestId']
+            fingerprint = self.state.save_identity(request_id, dict(kind='provider', id=item_id, draft=draft))
+            prior = self.state.saved_request(request_id, fingerprint, required=False)
+            if prior is not None:
+                return web.json_response(prior)
+            receipt = (request_id, fingerprint)
         old = self.state.get('provider', item_id) if item_id else None
         if old:
             expected(draft)
@@ -252,9 +260,12 @@ class Panel:
                      createdAt=old['createdAt'] if old else now_iso(), trustedLocalEndpoint=bool(old and old.get('trustedLocalEndpoint') and old['baseUrl']==endpoint))
         if clean['websiteUrl']:
             validate_url(clean['websiteUrl'])
-        result = self.state.put('provider', item_id, clean, expected=draft.get('expectedVersion') if old else None, secret=key or None, create=not old)
+        result = self.state.put('provider', item_id, clean, expected=draft.get('expectedVersion') if old else None, secret=key or None, create=not old, receipt=receipt)
         self.audit(request, 'provider.save', item_id)
         return web.json_response(result)
+
+    async def provider_save(self, request):
+        return web.json_response(self.state.saved_request(request.match_info['id']))
 
     async def discover(self, request):
         result = await self.connections.discover(await body(request))
@@ -580,6 +591,7 @@ def create_app(config):
     app['panel']=panel
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
+    routes += [('GET','/provider-saves/{id}',panel.provider_save)]
     for method,path,handler in routes:
         app.router.add_route(method,PREFIX+path,handler)
     app.router.add_get(PREFIX+'/health/components',panel.component_health)
