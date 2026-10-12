@@ -72,6 +72,56 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-task-back-forward-does-not-duplicate-history', async page => {
+    await page.goto(base + '/?mode=demo&tab=tasks');
+    await page.getByRole('button', { name: '查看任务 task-20260920-001 详情', exact: true }).click();
+    await page.getByRole('dialog').waitFor();
+    await page.goBack(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.goForward(); await page.getByRole('dialog').waitFor();
+    await page.goBack(); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(new URL(page.url()).searchParams.get('taskId'), null);
+  });
+  await run('fourhour-stalled-read-times-out-and-recovers', async page => {
+    const state = await liveApi(page);
+    await page.clock.install();
+    await page.goto(base + '/?tab=tasks');
+    const button = page.getByRole('button', { name: '查看任务 ' + state.tasks[0].id + ' 详情' });
+    await button.waitFor();
+    let stuck = true;
+    await page.route('**/admin/api/v1/tasks', async route => {
+      if (stuck) return;
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: state.tasks }) });
+    });
+    const nextRead = page.waitForRequest(r => new URL(r.url()).pathname.endsWith('/tasks'));
+    await page.clock.fastForward(5500); await nextRead;
+    await page.clock.fastForward(31000);
+    await page.getByTestId('task-refresh-status').filter({ hasText: '保留上次数据' }).waitFor();
+    assert(await button.isVisible());
+    stuck = false;
+    await page.clock.fastForward(5500);
+    await page.getByTestId('task-refresh-status').filter({ hasText: '自动更新' }).waitFor();
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
+  await run('fourhour-old-detail-refresh-cannot-reopen-closed-task', async page => {
+    const state = await liveApi(page);
+    const [first, second] = state.tasks;
+    await page.clock.install();
+    await page.goto(base + '/?tab=tasks&taskId=' + first.id);
+    await page.getByRole('dialog').waitFor();
+    let held;
+    const captured = new Promise(resolve => { held = resolve; });
+    await page.route('**/admin/api/v1/tasks/' + first.id, route => { held(route); });
+    await page.clock.fastForward(5500);
+    const oldRead = await captured;
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '查看任务 ' + second.id + ' 详情' }).click();
+    await page.getByRole('dialog').filter({ hasText: second.id }).waitFor();
+    await oldRead.fulfill({ contentType: 'application/json', body: JSON.stringify(first) });
+    await page.waitForTimeout(150);
+    assert((await page.getByRole('dialog').innerText()).includes(second.id));
+    assert.equal(new URL(page.url()).searchParams.get('taskId'), second.id);
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
   await run('iteration-task-live-refresh-and-receipt', async page => {
     const state = await liveApi(page);
     const task = state.tasks[0]; task.executionStatus = 'running'; task.deliveryStatus = 'pending';

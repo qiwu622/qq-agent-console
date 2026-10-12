@@ -158,6 +158,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         url.searchParams.delete('delivery');
       }
 
+      if (url.toString() === window.location.href) return;
       if (usePush) {
         window.history.pushState({}, '', url.toString());
       } else {
@@ -178,7 +179,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setSelectedTaskId = useCallback(
     (taskId: string | null) => {
       setSelectedTaskIdState(taskId);
-      updateUrl(mode, activeTab, taskId, taskFilter, true);
+      // Loading a task selected by browser history must not append history again.
+      const urlTaskId = new URLSearchParams(window.location.search).get('taskId') || null;
+      if (urlTaskId !== taskId) updateUrl(mode, activeTab, taskId, taskFilter, true);
     },
     [mode, activeTab, taskFilter, updateUrl]
   );

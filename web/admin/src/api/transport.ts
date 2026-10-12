@@ -705,49 +705,72 @@ export class HttpTransport implements Transport {
       headers.set('Content-Type', 'application/json');
     }
 
-    let response: Response;
+    // A stalled read must release background polling. Mutations keep their
+    // existing handling; timing out a write does not prove it was not applied.
+    const readController = (options.method || 'GET').toUpperCase() === 'GET' ? new AbortController() : null;
+    let readTimedOut = false;
+    const abortRead = () => readController?.abort();
+    if (readController && options.signal) {
+      if (options.signal.aborted) abortRead();
+      else options.signal.addEventListener('abort', abortRead, { once: true });
+    }
+    const deadline = readController ? setTimeout(() => {
+      readTimedOut = true;
+      readController.abort();
+    }, 30000) : undefined;
+
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
-        ...options,
-        headers,
-        credentials: 'same-origin',
-      });
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        throw err;
-      }
-      throw {
-        code: 'BACKEND_UNAVAILABLE',
-        message: `后端服务无法连接 (${this.baseUrl}${path})。Live 模式严格禁止静默回退到 Mock 演示数据。请确认生产后端服务已启动。`,
-        status: 503,
-      } as ApiError;
-    }
-
-    if (!response.ok) {
-      let errorData: any = {};
+      let response: Response;
       try {
-        errorData = await response.json();
-      } catch {
-        // non-json response
-      }
-      if (response.status === 401 && errorData.error?.code === 'AUTH_REQUIRED' && path !== '/bootstrap') {
-        this.csrfToken = null;
-        window.dispatchEvent(new Event('qq-auth-expired'));
+        response = await fetch(`${this.baseUrl}${path}`, {
+          ...options,
+          signal: readController?.signal ?? options.signal,
+          headers,
+          credentials: 'same-origin',
+        });
+      } catch (err: any) {
+        if (err.name === 'AbortError') {
+          throw err;
+        }
+        throw {
+          code: 'BACKEND_UNAVAILABLE',
+          message: `后端服务无法连接 (${this.baseUrl}${path})。Live 模式严格禁止静默回退到 Mock 演示数据。请确认生产后端服务已启动。`,
+          status: 503,
+        } as ApiError;
       }
 
-      throw {
-        code: errorData.error?.code || `HTTP_${response.status}`,
-        message:
-          errorData.error?.message ||
-          `后端请求失败：HTTP ${response.status} ${response.statusText}`,
-        status: response.status,
-        requestId: errorData.error?.requestId,
-        retryAfterSeconds: errorData.error?.retryAfterSeconds,
-      } as ApiError;
+      if (!response.ok) {
+        let errorData: any = {};
+        try {
+          errorData = await response.json();
+        } catch {
+          // non-json response
+        }
+        if (response.status === 401 && errorData.error?.code === 'AUTH_REQUIRED' && path !== '/bootstrap') {
+          this.csrfToken = null;
+          window.dispatchEvent(new Event('qq-auth-expired'));
+        }
+
+        throw {
+          code: errorData.error?.code || `HTTP_${response.status}`,
+          message:
+            errorData.error?.message ||
+            `后端请求失败：HTTP ${response.status} ${response.statusText}`,
+          status: response.status,
+          requestId: errorData.error?.requestId,
+          retryAfterSeconds: errorData.error?.retryAfterSeconds,
+        } as ApiError;
+      }
+
+      const payload = await response.json();
+      return payload as T;
+    } catch (err) {
+      if (readTimedOut) throw { code: 'READ_TIMEOUT', message: '读取后端数据超时，请稍后刷新。', status: 408 } as ApiError;
+      throw err;
+    } finally {
+      clearTimeout(deadline);
+      options.signal?.removeEventListener('abort', abortRead);
     }
-
-    const payload = await response.json();
-    return payload as T;
   }
 
   async login(username: string, password: string, code: string): Promise<void> {
