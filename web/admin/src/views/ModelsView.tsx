@@ -74,6 +74,7 @@ export const ModelsView: React.FC = () => {
     draft: Partial<Provider> & { apiKey?: string; requestId: string };
   } | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [publishingProfile, setPublishingProfile] = useState<string | null>(null);
   const [interfaceValidation, setInterfaceValidation] = useState<ModelValidation | null>(null);
   const [validatingInterface, setValidatingInterface] = useState(false);
   const [historyProfile, setHistoryProfile] = useState<ModelProfile | null>(null);
@@ -147,12 +148,41 @@ export const ModelsView: React.FC = () => {
     setHistoryProfile(null); setProfileHistory([]); setHistoryLoading(false); setHistoryError(null);
   };
 
+  const notifyProfileSave = (result: ModelProfile, message: string) => {
+    if (result.publicationStatus && result.publicationStatus !== 'published') {
+      addToast({ type: 'warn', message: result.publicationMessage || '配置已保存，但尚未发布到运行时。' });
+      setActiveTab('profiles');
+    } else addToast({ type: 'success', message });
+  };
+
+  const retryProfilePublication = async (profile: ModelProfile) => {
+    if (publishingProfile || savingProfile || savingProvider) return;
+    setPublishingProfile(profile.id);
+    try {
+      const result = await transport.publishProfile(profile.id, profile.version);
+      notifyProfileSave(result, '配置已发布，等待后续轮次的执行器确认。');
+    } catch (err: any) {
+      if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+        addToast({ type: 'error', message: err.message || '发布被拒绝，请刷新后核对配置。' });
+      } else {
+        // Lost publication responses can be reconciled by a read; never save
+        // the form or repeat interface probes as part of this recovery.
+        const current = await transport.getProfiles().then(items => items.find(p => p.id === profile.id)).catch(() => undefined);
+        if (current?.version === profile.version && current.publicationStatus === 'published') {
+          addToast({ type: 'success', message: '已核对：此版本配置已经发布，等待执行器确认。' });
+        } else addToast({ type: 'warn', message: '发布结果尚未确认，请刷新核对；重试发布不会重复保存配置或调用模型。' });
+      }
+    } finally {
+      if (mountedRef.current) { await loadAll(); setPublishingProfile(null); }
+    }
+  };
+
   const restoreHistory = async (entry: ModelProfile) => {
     if (!historyProfile || savingProfile) return;
     setSavingProfile(true);
     try {
-      await transport.restoreProfile(historyProfile.id, historyProfile.version, entry.version);
-      addToast({ type: 'success', message: `已恢复历史 v${entry.version} 的配置，仅对新任务生效` });
+      const result = await transport.restoreProfile(historyProfile.id, historyProfile.version, entry.version);
+      notifyProfileSave(result, `已恢复历史 v${entry.version} 的配置，仅对新任务生效`);
       closeHistory();
       await loadAll();
     } catch (err: any) { addToast({ type: 'error', message: err.message || '恢复配置失败' }); }
@@ -603,14 +633,11 @@ export const ModelsView: React.FC = () => {
             return;
           }
 
-          await transport.updateProfile(targetProf.id, targetProf.version, {
+          const result = await transport.updateProfile(targetProf.id, targetProf.version, {
             providerId: saved.id,
             modelId: selectedModelId,
           });
-          addToast({
-            type: 'success',
-            message: `已将所选模型 [${selectedModelId}] 绑定并保存到策略 [${targetProf.label}] (仅对未来新任务生效)`,
-          });
+          notifyProfileSave(result, `已将所选模型 [${selectedModelId}] 绑定并保存到策略 [${targetProf.label}] (仅对未来新任务生效)`);
         } catch (profErr: any) {
           addToast({
             type: 'error',
@@ -667,11 +694,8 @@ export const ModelsView: React.FC = () => {
       }
 
       if (editingProfile) {
-        await transport.updateProfile(editingProfile.id, editingProfile.version, profileForm);
-        addToast({
-          type: 'success',
-          message: '模型配置策略已更新（对未来新任务生效，现有会话保持当前运行配置）',
-        });
+        const result = await transport.updateProfile(editingProfile.id, editingProfile.version, profileForm);
+        notifyProfileSave(result, '模型配置策略已更新（对未来新任务生效，现有会话保持当前运行配置）');
         setShowProfileModal(false);
         await loadAll();
       }
@@ -718,11 +742,8 @@ export const ModelsView: React.FC = () => {
         return;
       }
 
-      await transport.updateProfile(targetProf.id, targetProf.version, updatedForm);
-      addToast({
-        type: 'success',
-        message: `已将策略 [${targetProf.label}] 的默认 Harness 更新为 ${migrationModalHarness.name} (仅对未来新任务生效)`,
-      });
+      const result = await transport.updateProfile(targetProf.id, targetProf.version, updatedForm);
+      notifyProfileSave(result, `已将策略 [${targetProf.label}] 的默认 Harness 更新为 ${migrationModalHarness.name} (仅对未来新任务生效)`);
       setMigrationModalHarness(null);
       await loadAll();
     } catch (err: any) {
@@ -955,7 +976,7 @@ export const ModelsView: React.FC = () => {
                         <Badge
                           variant={prof.applicationStatus === 'effective' ? 'success' : prof.applicationStatus === 'failed' ? 'danger' : 'warning'}
                         >
-                          {({ future_only: '已保存，等待新轮次', pending: '等待执行器确认', effective: '执行器已确认', failed: '应用失败' })[prof.applicationStatus]}
+                          {prof.publicationStatus === 'unpublished' ? '已保存，尚未发布' : prof.publicationStatus === 'disabled' ? '尚未接入执行器' : ({ future_only: '已保存，等待新轮次', pending: '等待执行器确认', effective: '执行器已确认', failed: '应用失败' })[prof.applicationStatus]}
                         </Badge>
                       </div>
 
@@ -995,6 +1016,15 @@ export const ModelsView: React.FC = () => {
                       </div>
                     </div>
 
+                    {prof.publicationMessage && <div className="text-xs text-amber-300 border border-amber-500/30 rounded p-3 space-y-2" role="status">
+                      <p>{prof.publicationMessage}</p>
+                      {prof.publicationStatus === 'unpublished' && <>
+                        <p>已发布版本：{prof.publishedVersion == null ? '无法确认' : `v${prof.publishedVersion}`} · 当前保存版本：v{prof.version}</p>
+                        <Button size="sm" variant="outline" disabled={!canManageProfiles || !!publishingProfile || savingProfile || savingProvider} onClick={() => retryProfilePublication(prof)}>
+                          {publishingProfile === prof.id ? '正在核对发布…' : '重试发布'}
+                        </Button>
+                      </>}
+                    </div>}
                     <ModelValidationResult result={prof.validation} />
                     <div className="pt-2 border-t border-console-800 flex flex-wrap gap-2 items-center justify-between">
                       <Button size="sm" variant="ghost" onClick={() => openHistory(prof)}>历史配置</Button>

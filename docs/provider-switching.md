@@ -53,6 +53,10 @@ HAPI 当前只支持设置 model，不支持逐会话设置 Provider。独立 `i
 
 ## 配置回退
 
+配置写入数据库、发布到运行时、执行器确认是三个独立阶段。面板比较实际 `runtime-profiles.json` 的版本、模型、服务商、Harness、推理和部署策略；文件缺失、损坏或内容不一致时显示“已保存，尚未发布”，旧执行回执不能掩盖未发布状态。普通保存、服务商绑定、Harness 切换及历史恢复共用此结果。发布文件的 I/O 失败保留已提交版本，返回明确的 `publicationStatus`，不再把它混同为未保存。
+
+`POST /profiles/{id}/publish` 需要认证、CSRF 和当前 `expectedVersion`，只重新发布现有配置，不增加版本、不创建路由、不调用模型、不重放任务。版本变更拒绝旧请求；响应丢失先读取当前发布状态。运行时未启用的范围明确显示未接入，不报告已发布。管理 API 启动时仅运行时文件发布失败不会阻断登录和诊断。配置保存本身的 HTTP 响应完全丢失仍需刷新核对版本；本入口不推断未知保存是否成功，也不自动重放保存。
+
 `GET /profiles/{id}/history` 返回最近三十个历史配置；`POST /profiles/{id}/restore` 使用 `expectedVersion / historyVersion` 新建一个版本，并恢复历史 route 快照。该操作不会取消已有任务或重放任何消息。早于网关部署且没有快照的 Codex 历史配置不能假装还原旧凭据，需要重新验证后保存。
 
 撤回整个网关部署时，在空闲窗口恢复备份的 QQ 专用 Provider/config、关闭 providerRelayEnabled 并恢复原模型配置。保留任务与配置历史，不恢复整个旧数据库，不批量重放未完成任务。

@@ -72,6 +72,83 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  for (const outcome of ['published', 'unknown', 'conflict']) await run(`fourhour-profile-republish-${outcome}`, async page => {
+    const state = await liveApi(page); let publishes = 0;
+    state.profiles[0] = { ...state.profiles[0], publicationStatus: 'unpublished', publicationMessage: '配置已保存，尚未发布。', applicationStatus: 'failed' };
+    await page.route('**/admin/api/v1/profiles/*/publish', route => {
+      publishes++;
+      if (outcome === 'conflict') return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'VERSION_CONFLICT', message: '配置已有新版本，请刷新后核对再发布' } }) });
+      if (outcome === 'published') state.profiles[0] = { ...state.profiles[0], publicationStatus: 'published', applicationStatus: 'future_only', publicationMessage: null };
+      return route.abort('connectionfailed');
+    });
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    const card = page.getByTestId(`model-profile-${state.profiles[0].id}`);
+    await card.getByRole('button', { name: '重试发布', exact: true }).click();
+    await page.getByText(outcome === 'published' ? /已核对：此版本配置已经发布/ : outcome === 'unknown' ? /发布结果尚未确认/ : /配置已有新版本/).first().waitFor();
+    assert.equal(publishes, 1);
+    assert.equal(state.calls.filter(c => c.path === '/model-validations' || c.method === 'PUT').length, 0);
+    if (outcome === 'published') await card.getByText('已保存，等待新轮次', { exact: true }).waitFor();
+    else assert.equal(state.profiles[0].publicationStatus, 'unpublished');
+    assert(await page.locator('body').evaluate(el => el.scrollWidth <= window.innerWidth + 1));
+    if (outcome === 'unknown') {
+      await card.getByRole('button', { name: '重试发布', exact: true }).scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(output, 'profile-publication-mobile-day.png'), fullPage: true });
+      await page.getByTestId('theme-toggle').click();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+      await page.waitForFunction(id => getComputedStyle(document.querySelector(`[data-testid="model-profile-${id}"]`)).backgroundColor === 'rgb(11, 17, 30)', state.profiles[0].id);
+      await page.screenshot({ path: path.join(output, 'profile-publication-mobile-night.png'), fullPage: true });
+    }
+  });
+  for (const flow of ['profile', 'harness', 'restore', 'binding']) await run(`fourhour-profile-publication-${flow}`, async page => {
+    const state = await liveApi(page); let saves = 0, publishes = 0;
+    const originalVersion = state.profiles[0].version;
+    const failPublication = route => {
+      saves++;
+      state.profiles[0] = { ...state.profiles[0], ...route.request().postDataJSON(), version: originalVersion + 1,
+        applicationStatus: 'failed', publicationStatus: 'unpublished', publishedVersion: originalVersion,
+        publicationMessage: '配置已保存，但运行时尚未收到此版本；后续任务不能保证使用该配置。请重试发布。' };
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(state.profiles[0]) });
+    };
+    await page.route('**/admin/api/v1/profiles/*', route => route.request().method() === 'PUT' ? failPublication(route) : route.fallback());
+    await page.route('**/admin/api/v1/profiles/*/restore', failPublication);
+    await page.route('**/admin/api/v1/profiles/*/publish', route => {
+      publishes++;
+      assert.equal(route.request().postDataJSON().expectedVersion, originalVersion + 1);
+      state.profiles[0] = { ...state.profiles[0], applicationStatus: 'future_only', publicationStatus: 'published', publishedVersion: originalVersion + 1, publicationMessage: null };
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(state.profiles[0]) });
+    });
+    await page.goto(base + '/?tab=models');
+    if (flow === 'binding') {
+      await page.getByRole('button', { name: '添加服务商' }).click(); const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('服务商名称', { exact: true }).fill('Publication Provider');
+      await dialog.getByLabel(/API Base URL/).fill('https://publication.qa.invalid/v1');
+      await dialog.locator('input[type=password]').fill('fake-publication-key');
+      await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+      await dialog.getByText('QA Fetched Model', { exact: true }).click();
+      await dialog.locator('#provider-target-profile').selectOption(state.profiles[0].id);
+      await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+    } else if (flow === 'harness') {
+      await page.getByRole('button', { name: 'Harness 注册表', exact: true }).click();
+      await page.getByRole('button', { name: '设为默认执行器', exact: true }).nth(1).click();
+      await page.getByRole('button', { name: '校验并保存配置', exact: true }).click();
+    } else {
+      await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+      await page.getByRole('button', { name: flow === 'restore' ? '历史配置' : '调整配置', exact: true }).first().click();
+      await page.getByRole('button', { name: flow === 'restore' ? '恢复 v1' : '验证并保存策略', exact: true }).click();
+    }
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByText(/配置已保存，但运行时尚未收到此版本/).first().waitFor();
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    const card = page.getByTestId(`model-profile-${state.profiles[0].id}`);
+    await card.getByText('已保存，尚未发布', { exact: true }).waitFor();
+    const probes = state.calls.filter(c => c.path === '/model-validations').length;
+    await card.getByRole('button', { name: '重试发布', exact: true }).click();
+    await card.getByText('已保存，等待新轮次', { exact: true }).waitFor();
+    assert.equal(saves, 1); assert.equal(publishes, 1);
+    assert.equal(state.calls.filter(c => c.path === '/model-validations').length, probes);
+    assert.equal(state.profiles[0].version, originalVersion + 1);
+  });
   await run('fourhour-validation-draft-change-does-not-reuse-old-admission', async page => {
     const state = await liveApi(page); const requests = [];
     await page.route('**/admin/api/v1/model-validations', route => {

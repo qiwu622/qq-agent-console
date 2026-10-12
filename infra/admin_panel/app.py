@@ -65,12 +65,17 @@ class Panel:
         self.health_cache = (0, [])
         self.jobs = set()
         self.state.recover()
-        self.publish_profiles()
+        try:
+            self.publish_profiles()
+        except OSError as error:
+            # Keep authenticated diagnostics/recovery available when only the
+            # runtime handoff filesystem is unavailable.
+            LOG.warning('startup profile publication failed (%s)', type(error).__name__)
 
     def bridge_config(self):
         return json.loads(Path(self.config['bridgeConfig']).read_text(encoding='utf-8-sig'))
 
-    def publish_profiles(self):
+    def publish_profiles(self, *, initialize_routes=True):
         """Atomic handoff contains model choices only, never provider credentials."""
         if not self.config.get('runtimeEnabled'):
             return
@@ -78,7 +83,7 @@ class Panel:
         directory.mkdir(mode=0o700,exist_ok=True)
         target=directory/'runtime-profiles.json'
         profiles = self.state.list('profile')
-        if self.config.get('providerRelayEnabled'):
+        if initialize_routes and self.config.get('providerRelayEnabled'):
             for index, profile in enumerate(profiles):
                 if profile.get('harnessId') == 'codex' and not profile.get('runtimeModelId'):
                     # First relay installation snapshots the already selected
@@ -94,13 +99,29 @@ class Panel:
         temporary.chmod(0o600)
         os.replace(temporary,target)
 
+    def profile_publications(self):
+        """Read the actual handoff; a database commit alone is not publication."""
+        try:
+            data=json.loads((Path(self.config['bridgeDb']).parent/'admin-panel/runtime-profiles.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError):
+            return {}
+        if not isinstance(data,dict) or not isinstance(data.get('profiles'),dict):
+            return {}
+        controls=dict(nativeProviderId=self.config.get('nativeProviderId'),nativeHarnesses=self.config.get('nativeHarnesses', []),
+            providerRelayEnabled=bool(self.config.get('providerRelayEnabled')),
+            providerRelayMachines=self.config.get('providerRelayMachines', {'admin':['server-admin'],'public':['qq-public']}))
+        return data['profiles'] if all(data.get(key)==value for key,value in controls.items()) else {}
+
     def observed_profiles(self):
         result=self.state.list('profile')
+        published=self.profile_publications()
         for profile in result:
             path=Path(self.config['bridgeDb']).parent/'admin-panel'/('applied-'+profile['scope']+'.json')
             try:
                 ack=json.loads(path.read_text())
             except (OSError,ValueError):
+                ack={}
+            if not isinstance(ack,dict):
                 ack={}
             profile['effectiveSessionModelId']=ack.get('modelId')
             profile['effectiveSessionHarnessId']=ack.get('harnessId')
@@ -116,7 +137,42 @@ class Panel:
                 machines_valid = isinstance(names, list) and bool(names) and all(isinstance(name, str) and name.strip() for name in names)
                 matches = matches and machines_valid and ack.get('machineHost') in [name.strip() for name in names] and isinstance(ack.get('machineId'), str) and bool(ack['machineId'].strip())
             profile['applicationStatus']='effective' if matches else 'future_only'
+            snapshot=published.get(profile['scope'])
+            snapshot=snapshot if isinstance(snapshot,dict) else {}
+            fields=('id','scope','version','providerId','modelId','harnessId','reasoningEffort','enableReasoning','runtimeModelId')
+            ready=bool(snapshot) and all(snapshot.get(key)==profile.get(key) for key in fields)
+            profile['publishedVersion']=snapshot.get('version') if type(snapshot.get('version')) is int else None
+            if not self.config.get('runtimeEnabled') or profile['scope'] not in ('admin','public'):
+                profile['publicationStatus']='disabled'
+                profile['publicationMessage']='配置已保存，此范围尚未接入运行时发布。'
+                profile['applicationStatus']='pending'
+            elif ready:
+                profile['publicationStatus']='published'
+                profile['publicationMessage']=None
+            else:
+                profile['publicationStatus']='unpublished'
+                profile['publicationMessage']='配置已保存，但运行时尚未收到此版本；后续任务不能保证使用该配置。请重试发布。'
+                profile['applicationStatus']='failed'
         return result
+
+    def finish_profile_publication(self, request, pid, action):
+        try:
+            # Recovery publishes existing validated choices only. It must not
+            # create a route, change a version, validate a model or start work.
+            self.publish_profiles(initialize_routes=False)
+        except OSError as error:
+            LOG.warning('profile publication failed: %s (%s)', pid, type(error).__name__)
+        result=next(profile for profile in self.observed_profiles() if profile['id']==pid)
+        self.audit(request,action,pid,status='unpublished' if result['publicationStatus']=='unpublished' else 'success')
+        return web.json_response(result)
+
+    async def publish_profile(self, request):
+        draft=await body(request)
+        pid=request.match_info['id']
+        profile=self.state.get('profile',pid)
+        if expected(draft)!=profile['version']:
+            raise ApiFailure(409,'VERSION_CONFLICT','配置已有新版本，请刷新后核对再发布')
+        return self.finish_profile_publication(request,pid,'profile.publish')
 
     async def login(self, request):
         self.state.check_login_limit(request['client_ip'])
@@ -402,10 +458,8 @@ class Panel:
                     raise ApiFailure(422,'PROFILE_ROUTE_MISSING','历史配置早于模型路由部署，请重新验证后保存')
                 self.state.route(previous['runtimeModelId'],previous['scope'])
             merged={**previous,'applicationStatus':'future_only','restoredFromVersion':previous['version']}
-            result=self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
-            self.publish_profiles()
-            self.audit(request,'profile.restore',pid)
-            return web.json_response(result)
+            self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
+            return self.finish_profile_publication(request,pid,'profile.restore')
         merged={**old, **{k:v for k,v in draft.items() if k in ('providerId','modelId','harnessId','enableReasoning','reasoningEffort')}}
         validation=self.validate_profile(merged)
         if not validation['compatible']:
@@ -423,10 +477,8 @@ class Panel:
             provider=self.state.get('provider',merged['providerId'])
             merged['runtimeModelId']=self.state.create_route(merged['scope'],provider,merged['modelId'],fingerprint(self.state,merged))
         merged['validationId']=(validation.get('validation') or {}).get('id')
-        result=self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
-        self.publish_profiles()
-        self.audit(request,'profile.save',pid)
-        return web.json_response(result)
+        self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
+        return self.finish_profile_publication(request,pid,'profile.save')
 
     async def knowledge(self, request):
         if request.method=='GET':
@@ -555,8 +607,8 @@ class Panel:
                     return response
         raise ApiFailure(410,'ATTACHMENT_UNAVAILABLE','附件不在可访问的本地媒体目录；原始 QQ 附件可能已过期')
 
-    def audit(self,request,action,target=''):
-        self.state.audit(request['session']['actor'],action,target,ip=request['client_ip'])
+    def audit(self,request,action,target='',status='success'):
+        self.state.audit(request['session']['actor'],action,target,status=status,ip=request['client_ip'])
 
     @staticmethod
     def list_response(items):
@@ -601,6 +653,7 @@ def create_app(config):
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]
+    routes += [('POST','/profiles/{id}/publish',panel.publish_profile)]
     routes += [('GET','/model-validations/by-request/{id}',panel.model_validation_request)]
     for method,path,handler in routes:
         app.router.add_route(method,PREFIX+path,handler)

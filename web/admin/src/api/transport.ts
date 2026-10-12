@@ -79,6 +79,7 @@ export interface Transport {
   getModelValidationByRequest(requestId: string): Promise<ModelValidation>;
   getProfileHistory(id: string): Promise<ModelProfile[]>;
   restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile>;
+  publishProfile(id: string, expectedVersion: number): Promise<ModelProfile>;
   updateProfile(
     id: string,
     expectedVersion: number,
@@ -532,6 +533,14 @@ export class MockTransport implements Transport {
     return this.profiles;
   }
 
+  async publishProfile(id: string, expectedVersion: number): Promise<ModelProfile> {
+    const profile = this.profiles.find(p => p.id === id);
+    if (!profile || profile.version !== expectedVersion) throw { code: 'VERSION_CONFLICT', message: '配置版本已变更，请刷新后核对', status: 409 } as ApiError;
+    const result: ModelProfile = { ...profile, publicationStatus: 'published', publishedVersion: profile.version, publicationMessage: null, applicationStatus: 'future_only' };
+    this.profiles = this.profiles.map(p => p.id === id ? result : p);
+    return result;
+  }
+
   async updateProfile(
     id: string,
     expectedVersion: number,
@@ -951,6 +960,10 @@ export class HttpTransport implements Transport {
   async getProfiles(): Promise<ModelProfile[]> {
     const res = await this.request<{ items: ModelProfile[] }>('/profiles');
     return res.items || [];
+  }
+
+  async publishProfile(id: string, expectedVersion: number): Promise<ModelProfile> {
+    return this.request<ModelProfile>(`/profiles/${id}/publish`, { method: 'POST', body: JSON.stringify({ expectedVersion }) });
   }
 
   async updateProfile(

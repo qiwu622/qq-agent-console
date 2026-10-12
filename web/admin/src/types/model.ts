@@ -63,6 +63,9 @@ export interface ModelProfile {
   validation?: ModelValidation | null;
   appliedAt?: string | null;
   applicationStatus: 'effective' | 'pending' | 'failed' | 'future_only';
+  publicationStatus?: 'published' | 'unpublished' | 'disabled';
+  publishedVersion?: number | null;
+  publicationMessage?: string | null;
   version: number;
   updatedAt: string;
 }

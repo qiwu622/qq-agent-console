@@ -160,6 +160,8 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(json.dumps({**ack, 'machineHost':'server-admin', 'machineId':'admin-id'}))
         self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'], 'effective')
         self.panel.config['providerRelayMachines'] = {'admin':['new-admin'], 'public':['qq-public']}
+        self.assertEqual(self.panel.observed_profiles()[0]['publicationStatus'], 'unpublished')
+        self.panel.publish_profiles()
         self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'], 'future_only')
 
     async def test_task_completion_and_delivery_independent(self):
