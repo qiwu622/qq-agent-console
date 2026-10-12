@@ -35,6 +35,7 @@ import { Button } from '../components/Button';
 import { Modal } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
 import { ModelValidationResult } from '../components/ModelValidationResult';
+import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
 type ModelTab = 'providers' | 'profiles' | 'harnesses' | 'behavior';
 const supportsReasoningOff = (harnessId: string) => harnessId.replace(/_/g, '-') === 'deepseek-harness';
@@ -55,6 +56,8 @@ export const ModelsView: React.FC = () => {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [profileRefreshFailed, setProfileRefreshFailed] = useState(false);
+  const profileRequestRef = useRef(0);
 
   // Discovery State & Protection against stale responses
   const [discovering, setDiscovering] = useState(false);
@@ -241,6 +244,7 @@ export const ModelsView: React.FC = () => {
   const canManageProfiles = bootstrap?.capabilities.canManageProfiles ?? false;
 
   const loadAll = useCallback(async () => {
+    const profileRequest = ++profileRequestRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -251,7 +255,7 @@ export const ModelsView: React.FC = () => {
         transport.getBehaviorPolicy(),
       ]);
       setProviders(pList);
-      setProfiles(prList);
+      if (profileRequest === profileRequestRef.current) { setProfiles(prList); setProfileRefreshFailed(false); }
       setHarnesses(hList);
       setBehaviorPolicy(bPolicy);
     } catch (err: any) {
@@ -260,6 +264,18 @@ export const ModelsView: React.FC = () => {
       setLoading(false);
     }
   }, [transport]);
+
+  useVisiblePolling(async () => {
+    const request = ++profileRequestRef.current;
+    try {
+      const latest = await transport.getProfiles();
+      if (mountedRef.current && request === profileRequestRef.current) {
+        setProfiles(latest); setProfileRefreshFailed(false);
+      }
+    } catch {
+      if (mountedRef.current && request === profileRequestRef.current) setProfileRefreshFailed(true);
+    }
+  }, activeTab === 'profiles' && !loading, 5000);
 
   useEffect(() => {
     loadAll();
@@ -838,13 +854,17 @@ export const ModelsView: React.FC = () => {
           {activeTab === 'profiles' && (
             <div className="space-y-4">
               <div className="text-xs text-console-400">
-                策略支持分别查看“配置默认值”与“当前会话运行值”。修改默认值仅对未来新建任务生效，已在运行中的会话保持不变。
+                配置默认值用于后续执行；最近一次执行确认来自实际回执，不代表会话此刻仍在运行。执行中的轮次保持原配置。
               </div>
+              <p className={`text-xs ${profileRefreshFailed ? 'text-amber-300' : 'text-console-500'}`} role="status">
+                {profileRefreshFailed ? '执行回执更新失败，保留上次数据；稍后自动重试。' : '执行回执每 5 秒自动更新，后台标签页暂停。'}
+              </p>
 
               <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-4">
                 {profiles.map((prof) => (
                   <div
                     key={prof.id}
+                    data-testid={`model-profile-${prof.id}`}
                     className="bg-console-900 border border-console-800 rounded-lg p-4 space-y-3 flex flex-col justify-between hover:border-console-700 transition-colors"
                   >
                     <div className="space-y-2">
@@ -885,10 +905,11 @@ export const ModelsView: React.FC = () => {
 
                         {/* Distinct effective runtime session values (Review 1 point 3) */}
                         <div className="pt-2 border-t border-console-850 text-[11px]">
-                          <div className="text-console-400 font-semibold mb-0.5">当前运行中会话生效值:</div>
+                          <div className="text-console-400 font-semibold mb-0.5">最近一次执行确认{prof.effectiveSessionProfileVersion != null ? ` · v${prof.effectiveSessionProfileVersion}` : ''}:</div>
                           <div className="text-console-400 font-mono">
                             服务商: {prof.effectiveSessionProviderId || '尚无执行回执'} · Harness: {prof.effectiveSessionHarnessId || '尚无执行回执'} · 模型: {prof.effectiveSessionModelId || '尚无执行回执'}
                           </div>
+                          {prof.appliedAt && <p className="text-console-500 mt-1">确认时间：{new Date(prof.appliedAt).toLocaleString('zh-CN')}</p>}
                         </div>
 
                         <div>

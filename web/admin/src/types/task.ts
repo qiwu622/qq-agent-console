@@ -65,6 +65,7 @@ export interface Task {
   deliveryStatus: TaskDeliveryStatus;
   assignedHarness: string;
   assignedModel: string;
+  diagnostic?: { code: string; summary: string; action: string } | null;
   executionProfile?: { providerId: string; modelId: string; harnessId: string; profileVersion: number } | null;
   timing?: {
     source: 'runtime_observed' | 'ledger';
@@ -84,6 +85,8 @@ export interface Task {
     deliveryMs: number | null;
     totalMs: number | null;
     runtimeSubmissionCount: number | null;
+    retryAttempt?: number | null;
+    nextRetryAt?: string | null;
     toolCallCount: number | null;
     modelCallCount: number | null;
     firstTokenMs: number | null;

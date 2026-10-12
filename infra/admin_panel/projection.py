@@ -12,7 +12,8 @@ from .state import ApiFailure, now_iso
 def safe(value, limit=20000):
     text = str(value or '')
     text = re.sub(r'\bsk-[A-Za-z0-9_-]{12,}', '[密钥已隐藏]', text)
-    text = re.sub(r'(?i)(bearer\s+|(?:api[_-]?key|access_token|password|authorization)[\s"\x27:=]+)[^\s"\x27,}]+', r'\1[已隐藏]', text)
+    text = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1[认证已隐藏]@', text)
+    text = re.sub(r'(?i)(bearer\s+|(?:api[_-]?key|access_token|refresh_token|token|password|authorization)[\s"\x27:=]+)[^\s"\x27,}]+', r'\1[已隐藏]', text)
     return text[:limit]
 
 
@@ -25,6 +26,50 @@ def decode(value, fallback):
 
 def version(row):
     return int(hashlib.sha256(json.dumps(dict(row), sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
+
+
+def confirmed_qq_receipt(raw):
+    receipts = decode(raw, [])
+    return isinstance(receipts, list) and bool(receipts) and all(
+        isinstance(entry, dict) and type(entry.get('message_id')) in (int, str)
+        and str(entry['message_id']).strip() and entry.get('retcode', 0) == 0
+        and entry.get('status', 'ok') in ('ok', 'success') for entry in receipts)
+
+
+def task_diagnostic(task, delivery):
+    """Explain observed failures; never infer replay safety or expose raw bodies."""
+    code = summary = action = None
+    error = str(task.get('error') or '').lower()
+    if task['status'] in ('blocked', 'failed', 'interrupted'):
+        rules = [
+            (('upstream_read_timeout', 'stream disconnected'), 'UPSTREAM_READ_TIMEOUT',
+             '模型连接中断，未取得完整结束确认。', '先核对已有结果和工具记录，再决定是否继续；不要直接重做外部操作。'),
+            (('upstream_connect_timeout', 'upstream_connection_error', 'connection refused'), 'UPSTREAM_CONNECTION_FAILED',
+             '模型服务连接失败。', '检查当前服务商和网络；恢复后再核对任务状态。'),
+            (('401', '403', 'unauthorized', 'account_unavailable'), 'AUTHENTICATION_FAILED',
+             '模型服务认证或访问权限异常。', '检查服务商登录和凭据，不要在聊天中发送密钥。'),
+            (('insufficient_quota', 'quota exceeded'), 'QUOTA_EXHAUSTED',
+             '当前模型服务额度不足。', '检查服务商额度，或选择已验证的其他模型配置。'),
+            (('429', 'too many requests'), 'RATE_LIMITED',
+             '模型服务触发限流。', '等待限流恢复，先核对当前任务，避免反复提交。'),
+            (('503', '502', '504', 'service unavailable'), 'UPSTREAM_UNAVAILABLE',
+             '模型服务暂时不可用。', '检查服务商状态；已经执行过工具或发过答复时，先核对记录。'),
+            (('produced no new output', '无有效进展', 'no new output'), 'EXECUTION_STALLED',
+             '执行器长时间没有可确认的新输出。', '核对执行器状态和已有进度，保留原任务后再继续。'),
+            (('执行上限', 'execution limit'), 'EXECUTION_DEADLINE',
+             '本次执行达到时限，任务尚未完成。', '查看已保存进度，确认剩余目标后继续。'),
+        ]
+        for needles, candidate, explanation, guidance in rules:
+            if any(value in error for value in needles):
+                code, summary, action = candidate, explanation, guidance
+                break
+        if code is None:
+            code, summary, action = 'EXECUTION_BLOCKED', '任务执行受阻，尚未确认完成。', '查看下方任务记录并核对执行器状态；不要盲目重放。'
+    elif delivery == 'unknown' and task['status'] == 'completed':
+        code, summary, action = 'DELIVERY_UNCONFIRMED', '执行已结束，QQ 送达尚未确认。', '先核对发送回执，不要重复发送。'
+    elif delivery == 'failed':
+        code, summary, action = 'DELIVERY_FAILED', '最终答复发送失败。', '检查 QQ 连接及发送回执，确认没有送达后再处理。'
+    return dict(code=code, summary=summary, action=action) if code else None
 
 
 def runtime_timing(task, observation, delivered_at):
@@ -56,6 +101,8 @@ def runtime_timing(task, observation, delivered_at):
         timeToFirstOutputMs=delta(accepted,first), executionMs=delta(started,terminal or ended),
         deliveryMs=delta(terminal,delivered_at), totalMs=delta(received,delivered_at),
         runtimeSubmissionCount=snapshot.get('runtimeSubmissionCount'), toolCallCount=snapshot.get('toolCallCount'),
+        retryAttempt=snapshot.get('retryAttempt'),
+        nextRetryAt=now_iso(snapshot['nextRetryAt']) if phase == 'retrying' and snapshot.get('nextRetryAt') else None,
         modelCallCount=None, firstTokenMs=None,
         unknownReason='执行器未提供逐次模型调用或首 token 事件；首个输出时间来自轮询观察，非首 token 时间。' if observation else '历史任务未记录执行阶段，不能推算模型调用次数或首 token 时间。')
 
@@ -76,13 +123,14 @@ class LedgerProjection:
                 messages = [dict(x) for x in db.execute('SELECT m.* FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE i.task_id=? ORDER BY m.id', (r['id'],))]
                 receipts = [dict(x) for x in db.execute('SELECT * FROM qq_reply_outbox WHERE task_id=? ORDER BY created_at', (r['id'],))]
                 status = {'queued':'pending', 'cancelled':'stopped', 'interrupted':'blocked'}.get(r['status'], r['status'])
-                delivery = 'unknown'
-                if receipts:
-                    if all(x['state'] == 'sent' and decode(x['receipt'], []) for x in receipts):
+                finals = [x for x in receipts if x['kind'] in ('final', 'done')]
+                delivery = 'unknown' if status == 'completed' else 'pending'
+                if finals:
+                    if all(x['state'] == 'sent' and confirmed_qq_receipt(x['receipt']) for x in finals):
                         delivery = 'delivered'
-                    elif any(x['state'] in ('sending', 'unknown') for x in receipts):
+                    elif any(x['state'] in ('sending', 'unknown', 'sent') for x in finals):
                         delivery = 'unknown'
-                    elif any(x['state'] == 'failed' for x in receipts):
+                    elif any(x['state'] == 'failed' for x in finals):
                         delivery = 'failed'
                     else:
                         delivery = 'pending'
@@ -101,6 +149,16 @@ class LedgerProjection:
                     activeTurnId=r['turn_id'] or None, messages=[],attachments=[],events=[],childTaskIds=[],outputArtifacts=[],allowedActions=[],
                     deliveryReceipt={'unknownReason':'账本尚无可确认的 QQ 送达回执'} if delivery=='unknown' else None)
                 item['timing'] = runtime_timing(r, observation, delivered)
+                item['diagnostic'] = task_diagnostic(r, delivery)
+                if delivery == 'delivered':
+                    ids = []
+                    for receipt in finals:
+                        decoded = decode(receipt['receipt'], [])
+                        for entry in decoded if isinstance(decoded, list) else []:
+                            if isinstance(entry, dict) and isinstance(entry.get('message_id'), (int,str)):
+                                ids.append(safe(entry['message_id'], 120))
+                    item['deliveryReceipt'] = dict(messageId=', '.join(dict.fromkeys(ids)) or None,
+                                                   deliveredAt=now_iso(delivered) if delivered else None)
                 item['executionProfile'] = profile
                 if profile:
                     item['assignedModel'] = profile.get('modelId', '')

@@ -123,9 +123,13 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('apiKey',json.dumps(handoff))
         ack=self.root/'admin-panel/applied-admin.json'
         ack.write_text(json.dumps(dict(profileVersion=1,modelId='old',harnessId='codex')))
-        self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'],'future_only')
+        observed=self.panel.observed_profiles()[0]
+        self.assertEqual(observed['applicationStatus'],'future_only')
+        self.assertEqual(observed['effectiveSessionProfileVersion'],1)
+        self.assertEqual(observed['effectiveSessionModelId'],'old')
         ack.write_text(json.dumps(dict(profileVersion=p['version'],modelId='next-model',harnessId='codex')))
         self.assertEqual(self.panel.observed_profiles()[0]['applicationStatus'],'effective')
+        self.assertEqual(self.panel.observed_profiles()[0]['effectiveSessionProfileVersion'],p['version'])
         r,d=await self.mutate('PUT','/profiles/admin',dict(expectedVersion=p['version'],harnessId='deepseek-harness'))
         self.assertEqual(r.status,422)
 
@@ -165,7 +169,7 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO qq_reply_outbox VALUES('u','t','m','r','identity','final','unknown','',?)",(now,))
         r=await self.client.get(PREFIX+'/tasks/t');t=await r.json()
         self.assertEqual(r.status,200);self.assertEqual(t['executionStatus'],'completed');self.assertEqual(t['deliveryStatus'],'unknown')
-        with self.panel.state.bridge(True) as db:db.execute("UPDATE qq_reply_outbox SET state='sent',receipt='[123]' WHERE task_id='t'")
+        with self.panel.state.bridge(True) as db:db.execute("UPDATE qq_reply_outbox SET state='sent',receipt=? WHERE task_id='t'", (json.dumps([{'transport':'onebot','message_id':123}]),))
         r=await self.client.get(PREFIX+'/tasks/t');self.assertEqual((await r.json())['deliveryStatus'],'delivered')
 
     async def test_knowledge_conflict_does_not_replace_other_record(self):

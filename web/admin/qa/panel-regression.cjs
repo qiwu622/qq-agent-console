@@ -32,15 +32,17 @@ async function run(name, fn) {
 }
 
 async function liveApi(page, { viewer = false, actionResponse = 'pending', failValidation = false, capabilityFailure = false } = {}) {
-  const state = { calls: [], profiles: clone(F.MOCK_PROFILES), providers: clone(F.MOCK_PROVIDERS) };
+  const state = { calls: [], profiles: clone(F.MOCK_PROFILES), providers: clone(F.MOCK_PROVIDERS), tasks: clone(F.MOCK_TASKS), failTasks: false };
   await page.route('**/admin/api/v1/**', async route => {
     const req = route.request(); const url = new URL(req.url()); const p = url.pathname.replace('/admin/api/v1', '');
     const body = req.postDataJSON(); state.calls.push({ method: req.method(), path: p, body, headers: req.headers() });
     const ok = data => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
     if (p === '/bootstrap') { const boot = clone(F.MOCK_BOOTSTRAP); boot.mode = 'live'; boot.role = viewer ? 'viewer' : 'admin'; if (viewer) Object.keys(boot.capabilities).forEach(k => boot.capabilities[k] = false); return ok(boot); }
     if (p === '/overview') return ok(F.MOCK_OVERVIEW);
-    if (p === '/tasks') return ok({ items: F.MOCK_TASKS });
-    if (p.match(/^\/tasks\/[^/]+$/)) return ok(F.MOCK_TASKS.find(t => t.id === p.split('/')[2]));
+    if (p === '/tasks' || p.match(/^\/tasks\/[^/]+$/)) {
+      if (state.failTasks) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEMPORARY', message: 'QA temporary failure' } }) });
+      return ok(p === '/tasks' ? { items: state.tasks } : state.tasks.find(t => t.id === p.split('/')[2]));
+    }
     if (p.endsWith('/actions')) { if (actionResponse === 'lost') return route.abort('connectionfailed'); return ok({ id: 'test-op-1', status: actionResponse, actionType: body.action, message: 'TEST awaiting receipt', resourceId: p.split('/')[2], createdAt: new Date().toISOString() }); }
     if (p.startsWith('/operations/')) return ok({ id: 'test-op-1', status: 'unknown', actionType: 'stop', message: 'TEST receipt unknown', createdAt: new Date().toISOString() });
     if (p === '/conversations') return ok({ items: F.MOCK_CONVERSATIONS });
@@ -70,6 +72,91 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('iteration-task-live-refresh-and-receipt', async page => {
+    const state = await liveApi(page);
+    const task = state.tasks[0]; task.executionStatus = 'running'; task.deliveryStatus = 'pending';
+    await page.goto(base + '/?tab=tasks&taskId=' + task.id);
+    await page.getByRole('dialog').waitFor();
+    task.executionStatus = 'blocked'; task.deliveryStatus = 'pending';
+    task.diagnostic = { code: 'UPSTREAM_READ_TIMEOUT', summary: '模型连接中断，未取得完整结束确认。', action: '先核对已有结果和工具记录。' };
+    await page.getByTestId('task-diagnostic').waitFor({ timeout: 12000 });
+    assert((await page.getByTestId('task-diagnostic').innerText()).includes('完整结束确认'));
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0, 'refresh must never send or replay');
+    await page.screenshot({ path: path.join(output, 'iteration-task-diagnostic-day.png'), fullPage: true });
+  });
+  await run('iteration-refresh-failure-preserves-data', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?tab=tasks');
+    await page.getByRole('button', { name: '查看任务 ' + state.tasks[0].id + ' 详情' }).waitFor();
+    state.failTasks = true;
+    await page.getByTestId('task-refresh-status').filter({ hasText: '保留上次数据' }).waitFor({ timeout: 12000 });
+    assert(await page.getByRole('button', { name: '查看任务 ' + state.tasks[0].id + ' 详情' }).isVisible());
+    state.failTasks = false;
+    await page.getByTestId('task-refresh-status').filter({ hasText: '自动更新' }).waitFor({ timeout: 12000 });
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
+  await run('iteration-model-ack-refresh', async page => {
+    const state = await liveApi(page);
+    state.profiles[0].applicationStatus = 'future_only';
+    state.profiles[0].effectiveSessionProfileVersion = 1;
+    await page.goto(base + '/?tab=models');
+    await page.getByRole('button', { name: '模型配置 (Profiles)', exact: true }).click();
+    const card = page.getByTestId('model-profile-' + state.profiles[0].id);
+    await card.waitFor();
+    assert((await card.innerText()).includes('最近一次执行确认'));
+    state.profiles[0].applicationStatus = 'effective';
+    state.profiles[0].effectiveSessionModelId = 'ack-updated-model';
+    await card.getByText('服务商:', { exact: false }).filter({ hasText: 'ack-updated-model' }).waitFor({ timeout: 15000 });
+    assert((await card.innerText()).includes('执行器已确认'));
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
+  await run('iteration-hidden-tab-pauses-and-resumes', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?tab=tasks');
+    await page.getByTestId('task-refresh-status').waitFor();
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const count = () => state.calls.filter(x => x.path === '/tasks').length;
+    const before = count();
+    await page.waitForTimeout(5600);
+    assert.equal(count(), before, 'hidden pages must not poll');
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/tasks'));
+    assert.equal(count(), before + 1);
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
+  await run('iteration-slow-refresh-does-not-overlap', async page => {
+    await liveApi(page);
+    await page.goto(base + '/?tab=tasks');
+    await page.getByTestId('task-refresh-status').waitFor();
+    let requests = 0, pending = 0, maxPending = 0;
+    await page.route('**/admin/api/v1/tasks', async route => {
+      requests++; pending++; maxPending = Math.max(maxPending, pending);
+      await new Promise(r => setTimeout(r, 5600));
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: F.MOCK_TASKS }) }).catch(() => {});
+      pending--;
+    });
+    await page.waitForTimeout(11200);
+    assert.equal(requests, 1, 'schedule next refresh after the previous request settles');
+    assert.equal(maxPending, 1);
+  });
+  await run('iteration-model-draft-survives-refresh', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?tab=models');
+    await page.getByRole('button', { name: '模型配置 (Profiles)', exact: true }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    await page.locator('#profile-model-input').fill('my-unsaved-draft');
+    const refreshed = page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/profiles'), { timeout: 12000 });
+    state.profiles[0].modelId = 'new-server-default';
+    await refreshed;
+    assert.equal(await page.locator('#profile-model-input').inputValue(), 'my-unsaved-draft');
+    assert.equal(state.calls.filter(x => x.method !== 'GET').length, 0);
+  });
   await run('seven-pages-desktop', async page => {
     await page.goto(base + '/?mode=demo');
     for (const tab of tabs) {

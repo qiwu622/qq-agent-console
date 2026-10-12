@@ -19,6 +19,16 @@ def event(seq, kind, **values):
 
 
 class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
+    async def test_reasoning_display_is_not_counted_as_an_external_tool(self):
+        runtime = CodexBridgeRuntime.__new__(CodexBridgeRuntime)
+        runtime._observation = ContextVar('display-count', default={'_chat':{'umo':'one'}})
+        runtime.observation_callback = None
+        await runtime._observe_messages('session', [
+            event(1,'tool-call',name='CodexReasoning',id='display'),
+            event(2,'tool-call',name='CodexBash',id='actual'),
+        ])
+        self.assertEqual(runtime._observation.get()['toolCallCount'], 1)
+
     async def test_poll_deduplicates_tool_events_and_records_real_terminal_boundary(self):
         runtime = CodexBridgeRuntime.__new__(CodexBridgeRuntime)
         runtime.config = {}
@@ -119,7 +129,8 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
             task = ledger.create(umo='one', owner='a', title='calculate', mode='normal')
             ledger.observe_runtime(task['id'], 'run-1', {'phase':'preparing','executionStartedAt':100,
                 'executionProfile':{'modelId':'real','machineId':'public-id','machineHost':'qq-public','apiKey':'secret'}, 'prompt':'secret'})
-            ledger.observe_runtime(task['id'], 'run-1', {'terminalObservedAt':103,'toolCallCount':0})
+            ledger.observe_runtime(task['id'], 'run-1', {'phase':'retrying','retryAttempt':1,'nextRetryAt':130,
+                'terminalObservedAt':103,'toolCallCount':0})
             restarted = ledger_mod.TaskLedger(path)
             with restarted.db() as db:
                 rows = db.execute('SELECT * FROM task_runtime_observations').fetchall()
@@ -127,6 +138,8 @@ class RuntimeObservations(unittest.IsolatedAsyncioTestCase):
             data = json.loads(rows[0]['snapshot'])
             self.assertEqual(data['executionStartedAt'], 100)
             self.assertEqual(data['terminalObservedAt'], 103)
+            self.assertEqual(data['retryAttempt'], 1)
+            self.assertEqual(data['nextRetryAt'], 130)
             self.assertEqual(data['executionProfile']['machineId'], 'public-id')
             self.assertEqual(data['executionProfile']['machineHost'], 'qq-public')
             self.assertNotIn('secret', json.dumps(data))

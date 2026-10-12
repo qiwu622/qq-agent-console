@@ -40,6 +40,8 @@ QQ login, the OneBot message connection, and the desktop bridge are checked sepa
 
 Task details distinguish queueing, preparation, execution, first observed output, and QQ delivery when those events were recorded. Missing measurements remain unknown, and shared group turns are identified. First observed output is not a first-token measurement; executor submissions are not a model API call count.
 
+Task lists, open task details, and model acknowledgements refresh automatically while the page is visible. A temporary refresh failure retains the last data, and model drafts remain untouched. Delivery requires the final reply's verified message receipt; a progress message cannot mark a task as delivered. Failure explanations distinguish stream interruptions, limits, authentication problems, and stalled execution. Model profiles show the last acknowledged version and time rather than claiming that a session is still running.
+
 ### Providers, models, and Harnesses are separate
 
 | Concept | Configures |
@@ -198,7 +200,7 @@ npm run build
 
 Browser checks live in [`panel-regression.cjs`](web/admin/qa/panel-regression.cjs). With Playwright installed in a test environment and a frontend server running, set `PANEL_URL` to that server and, if necessary, `PLAYWRIGHT_MODULE` to the installed package, then run the script with Node.
 
-The **2026-10-10 frontend update passed 39 browser regression cases** and its production build. Coverage includes desktop/mobile scrolling, both themes, modal controls, filters and browser history, offline health presentation, failed capability checks blocking profile changes, versioned restoration, and expired QR handling. These tests use local fixtures and intercepted API responses; they do **not** establish production QQ delivery or live compatibility of a new provider. Deployment-specific model/Harness and QQ receipt checks remain separate acceptance steps.
+The **2026-10-12 update passed 45 browser regression cases**, 47 Python test files, and its production build. Coverage includes desktop/mobile scrolling, both themes, modal controls, filters and browser history, offline health presentation, failed capability checks blocking profile changes, versioned restoration, expired QR handling, background polling, transient refresh failures, and draft preservation. Browser tests use local fixtures and intercepted API responses; they do **not** establish production QQ delivery. Six isolated acceptance cases also passed against the actual administrator and public MiMo executors without sending QQ messages. See the [iteration record](deploy/panel-reliability/iteration-20261012.md) for scope and deployment checks.
 
 The [acceptance record](docs/native-harness-acceptance.md) includes **33 passing Python test files**, a **20-sender / 50-message simulation**, and real Claude Code/DSH runs through the QQ processing code. Integration runs used a **capturing QQ send endpoint**, not delivery to real users. They verify model/tool execution without claiming real QQ delivery coverage.
 

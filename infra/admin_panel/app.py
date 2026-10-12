@@ -105,6 +105,7 @@ class Panel:
             profile['effectiveSessionModelId']=ack.get('modelId')
             profile['effectiveSessionHarnessId']=ack.get('harnessId')
             profile['effectiveSessionProviderId']=ack.get('providerId')
+            profile['effectiveSessionProfileVersion']=ack.get('profileVersion')
             profile['appliedAt']=now_iso(ack['appliedAt']) if isinstance(ack.get('appliedAt'), (int,float)) else ack.get('appliedAt')
             profile['validation']=latest_validation(self.state,profile)
             matches = ack.get('profileVersion')==profile['version'] and ack.get('modelId')==profile['modelId'] and ack.get('harnessId')==profile['harnessId']

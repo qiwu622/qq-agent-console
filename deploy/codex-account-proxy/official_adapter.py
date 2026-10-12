@@ -69,11 +69,52 @@ def safe_error(code: str, status: int = 502) -> web.Response:
     return web.json_response({"error": {"code": code, "message": code}}, status=status)
 
 
+def error_class(exc: Exception, phase: str) -> str:
+    """Fixed categories only: exception messages can contain credentials."""
+    if phase == "downstream" and isinstance(exc, (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError)):
+        return "client_disconnect"
+    if isinstance(exc, AdapterFailure):
+        if exc.code == "ADAPTER_BUSY":
+            return "queue_timeout"
+        if exc.code == "ACCOUNT_UNAVAILABLE":
+            return "account_unavailable"
+        if exc.code == "UPSTREAM_HTTP_ERROR":
+            return "upstream_http_error"
+        if exc.code == "UPSTREAM_TERMINAL_FAILURE":
+            return "upstream_terminal_failure"
+        if exc.code.startswith(("UPSTREAM_", "INVALID_UPSTREAM_")):
+            return "upstream_protocol_error"
+        return "invalid_request"
+    # aiohttp split these subclasses in recent versions; never inspect str(exc).
+    if type(exc).__name__ == "SocketTimeoutError" and isinstance(exc, aiohttp.ServerTimeoutError):
+        return "upstream_read_timeout"
+    if type(exc).__name__ == "ConnectionTimeoutError" and isinstance(exc, aiohttp.ServerTimeoutError):
+        return "upstream_connect_timeout"
+    if isinstance(exc, aiohttp.ServerTimeoutError) and phase == "upstream_read":
+        return "upstream_read_timeout"
+    if isinstance(exc, asyncio.TimeoutError):
+        return "account_timeout" if phase == "account" else "upstream_timeout"
+    if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError)):
+        return "upstream_connection_error"
+    return "account_unavailable" if phase == "account" else "internal_error"
+
+
+def failure_frame(code: str, request_id: str) -> bytes:
+    # A real failure, never a completion or an upstream-supplied error body.
+    event = {"type": "response.failed", "response": {
+        "id": "resp_adapter_failure_" + request_id.replace("-", ""),
+        "object": "response", "status": "failed", "output": [],
+        "error": {"code": code.lower(), "message": code},
+    }}
+    return b"data: " + json.dumps(event, separators=(",", ":")).encode() + b"\n\n"
+
+
 def write_audit(path: str | None, item: dict[str, Any]) -> None:
     if not path:
         return
     # Explicit projection prevents future request/context fields leaking here.
-    allowed = ("requestId", "model", "effort", "tier", "returnedTier", "upstreamStatus", "terminal", "durationMs")
+    allowed = ("requestId", "model", "effort", "tier", "returnedTier", "upstreamStatus", "terminal", "durationMs",
+               "errorClass", "eventCount", "byteCount", "lastUpstreamEventElapsedMs")
     line = json.dumps({key: item.get(key) for key in allowed}, separators=(",", ":")) + "\n"
     try:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -151,6 +192,9 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
         raise ValueError("concurrency must be between one and four")
     gate = asyncio.Semaphore(limit)
     audit_file = config.get("auditFile")
+    read_timeout = config.get("upstreamReadTimeout", 240)
+    if isinstance(read_timeout, bool) or not isinstance(read_timeout, (int, float)) or not 15 <= read_timeout <= 270:
+        raise ValueError("upstreamReadTimeout must be between 15 and 270 seconds")
 
     @web.middleware
     async def authenticate(request, handler):
@@ -177,9 +221,11 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
     async def responses(request):
         started = time.monotonic()
         audit = dict(requestId=str(uuid.uuid4()), model=MODEL, effort="high", tier=tier,
-                     upstreamStatus=None, terminal="rejected")
+                     upstreamStatus=None, terminal="rejected", errorClass=None,
+                     eventCount=0, byteCount=0, lastUpstreamEventElapsedMs=None)
         acquired = False
         output = None
+        phase = "request"
         try:
             try:
                 payload, want_stream = prepare_payload(await request.json(), tier)
@@ -191,6 +237,7 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
             except asyncio.TimeoutError:
                 raise AdapterFailure("ADAPTER_BUSY", 503) from None
             audit["terminal"] = "account_unavailable"
+            phase = "account"
             credentials = auth_loader()
             if inspect.isawaitable(credentials):
                 credentials = await asyncio.wait_for(credentials, timeout=30)
@@ -207,7 +254,8 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
                 "Originator": "codex_exec", "User-Agent": "codex_exec/0.162.1 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.162.1)",
             }
             audit["terminal"] = "upstream_unavailable"
-            timeout = aiohttp.ClientTimeout(total=1800, connect=30, sock_read=300)
+            phase = "upstream_connect"
+            timeout = aiohttp.ClientTimeout(total=1800, connect=30, sock_read=read_timeout)
             async with session_factory(timeout=timeout, trust_env=False) as http:
                 async with http.post(UPSTREAM, json=payload, headers=headers, proxy=proxy,
                                      ssl=True, allow_redirects=False) as upstream:
@@ -225,13 +273,16 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
                     if want_stream:
                         output = web.StreamResponse(headers={"Content-Type": "text/event-stream",
                             "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+                        phase = "downstream"
                         await output.prepare(request)
+                    phase = "upstream_read"
                     pending = bytearray()
                     total = 0
                     completed = None
                     terminal_frames = bytearray()
                     async for chunk in upstream.content.iter_chunked(16384):
                         total += len(chunk)
+                        audit["byteCount"] = total
                         if total > MAX_STREAM:
                             raise AdapterFailure("UPSTREAM_RESPONSE_TOO_LARGE")
                         pending.extend(chunk)
@@ -245,6 +296,9 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
                             raw = bytes(pending[:end])
                             del pending[:end]
                             event = inspect_frame(raw)
+                            if event is not None:
+                                audit["eventCount"] += 1
+                                audit["lastUpstreamEventElapsedMs"] = round((time.monotonic() - started) * 1000)
                             if completed is not None and event is not None:
                                 raise AdapterFailure("UPSTREAM_EVENT_AFTER_COMPLETION")
                             if event and event["type"] == "response.completed":
@@ -258,24 +312,41 @@ def create_app(config: dict[str, Any], *, auth_loader=None, session_factory=None
                             if completed is not None:
                                 terminal_frames.extend(raw)
                             elif output is not None:
+                                phase = "downstream"
                                 await output.write(raw)
+                                phase = "upstream_read"
                         if len(pending) > MAX_FRAME:
                             raise AdapterFailure("UPSTREAM_EVENT_TOO_LARGE")
                     if pending.strip() or completed is None:
                         raise AdapterFailure("UPSTREAM_TRUNCATED")
                     audit["terminal"] = "completed"
                     if output is not None:
+                        phase = "downstream"
                         await output.write(terminal_frames)
                         await output.write_eof()
                         return output
                     return web.json_response(completed)
         except asyncio.CancelledError:
             audit["terminal"] = "cancelled"
+            audit["errorClass"] = "cancelled"
             raise
         except Exception as exc:
-            code = exc.code if isinstance(exc, AdapterFailure) else "UPSTREAM_UNAVAILABLE"
+            category = error_class(exc, phase)
+            if output is not None and (request.transport is None or request.transport.is_closing()):
+                category = "client_disconnect"
+            audit["errorClass"] = category
+            transport_failure = category in ("upstream_read_timeout", "upstream_connect_timeout",
+                "upstream_timeout", "upstream_connection_error")
+            code = exc.code if isinstance(exc, AdapterFailure) else category.upper() if transport_failure else "UPSTREAM_UNAVAILABLE"
             audit["terminal"] = code.lower()
             if output is not None:
+                if transport_failure:
+                    try:
+                        await output.write(failure_frame(code, audit["requestId"]))
+                        await output.write_eof()
+                        return output
+                    except (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError):
+                        audit["errorClass"] = "client_disconnect"
                 output.force_close()
                 if request.transport:
                     request.transport.close()

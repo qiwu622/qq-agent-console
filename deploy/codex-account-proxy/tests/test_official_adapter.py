@@ -82,6 +82,8 @@ class OfficialAdapterTests(unittest.IsolatedAsyncioTestCase):
                 await output.prepare(request)
                 for offset in range(0, len(self.events), 7):
                     await output.write(self.events[offset:offset + 7])
+                if self.mode == "stall":
+                    await self.response_gate.wait()
                 if self.mode == "disconnect":
                     request.transport.close()
                     return output
@@ -149,6 +151,9 @@ class OfficialAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(call["allow_redirects"])
         self.assertTrue(call["ssl"])
         self.assertFalse(options["trust_env"])
+        self.assertEqual(options["timeout"].sock_read, 240)
+        self.assertEqual(options["timeout"].connect, 30)
+        self.assertEqual(options["timeout"].total, 1800)
         self.assertEqual(call["proxy"], "http://codex:" + self.proxy_token + "@127.0.0.1:17891")
         self.assertEqual(call["headers"]["Authorization"], "Bearer " + self.oauth)
         self.assertEqual(call["headers"]["ChatGPT-Account-ID"], self.account)
@@ -217,6 +222,57 @@ class OfficialAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 502)
         self.assertEqual(len(self.calls), 1)
 
+    async def test_stalled_stream_reports_failure_before_relay_deadline(self):
+        await self.client.close()
+        self.client = TestClient(TestServer(adapter.create_app(
+            {**self.config, "upstreamReadTimeout": 15},
+            session_factory=lambda **options: RoutedSession(self, **options))))
+        await self.client.start_server()
+        self.mode = "stall"
+        self.events = frame(dict(type="response.created", response=dict(id="resp_test")))
+        response = await self.post(dict(model=adapter.MODEL, stream=True))
+        self.assertEqual(response.status, 200)
+        raw = await asyncio.wait_for(response.read(), 18)
+        self.assertIn(b"UPSTREAM_READ_TIMEOUT", raw)
+        self.assertIn(b"response.failed", raw)
+        self.assertNotIn(b"response.completed", raw)
+        self.assertEqual(len(self.calls), 1)
+        audit = self.audit()[-1]
+        self.assertEqual(audit["errorClass"], "upstream_read_timeout")
+        self.assertEqual(audit["eventCount"], 1)
+        self.assertEqual(audit["byteCount"], len(self.events))
+        self.assertIsInstance(audit["lastUpstreamEventElapsedMs"], int)
+        self.assertGreaterEqual(audit["durationMs"], 14000)
+        self.assertLess(audit["durationMs"], 18000)
+
+    async def test_downstream_disconnect_is_not_classified_as_read_timeout(self):
+        original = web.StreamResponse.write
+
+        async def disconnected(output, data):
+            if output.headers.get("X-Accel-Buffering") == "no":
+                raise ConnectionResetError(self.all_secrets())
+            return await original(output, data)
+
+        with patch.object(web.StreamResponse, "write", disconnected):
+            response = await self.post(dict(model=adapter.MODEL, stream=True))
+            with self.assertRaises(aiohttp.ClientPayloadError):
+                await response.read()
+        self.assertEqual(self.audit()[-1]["errorClass"], "client_disconnect")
+        self.assertEqual(len(self.calls), 1)
+        for secret in self.all_secrets().split():
+            self.assertNotIn(secret, (self.directory / "audit.jsonl").read_text())
+
+    async def test_upstream_disconnect_stream_has_explicit_failure_without_retry(self):
+        self.mode = "disconnect"
+        self.events = frame(dict(type="response.output_text.delta", delta="synthetic partial"))
+        response = await self.post(dict(model=adapter.MODEL, stream=True))
+        raw = await response.read()
+        self.assertIn(b"response.failed", raw)
+        self.assertIn(b"UPSTREAM_CONNECTION_ERROR", raw)
+        self.assertNotIn(b"response.completed", raw)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.audit()[-1]["errorClass"], "upstream_connection_error")
+
     async def test_http_error_redaction_no_retry_and_redirect_rejected(self):
         for mode in ("http_error", "redirect"):
             self.mode = mode
@@ -260,7 +316,10 @@ class OfficialAdapterTests(unittest.IsolatedAsyncioTestCase):
         raw = (self.directory / "audit.jsonl").read_text()
         for secret in (*self.all_secrets().split(), "private-user-task-do-not-audit", "never-copy-refresh-secret"):
             self.assertNotIn(secret, raw)
-        self.assertEqual(set(self.audit()[0]), {"requestId", "model", "effort", "tier", "returnedTier", "upstreamStatus", "terminal", "durationMs"})
+        self.assertEqual(set(self.audit()[0]), {"requestId", "model", "effort", "tier", "returnedTier", "upstreamStatus", "terminal", "durationMs",
+            "errorClass", "eventCount", "byteCount", "lastUpstreamEventElapsedMs"})
+        self.assertIsNone(self.audit()[0]["errorClass"])
+        self.assertEqual(self.audit()[0]["eventCount"], 2)
 
     async def test_requested_fast_and_returned_standard_are_not_conflated(self):
         terminal = complete()
@@ -313,7 +372,9 @@ class OfficialAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.max_active, 2)
 
     def test_insecure_config_is_rejected(self):
-        for change in ({"host": "0.0.0.0"}, {"model": "other"}, {"serviceTier": "standard"}, {"concurrency": 50}):
+        for change in ({"host": "0.0.0.0"}, {"model": "other"}, {"serviceTier": "standard"}, {"concurrency": 50},
+            {"upstreamReadTimeout": 14}, {"upstreamReadTimeout": 271}, {"upstreamReadTimeout": True},
+            {"upstreamReadTimeout": "240"}):
             with self.assertRaises(ValueError):
                 adapter.create_app({**self.config, **change})
 

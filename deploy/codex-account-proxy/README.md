@@ -1,5 +1,7 @@
 # 服务器独立 Codex 账号代理
 
+> 当前 QQ 默认入口已回退为 MiMo/low，经 opencode-proxy 调用。官方账号代理保留为独立、可选组件，不是 QQ 当前默认路线；不应直接运行下文的切换流程。参见[故障与回滚记录](reply-repair-20261010.md)。
+
 服务器直接使用管理员电脑中的一个代理节点连接官方 Codex。电脑只提供初次导入的节点资料和登录缓存；运行期间不经过电脑，不依赖 Windows、WSL、SSH 反向隧道或桌面桥接。
 
 ```
@@ -36,6 +38,10 @@ QQ → 管理员 / 公共 HAPI runner（各自权限）
 
 适配服务只提供认证后的健康检查、模型列表和 Responses 接口；不开放任意转发地址，不重试推理请求，不跟随跳转。每条工具调用和 namespace 保留原样；只有合法的完成事件和正常流结束才会交付完成结果。官方接口省略 Content-Type 时仍严格解析事件，HTML、截断和错误不能被当成完成。
 
+流读取空闲上限默认 240 秒，可用 `upstreamReadTimeout` 调整到 15–270 秒；连接 30 秒、总请求 1800 秒分别约束不同阶段。已开始的流遇上游连接故障或读取超时，会交付安全的 `response.failed`，不会冒充完成。审计仅保留固定错误类别、事件数、字节数及最后事件耗时，不记录提示词、工具参数或推理内容。
+
+Codex 客户端也有独立的流重试。维护租约持有者排空任务后，可运行 `disable_qq_stream_retries.py apply --lease-owner OWNER`，仅将两个 QQ 配置的活动 provider 的 `stream_max_retries` 设为 `0`，避免结果不明时客户端重新请求。脚本保留其它配置并生成独立私有备份，不重启进程。已有空闲会话需归档并确认进程退出，下次恢复时才读取新配置；保留会话绑定与历史，不归档执行中的会话。
+
 OAuth 和代理密码始终保留在 root 私有目录。QQ 执行器只持有自身范围的 relay 凭据；面板保险库保存独立适配服务令牌。`oauth_refresh.py` 在到期前通过官方 app-server 续期，失败冷却且不重放用户任务。适配服务仅运行一个实例，由 systemd 重启恢复。
 
 已有代理及登录后，依次操作：
@@ -43,11 +49,13 @@ OAuth 和代理密码始终保留在 root 私有目录。QQ 执行器只持有�
 1. `python3 install_adapter.py STAGE` 安装适配服务源码和 unit；备份到 `/root/qq-official-backups`，不修改 QQ 默认模型。
 2. `python3 upgrade_qq_runners.py --check`；然后 `--apply`，使用部署租约等待闲置后更新独立 CLI 路径。新 QQ 消息持久保存，旧任务不被强杀。
 3. `python3 select_official_profiles.py stage`，使用现有面板验证文字、工具续接、四张原生图片，生成暂存配置；尚不切换默认项。
-4. 在 AstrBot 内用 `deploy/panel-reliability/verify_runtime.py --profiles STAGED --scopes admin public --cases direct tools` 测试真实 HAPI、权限和 MCP，保留结果。此测试不发送 QQ 消息。
+4. 在 AstrBot 内用 `deploy/panel-reliability/verify_runtime.py --profiles STAGED --scopes admin public --cases direct tools identity` 测试真实 HAPI、权限和 MCP，保留结果。`identity` 使用实际管理员/群聊完整提示词方法和隔离历史，核对回答与本轮已确认的模型配置一致，不应为查询当前模型额外调用工具。此测试不发送 QQ 消息，不能替代真实送达验收。
 5. 将四项通过结果与 `acceptance-binding.json` 的暂存哈希、验证 ID、路由 fingerprint 绑定，写入 `runtime-acceptance.json`；运行 `publish_qq_official.py`，它在部署租约下排空任务、备份并打开两份 CLI 配置的原生 Fast，调用 `select_official_profiles.py publish` 切换两份默认配置。发布失败核对已提交状态，避免响应丢失造成单边切换。
 6. 真实 QQ 新消息到来后，分别核对任务、实际配置回执和发送回执。隔离执行成功不等于 QQ 消息已送达。
 
 配置和验证记录在 `/root/qq-official-cutover`；不入库。面板中的原有服务商保留，历史未完成消息不批量重放。回退用 `rollback_qq_official.py` 在排空后恢复原选择及两份原生 Fast 配置，不覆盖任务数据库；后续发生其他配置变更时拒绝盲目覆盖。CLI 本身保留新版，不自动降级或重启 runner。
+
+若随后关闭过流重试，回滚应按配置修改的逆序执行：先在维护租约下用 `disable_qq_stream_retries.py rollback BACKUP --lease-owner OWNER` 恢复该层，再使用旧切换回滚。任一文件与备份记录不符时会拒绝覆盖，不应手动绕过检查。
 
 ## 安全边界
 

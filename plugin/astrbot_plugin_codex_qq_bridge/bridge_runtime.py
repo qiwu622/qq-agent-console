@@ -166,7 +166,7 @@ class CodexBridgeRuntime:
                 continue
             inner = content.get('content') or {}
             data = inner.get('data') or {} if isinstance(inner, dict) else {}
-            if data.get('type') == 'tool-call':
+            if data.get('type') == 'tool-call' and data.get('name') != 'CodexReasoning':
                 reference = data.get('callId') or data.get('call_id') or data.get('id') or str(message.get('seq'))
                 seen.add((sid, str(reference)))
             if self._codex_message(content) and not observation.get('firstOutputObservedAt'):
@@ -257,10 +257,12 @@ class CodexBridgeRuntime:
         while True:
             sid = await self._ensure_session(client, chat, mode, workspace, project, task)
             variable = getattr(self, '_panel_profile', None)
+            identity_context = ""
             if variable and variable.get():
                 confirmed = await self._confirm_session_profile(client, sid, mode)
                 acknowledge_profile(self.store.path, mode, variable.get(), sid, session_detail=confirmed)
                 await self._observe(executionProfile=self._observed_profile(confirmed))
+                identity_context = self._confirmed_identity_context(variable.get(), confirmed, mode)
             self.store.audit('runtime_stage','session_ready',umo=chat['umo'])
             if '@@QQ_CONTEXT_ENDPOINT@@' in prompt:
                 detail = await session_ops.fetch_session_detail(client,sid)
@@ -281,13 +283,17 @@ class CodexBridgeRuntime:
             self.store.audit('runtime_stage','message_send_started request='+request_id,umo=chat['umo'])
             observation = self._observation.get() if getattr(self, '_observation', None) else None
             await self._observe(runtimeSubmissionCount=(observation or {}).get('runtimeSubmissionCount',0)+1,
-                                sessionId=sid)
-            ok, description = await session_ops.send_message(client, sid, prompt, wire_attachments, request_id=request_id)
+                                sessionId=sid, nextRetryAt=None)
+            # Keep the user's base prompt intact: a retry/correction gets exactly
+            # one identity snapshot, from this turn's confirmed execution profile.
+            ok, description = await session_ops.send_message(client, sid, identity_context + prompt, wire_attachments, request_id=request_id)
             if not ok:
                 raise RuntimeError(description)
             self.store.audit('runtime_stage','message_accepted request='+request_id,umo=chat['umo'])
             if observation is not None and not observation.get('requestAcceptedAt'):
                 await self._observe(requestAcceptedAt=time.time(), phase='waiting_model')
+            else:
+                await self._observe(phase='waiting_model')
             await self._publish_run_context(chat['umo'], client, sid, workspace, mode, input_ready=True,
                                             attachment_receipts=attachments, baseline=baseline, request_id=request_id,
                                             correction_readonly=corrected)
@@ -314,6 +320,8 @@ class CodexBridgeRuntime:
                 if exc.retryable and transient_retries < 2:
                     delay = 30 * (2 ** transient_retries)
                     transient_retries += 1
+                    await self._observe(phase='retrying', retryAttempt=transient_retries,
+                                        nextRetryAt=time.time()+delay)
                     self.store.audit("upstream_retry", f"mode={mode} sid={sid} delay={delay}", umo=chat["umo"])
                     await self._report_progress(mode, task, f"模型接口暂时繁忙，{delay} 秒后自动重试")
                     await asyncio.sleep(delay)
@@ -342,6 +350,25 @@ class CodexBridgeRuntime:
         parsed.turn_id = str(chat.get('_turn_id') or f'{sid}:{request_id}:{getattr(self,"_terminal_seq",0)}')
         parsed.attachment_receipts = attachments
         return parsed
+
+    @staticmethod
+    def _confirmed_identity_context(profile, session_detail, mode):
+        """Called only after profile confirmation; never serialize routing secrets."""
+        identity = {key: profile[key] for key in ('modelId', 'providerId', 'harnessId')
+                    if profile.get(key)}
+        if str(identity.get('modelId', '')).startswith('qqroute_'):
+            identity.pop('modelId')
+        if session_detail.get('modelReasoningEffort'):
+            identity['reasoningEffort'] = session_detail['modelReasoningEffort']
+        if profile.get('version') is not None:
+            identity['profileVersion'] = profile['version']
+        identity['scope'] = 'public' if mode == 'normal' else 'admin'
+        return ('【本轮已确认的执行配置】\n' + json.dumps(identity, ensure_ascii=False) + '\n'
+                '以上是本轮执行器已确认的配置，优先于历史对话中的旧配置。modelId 是配置的模型名；'
+                'providerId 是提供方配置标识，不据此推测账号、套餐或底层产品身份。后端路由别名不是模型名。'
+                '仅询问当前模型、提供方、Harness 或思考强度时，直接依据以上已知值简短回答，'
+                '不必读取文档或技能，也不必调用工具再次验证；未给出的属性应说明未知，不猜测。'
+                '涉及 OpenAI/Codex 用法、配置步骤、版本功能等问题时，仍按需查阅官方文档。\n\n')
 
     async def _publish_run_context(
         self,

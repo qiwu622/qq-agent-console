@@ -23,6 +23,7 @@ import { Button } from '../components/Button';
 import { Modal, Drawer } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
 import { TaskTiming } from '../components/TaskTiming';
+import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
 export const TasksView: React.FC = () => {
   const {
@@ -40,6 +41,9 @@ export const TasksView: React.FC = () => {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState(false);
+  const [detailRefreshError, setDetailRefreshError] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
 
   // Active selected task for detail modal/drawer
   const [activeTask, setActiveTask] = useState<Task | null>(null);
@@ -58,6 +62,7 @@ export const TasksView: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<string>(taskFilter.executionStatus || 'all');
   const [deliveryFilter, setDeliveryFilter] = useState<string>(taskFilter.deliveryStatus || 'all');
   const listRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
 
   useEffect(() => {
     setFilterQuery(taskFilter.query || '');
@@ -67,10 +72,9 @@ export const TasksView: React.FC = () => {
 
   const canMutate = bootstrap?.capabilities.canMutateTasks ?? false;
 
-  const loadTasks = useCallback(async () => {
+  const loadTasks = useCallback(async (background = false) => {
     const request = ++listRequestRef.current;
-    setLoading(true);
-    setError(null);
+    if (!background) { setLoading(true); setError(null); }
     try {
       const filter: TaskFilter = {
         query: filterQuery.trim() || undefined,
@@ -78,9 +82,15 @@ export const TasksView: React.FC = () => {
         deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
       };
       const list = await transport.getTasks(filter);
-      if (request === listRequestRef.current) setTasks(list);
+      if (request === listRequestRef.current) {
+        setTasks(list); setRefreshError(false); setError(null);
+        setLastRefreshedAt(new Date().toISOString());
+      }
     } catch (err: any) {
-      if (request === listRequestRef.current) setError(err.message || '加载任务列表失败');
+      if (request === listRequestRef.current) {
+        if (background) setRefreshError(true);
+        else setError(err.message || '加载任务列表失败');
+      }
     } finally {
       if (request === listRequestRef.current) setLoading(false);
     }
@@ -91,20 +101,38 @@ export const TasksView: React.FC = () => {
   }, [loadTasks]);
 
   const handleSelectTask = useCallback(async (id: string) => {
+    const request = ++detailRequestRef.current;
     activeTaskIdRef.current = id;
+    setDetailRefreshError(false);
     try {
       const task = await transport.getTask(id);
-      if (activeTaskIdRef.current === id) {
+      if (activeTaskIdRef.current === id && request === detailRequestRef.current) {
         setActiveTask(task);
         setSelectedTaskId(id);
       }
     } catch (err: any) {
+      if (activeTaskIdRef.current !== id || request !== detailRequestRef.current) return;
       addToast({
         type: 'error',
         message: err.message || '获取任务详情失败',
       });
     }
   }, [transport, setSelectedTaskId, addToast]);
+
+  useVisiblePolling(async () => {
+    const id = activeTask?.id === activeTaskIdRef.current ? activeTask?.id : null;
+    const request = id ? ++detailRequestRef.current : detailRequestRef.current;
+    await Promise.all([
+      loadTasks(true),
+      id ? transport.getTask(id).then(task => {
+        if (activeTaskIdRef.current === id && request === detailRequestRef.current) {
+          setActiveTask(task); setDetailRefreshError(false);
+        }
+      }).catch(() => {
+        if (activeTaskIdRef.current === id && request === detailRequestRef.current) setDetailRefreshError(true);
+      }) : Promise.resolve(),
+    ]);
+  }, !loading);
 
   // Sync selectedTaskId from context if available
   useEffect(() => {
@@ -121,6 +149,9 @@ export const TasksView: React.FC = () => {
   // Cleanup polling timer on unmount
   useEffect(() => {
     return () => {
+      listRequestRef.current += 1;
+      detailRequestRef.current += 1;
+      activeTaskIdRef.current = null;
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
       }
@@ -131,6 +162,7 @@ export const TasksView: React.FC = () => {
     setActiveTask(null);
     activeTaskIdRef.current = null;
     setSelectedTaskId(null);
+    setDetailRefreshError(false);
   };
 
   // Reconcile/Poll operation with bounded retry (Review 2 & 3)
@@ -381,11 +413,16 @@ export const TasksView: React.FC = () => {
           </p>
         </div>
 
-        <Button size="sm" variant="outline" onClick={loadTasks} disabled={loading}>
+        <Button size="sm" variant="outline" onClick={() => loadTasks()} disabled={loading}>
           <RefreshCw className={`w-3.5 h-3.5 mr-1 ${loading ? 'animate-spin' : ''}`} />
           刷新任务
         </Button>
       </div>
+
+      <p className={`text-xs ${refreshError ? 'text-amber-300' : 'text-console-500'}`} data-testid="task-refresh-status" role="status">
+        {refreshError ? '更新暂时失败，保留上次数据；稍后自动重试。' : '每 5 秒自动更新，后台标签页暂停。'}
+        {lastRefreshedAt && ` 上次更新 ${new Date(lastRefreshedAt).toLocaleTimeString('zh-CN')}。`}
+      </p>
 
       {/* Filter Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-2 bg-console-900 p-3 rounded-lg border border-console-800">
@@ -473,7 +510,7 @@ export const TasksView: React.FC = () => {
           title="加载任务失败"
           description={error}
           actionLabel="重试"
-          onAction={loadTasks}
+          onAction={() => loadTasks()}
         />
       ) : tasks.length === 0 ? (
         <EmptyState
@@ -613,6 +650,7 @@ export const TasksView: React.FC = () => {
                 </tbody>
               </table>
             </div>
+
           </div>
         </>
       )}
@@ -653,6 +691,12 @@ export const TasksView: React.FC = () => {
             </div>
 
             {/* Action Bar with Operation Lifecycle & Uncertainty Protection */}
+            {detailRefreshError && <p role="status" className="text-xs text-amber-400">任务详情暂时无法更新，保留上次数据，稍后自动重试。</p>}
+            {activeTask.diagnostic && <section className="p-4 rounded-lg border border-amber-800/60 bg-amber-950/30 space-y-2" data-testid="task-diagnostic">
+              <h3 className="text-sm font-semibold text-console-100">{activeTask.diagnostic.summary}</h3>
+              <p className="text-xs text-console-300 leading-relaxed">{activeTask.diagnostic.action}</p>
+              <p className="text-[10px] font-mono text-console-500">{activeTask.diagnostic.code}</p>
+            </section>}
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2 p-3 bg-console-850 rounded-lg border border-console-750">
                 <span className="text-xs font-medium text-console-300 mr-2">任务操作:</span>

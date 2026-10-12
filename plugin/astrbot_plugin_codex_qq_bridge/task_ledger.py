@@ -153,7 +153,7 @@ class TaskLedger:
         """One transaction per poll even when many people share an execution."""
         allowed = {'phase', 'receivedAt', 'executionStartedAt', 'requestAcceptedAt',
                    'firstOutputObservedAt', 'terminalObservedAt', 'endedAt',
-                   'runtimeSubmissionCount', 'toolCallCount', 'sharedRun',
+                   'runtimeSubmissionCount', 'toolCallCount', 'sharedRun', 'retryAttempt', 'nextRetryAt',
                    'executionProfile', 'sessionId'}
         now = self.clock()
         with self.db() as db:

@@ -12,6 +12,7 @@ sessions and records are reconciled and removed. No pending real task is replaye
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import importlib
 import json
@@ -19,6 +20,7 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -34,7 +36,7 @@ class AcceptanceFailure(RuntimeError):
     """Only static, locally generated diagnostics may be printed."""
 
 
-def load_runtime(data):
+def load_runtime(data, plugin_root=None):
     # Loading all of AstrBot would boot a second embedding/plugin stack inside
     # the production memory cgroup. The bridge runtime only needs its logger.
     api = types.ModuleType('astrbot.api')
@@ -43,12 +45,34 @@ def load_runtime(data):
     sys.modules['astrbot.api'] = api
     for name in ('astrbot_plugin_hapi_connector', 'astrbot_plugin_codex_qq_bridge'):
         package = types.ModuleType(name)
-        package.__path__ = [str(data / 'plugins' / name)]
+        package.__path__ = [str(Path(plugin_root) if plugin_root and name == 'astrbot_plugin_codex_qq_bridge'
+                                else data / 'plugins' / name)]
         sys.modules[name] = package
     runtime = importlib.import_module('astrbot_plugin_codex_qq_bridge.bridge_runtime')
     store = importlib.import_module('astrbot_plugin_codex_qq_bridge.store')
     inbox = importlib.import_module('astrbot_plugin_codex_qq_bridge.group_inbox')
     return runtime, store, inbox
+
+
+def production_prompt_builder(path, config, store, instruction):
+    """Use the exact production prompt methods without booting another AstrBot.
+
+    Synthetic history is deliberately stored in the isolated DB. No user's
+    private history, persona text or context credential is printed by acceptance.
+    """
+    tree = ast.parse(Path(path).read_text(encoding='utf-8-sig'))
+    methods = [node for cls in tree.body if isinstance(cls, ast.ClassDef)
+               for node in cls.body if isinstance(node, ast.FunctionDef)
+               and node.name in ('_build_prompt', '_load_persona')]
+    if len(methods) != 2:
+        raise AcceptanceFailure('Production prompt builder shape changed')
+    namespace = dict(json=json, Path=Path, sqlite3=sqlite3,
+                     logger=logging.getLogger('qq-runtime-verification'), GROUP_INSTRUCTION=instruction)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
+                 str(path), 'exec'), namespace)
+    holder = types.SimpleNamespace(config=config, store=store)
+    holder._load_persona = types.MethodType(namespace['_load_persona'], holder)
+    return types.MethodType(namespace['_build_prompt'], holder)
 
 
 def metrics(snapshot):
@@ -66,7 +90,7 @@ def metrics(snapshot):
 async def verify(args):
     data = Path(args.data)
     base = data / 'plugin_data/astrbot_plugin_codex_qq_bridge'
-    runtime_module, store_module, inbox_module = load_runtime(data)
+    runtime_module, store_module, inbox_module = load_runtime(data, args.plugin_root)
     config = json.loads((data / 'config/astrbot_plugin_codex_qq_bridge_config.json').read_text())
     prefix = 'panel-validation:' + uuid.uuid4().hex
     workspace = '/root/data/tmp/' + prefix.replace(':', '-')
@@ -97,6 +121,9 @@ async def verify(args):
             if source.exists():
                 shutil.copyfile(source, directory / 'admin-panel' / optional)
         store = store_module.BridgeStore(str(directory / 'bridge.db'))
+        build_prompt = production_prompt_builder(
+            (Path(args.plugin_root) if args.plugin_root else data / 'plugins/astrbot_plugin_codex_qq_bridge') / 'main.py',
+            config, store, inbox_module.GROUP_INSTRUCTION)
         observations = {}
         def observe(chat, snapshot):
             observations[chat['umo']] = dict(snapshot)
@@ -115,7 +142,7 @@ async def verify(args):
                     row = production.add_message(umo=umo,message_id='1',sender_id='0',sender_name='isolated-verification',
                         sent_at=int(time.time()),text=marker,attachments=[])
                     token = production.issue_context_token(umo,ttl_seconds=min(args.timeout+30,1800),max_message_row_id=row)
-                    chat = store.ensure_chat(umo, 'private', '0')
+                    chat = store.ensure_chat(umo, 'group' if scope == 'public' and case == 'identity' else 'private', '0')
                     chat['_context_token'] = token
                     config['admin_workspace'] = workspace + '-' + case
                     expected_workspace = None
@@ -130,6 +157,18 @@ async def verify(args):
                                 'revision':1,'messages':[{'message_id':'1','sender_id':'0','sender_name':'verification',
                                 'text':'计算 17×23，只需结果','task_id':'isolated','status':'running','has_attachments':False}],
                                 'reply_now':False},ensure_ascii=False))
+                        elif case == 'identity':
+                            request_text = '你是什么模型？'
+                            chat['_group_inbox'] = inbox_module.GroupInbox(umo=umo)
+                            chat['_group_inbox'].items['1'] = {'text':request_text}
+                            store.add_message(umo=umo,message_id='1',sender_id='0',sender_name='verification',
+                                sent_at=int(time.time()),text=request_text,attachments=[])
+                            envelope = json.dumps({'revision':1,'messages':[{
+                                'message_id':'1','sender_id':'0','sender_name':'verification',
+                                'text':request_text,'task_id':'isolated','status':'running','has_attachments':False}],
+                                'reply_now':False},ensure_ascii=False)
+                            prompt = build_prompt(chat, '0', envelope, token, mode)
+                            report(stage='full_prompt_built',scope=scope,case=case,promptChars=len(prompt))
                         else:
                             prompt = ('Use the qq_context MCP request tool exactly once with action="recent", limit=1, token="'+token+'". '
                                 'Read the returned message text. Reply exactly [[QQ_REPLY]]<that text>[[/QQ_REPLY]]. '
@@ -140,6 +179,11 @@ async def verify(args):
                         if case == 'direct':
                             if not re.fullmatch(r'(?:\[\[QQ_MESSAGE:1\]\])?\s*(?:17\s*[×x*]\s*23\s*[=＝]\s*)?391[。.!！]?\s*(?:\[\[/QQ_MESSAGE\]\])?',result.text):
                                 raise AcceptanceFailure('Unexpected direct result (content withheld)')
+                        elif case == 'identity':
+                            if profile['modelId'].casefold() not in result.text.casefold():
+                                raise AcceptanceFailure('Identity answer does not match acknowledged runtime model')
+                            if token in result.text or 'qqroute_' in result.text:
+                                raise AcceptanceFailure('Identity answer exposed internal routing data')
                         elif result.text != marker:
                             raise AcceptanceFailure('Read-only MCP result does not match temporary message')
                         ack = json.loads((directory / f'admin-panel/applied-{scope}.json').read_text())
@@ -165,7 +209,19 @@ async def verify(args):
                             raw = json.dumps(messages)
                             if case == 'tools' and ('tool-call-result' not in raw or 'qq_context' not in raw):
                                 raise AcceptanceFailure('No actual MCP tool result in executor history')
-                            if case == 'direct' and observed_calls != 0:
+                            tool_names = []
+                            for message in messages:
+                                inner = (message.get('content') or {}).get('content') or {}
+                                event = inner.get('data') or {} if isinstance(inner, dict) else {}
+                                if event.get('type') == 'tool-call':
+                                    tool_names.append(str(event.get('name') or event.get('toolName') or 'unknown'))
+                            # HAPI represents its reasoning display as a synthetic
+                            # tool. It performs no external operation; never read
+                            # or print its arguments/private reasoning content.
+                            actual_tools = [name for name in tool_names if name != 'CodexReasoning']
+                            if case in ('direct', 'identity') and actual_tools:
+                                report(stage='unexpected_tools',scope=scope,case=case,
+                                       toolNames=[name[:100] for name in actual_tools])
                                 raise AcceptanceFailure('Direct reply still made unnecessary tool calls')
                         if len(permission_denials) != prior_denials:
                             raise AcceptanceFailure('Model attempted a non-permitted operation during read-only acceptance')
@@ -194,9 +250,11 @@ async def verify(args):
                                 if sid and not sid.startswith('native:'):
                                     candidates.add(sid)
                                 for candidate in candidates:
-                                    ok, _ = await runtime._invalidate_session(client,candidate)
-                                    if not ok:
-                                        raise RuntimeError('Validation session cleanup failed; manual reconciliation required')
+                                    detail = await runtime_module.session_ops.fetch_session_detail(client,candidate)
+                                    if detail.get('active') is not False:
+                                        ok, _ = await runtime._invalidate_session(client,candidate)
+                                        if not ok:
+                                            raise RuntimeError('Validation session cleanup failed; manual reconciliation required')
                                     deleted, _ = await runtime_module.session_ops.delete_session(client,candidate)
                                     if not deleted:
                                         raise RuntimeError('Validation session deletion failed; archived history retained')
@@ -214,8 +272,9 @@ def parser():
     value = argparse.ArgumentParser(description=__doc__)
     value.add_argument('--data',default='/AstrBot/data')
     value.add_argument('--profiles',help='Optional isolated runtime-profiles.json; never overwrites production selections')
+    value.add_argument('--plugin-root',help='Optional isolated candidate bridge source; connector still uses the installed source')
     value.add_argument('--scopes',nargs='+',choices=['admin','public'],default=['admin','public'])
-    value.add_argument('--cases',nargs='+',choices=['direct','tools'],default=['direct','tools'])
+    value.add_argument('--cases',nargs='+',choices=['direct','tools','identity'],default=['direct','tools'])
     value.add_argument('--timeout',type=int,default=240)
     return value
 

@@ -56,6 +56,7 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
         runtime._workspace = AsyncMock(return_value="/workspace")
         runtime._report_progress = AsyncMock()
         runtime._publish_run_context = AsyncMock()
+        runtime._observe = AsyncMock()
         runtime._ensure_session = AsyncMock(return_value="same-session")
         runtime._upload_sources = AsyncMock(return_value=[])
         failure = self.failure("exceeded retry limit, last status: 429 Too Many Requests")
@@ -69,6 +70,10 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_count, 2)
         self.assertEqual(send.await_args_list[0].args[1], send.await_args_list[1].args[1])
         self.assertGreaterEqual(sleep.await_args.args[0], 30)
+        retries = [call.kwargs for call in runtime._observe.await_args_list if call.kwargs.get('phase') == 'retrying']
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(retries[0]['retryAttempt'], 1)
+        self.assertIsInstance(retries[0]['nextRetryAt'], float)
 
     async def test_no_replay_after_tool_execution_or_partial_reply(self):
         for kind in ("tool-call", "tool-call-result", "message"):

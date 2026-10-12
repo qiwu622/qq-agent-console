@@ -56,9 +56,10 @@ export interface ModelProfile {
   enableReasoning: boolean;
   reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   configuredDefault: boolean;
-  effectiveSessionHarnessId?: string; // Currently active runtime session Harness
+  effectiveSessionHarnessId?: string; // Last acknowledged execution; not proof of a currently running session
   effectiveSessionModelId?: string;
   effectiveSessionProviderId?: string;
+  effectiveSessionProfileVersion?: number | null;
   validation?: ModelValidation | null;
   appliedAt?: string | null;
   applicationStatus: 'effective' | 'pending' | 'failed' | 'future_only';

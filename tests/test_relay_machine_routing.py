@@ -176,7 +176,9 @@ class RelayMachineRouting(unittest.IsolatedAsyncioTestCase):
                 await value._run(chat={'umo': 'group', 'peer_id': '1'}, mode='normal',
                                  prompt='tool endpoint: @@QQ_CONTEXT_ENDPOINT@@', upload_sources=[])
             self.assertEqual(spawn.call_args.args[1], 'public-id')
-            self.assertEqual(send.call_args.args[2], 'tool endpoint: ' + server_endpoint)
+            self.assertTrue(send.call_args.args[2].endswith('tool endpoint: ' + server_endpoint))
+            self.assertEqual(send.call_args.args[2].count('【本轮已确认的执行配置】'), 1)
+            self.assertNotIn('@@QQ_CONTEXT_ENDPOINT@@', send.call_args.args[2])
             self.assertNotIn('127.0.0.1:36190', send.call_args.args[2])
             self.assertEqual(value.config['pc_machine_name'], 'qq-pc')
 

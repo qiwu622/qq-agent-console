@@ -17,3 +17,5 @@ node qa/panel-regression.cjs
 The frontend build is independently verified with `npm run build`. Passing browser contract tests does not prove production backend integration.
 
 The suite also covers viewport-owned scrolling, fixed headers, short mobile modals, keyboard navigation, task filters and browser history, non-green offline status, model capability validation before saving, versioned profile restoration, and expired QR images. Screenshots and JSON results are saved under `qa/results/`. The runner rejects non-local URLs to prevent accidental production mutations.
+
+The `iteration-*` cases cover task/receipt refresh, preserving data after temporary errors, live acknowledgement updates, pausing in hidden tabs, avoiding overlapping slow requests, and keeping unsaved profile drafts. Refresh checks also assert that background updates do not make mutation requests.

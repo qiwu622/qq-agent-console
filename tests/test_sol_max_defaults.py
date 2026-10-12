@@ -35,7 +35,8 @@ class SolMaxDefaultsContractTests(unittest.TestCase):
         source = (
             ROOT / "plugin" / "astrbot_plugin_codex_qq_bridge" / "main.py"
         ).read_text(encoding="utf-8")
-        self.assertIn("gpt-5.6-sol 和 max", source)
+        self.assertIn("工具返回的可用模型", source)
+        self.assertIn("保留当前设置", source)
         self.assertIn("新桌面任务和服务器会话都不得绕过审批", source)
         self.assertIn("desktop_codex_create_thread", source)
 

@@ -80,5 +80,63 @@ class TimingProjection(unittest.TestCase):
         self.assertIsNone(timing['totalMs'])
         self.assertIsNone(timing['deliveryMs'])
 
+    def test_progress_receipt_does_not_claim_final_answer_delivered(self):
+        with self.bridge() as db:
+            db.execute("UPDATE tracked_tasks SET status='blocked',result='',error='Task failed: stream disconnected before completion: UPSTREAM_READ_TIMEOUT'")
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','short','hash','progress','sent','[{\"message_id\":7}]',109)")
+        item = self.projection.tasks(task_id='t')
+        self.assertEqual(item['deliveryStatus'], 'pending')
+        self.assertEqual(item['diagnostic']['code'], 'UPSTREAM_READ_TIMEOUT')
+        self.assertIn('结束', item['diagnostic']['summary'])
+        self.assertIn('核对', item['diagnostic']['action'])
+        self.assertIsNone(item['timing']['replyDeliveredAt'])
+
+    def test_nonempty_receipt_without_a_message_id_is_still_unconfirmed(self):
+        for receipt in ('[123]', '[{"transport":"acknowledged"}]',
+                        '[{"message_id":12,"retcode":100}]', '[{"message_id":12},{"status":"failed"}]'):
+            with self.subTest(receipt=receipt), self.bridge() as db:
+                db.execute('DELETE FROM qq_reply_outbox')
+                db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','final','hash','final','sent',?,109)", (receipt,))
+            item = self.projection.tasks(task_id='t')
+            self.assertEqual(item['deliveryStatus'], 'unknown')
+            self.assertIsNone(item['timing']['replyDeliveredAt'])
+
+    def test_uncertain_final_receipt_is_not_overridden_by_sent_progress(self):
+        with self.bridge() as db:
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','short','hash','progress','sent','[{\"message_id\":7}]',108)")
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','final','hash2','final','unknown','',109)")
+        item = self.projection.tasks(task_id='t')
+        self.assertEqual(item['deliveryStatus'], 'unknown')
+        self.assertEqual(item['diagnostic']['code'], 'DELIVERY_UNCONFIRMED')
+        self.assertIn('不要重复发送', item['diagnostic']['action'])
+
+    def test_verified_final_survives_an_earlier_failed_progress_send(self):
+        with self.bridge() as db:
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','short','hash','progress','failed','',108)")
+            db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','final','hash2','final','sent','[{\"message_id\":8}]',109)")
+        item = self.projection.tasks(task_id='t')
+        self.assertEqual(item['deliveryStatus'], 'delivered')
+        self.assertEqual(item['deliveryReceipt']['messageId'], '8')
+        self.assertIsNone(item['diagnostic'])
+
+    def test_unrecognized_failure_gets_safe_generic_guidance(self):
+        with self.bridge() as db:
+            db.execute("UPDATE tracked_tasks SET status='blocked',result='',error=?", ('upstream password=do-not-disclose https://name:secret@example.org token body',))
+        diagnostic = self.projection.tasks(task_id='t')['diagnostic']
+        self.assertEqual(diagnostic['code'], 'EXECUTION_BLOCKED')
+        self.assertNotIn('secret', json.dumps(diagnostic))
+        self.assertNotIn('do-not-disclose', json.dumps(diagnostic))
+
+    def test_retry_schedule_visible_without_fabricating_a_model_call(self):
+        with self.bridge() as db:
+            db.execute("UPDATE tracked_tasks SET status='running',result=''")
+            db.execute('INSERT INTO task_runtime_observations VALUES(?,?,?,?,?)', ('t','r',json.dumps({
+                'phase':'retrying','retryAttempt':1,'nextRetryAt':140,'runtimeSubmissionCount':1}),101,110))
+        item = self.projection.tasks(task_id='t')
+        self.assertEqual(item['timing']['phase'], 'retrying')
+        self.assertEqual(item['timing']['retryAttempt'], 1)
+        self.assertTrue(item['timing']['nextRetryAt'])
+        self.assertIsNone(item['timing']['modelCallCount'])
+
 
 if __name__ == '__main__': unittest.main()
