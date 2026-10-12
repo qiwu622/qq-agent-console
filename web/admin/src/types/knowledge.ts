@@ -26,3 +26,10 @@ export interface KnowledgeEntry {
   content: string;
   tags: string[];
 }
+
+export interface KnowledgeList {
+  items: KnowledgeEntry[];
+  total?: number;
+  limit: number;
+  hasMore: boolean;
+}

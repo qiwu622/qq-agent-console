@@ -281,16 +281,41 @@ class LedgerProjection:
             raise ApiFailure(404,'CONVERSATION_NOT_FOUND','会话不存在')
         return result
 
-    def knowledge(self, query=None):
-        query=query or {}
+    @staticmethod
+    def knowledge_item(row):
+        value=decode(row['value'],row['value'])
+        panel=value.get('_panel',{}) if isinstance(value,dict) else {}
+        panel=panel if isinstance(panel,dict) else {}
+        content=value.get('content','') if panel else value if isinstance(value,str) else json.dumps(value,ensure_ascii=False)
+        tags=panel.get('tags',[])
+        tags=[safe(tag,60) for tag in tags if isinstance(tag,str)] if isinstance(tags,list) else []
+        return dict(id=row['id'],title=safe(row['title'],160),kind=panel.get('kind','snippet'),scope=panel.get('scope','group_specific'),source=panel.get('source','session_harvest'),version=row['version'],updatedAt=now_iso(row['updated_at']),owner=row['owner'],content=safe(content),tags=tags)
+
+    def knowledge_entry(self, item_id):
         with self.state.bridge() as db:
-            rows=db.execute('SELECT * FROM knowledge_entries ORDER BY updated_at DESC LIMIT 500').fetchall()
-        out=[]
-        for r in rows:
-            value=decode(r['value'],r['value'])
-            panel=value.get('_panel',{}) if isinstance(value,dict) else {}
-            content=value.get('content','') if panel else value if isinstance(value,str) else json.dumps(value,ensure_ascii=False)
-            item=dict(id=r['id'],title=safe(r['title'],160),kind=panel.get('kind','snippet'),scope=panel.get('scope','group_specific'),source=panel.get('source','session_harvest'),version=r['version'],updatedAt=now_iso(r['updated_at']),owner=r['owner'],content=safe(content),tags=panel.get('tags',[]))
-            if all(not query.get(k) or query[k]=='all' or query[k]==item[k] for k in ('scope','kind')) and (not query.get('query') or query['query'].lower() in (item['title']+item['content']).lower()):
-                out.append(item)
-        return out
+            row=db.execute('SELECT * FROM knowledge_entries WHERE id=?',(item_id,)).fetchone()
+        if row is None:
+            raise ApiFailure(404,'KNOWLEDGE_NOT_FOUND','资料不存在')
+        return self.knowledge_item(row)
+
+    def knowledge_page(self, query=None):
+        query=query or {}
+        needle=str(query.get('query','')).casefold()
+        items=[];total=0;limit=500
+        # Filter the full index before bounding the response; keep at most one
+        # page of bodies in memory, including for legacy non-JSON notes.
+        with self.state.bridge() as db:
+            for row in db.execute('SELECT * FROM knowledge_entries ORDER BY updated_at DESC,id ASC'):
+                item=self.knowledge_item(row)
+                if any(query.get(k) and query[k]!='all' and query[k]!=item[k] for k in ('scope','kind')):
+                    continue
+                searchable='\n'.join([item['id'],item['title'],item['content'],*item['tags']]).casefold()
+                if needle and needle not in searchable:
+                    continue
+                total+=1
+                if len(items)<limit:
+                    items.append(item)
+        return dict(items=items,total=total,limit=limit,hasMore=total>len(items))
+
+    def knowledge(self, query=None):
+        return self.knowledge_page(query)['items']

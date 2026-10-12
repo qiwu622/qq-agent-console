@@ -510,7 +510,8 @@ class Panel:
 
     async def knowledge(self, request):
         if request.method=='GET':
-            return web.json_response(self.list_response(self.ledger.knowledge(request.query)))
+            page=self.ledger.knowledge_page(request.query)
+            return web.json_response({**self.list_response(page['items']),**page})
         draft=await body(request)
         item_id=request.match_info.get('id')
         with self.state.bridge(writable=True) as db:
@@ -551,7 +552,7 @@ class Panel:
                 db.execute('INSERT INTO knowledge_versions VALUES(?,?,?,?,?)',(item_id,v,encoded,'管理面板',time.time()))
                 result=None
         self.audit(request,'knowledge.'+request.method.lower(),item_id)
-        return web.json_response(result or next(k for k in self.ledger.knowledge() if k['id']==item_id))
+        return web.json_response(result or self.ledger.knowledge_entry(item_id))
 
     async def task_action(self, request):
         draft=await body(request)

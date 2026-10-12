@@ -95,6 +95,175 @@ async function startProfileSaveFlow(page, state, flow) {
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('workspace-knowledge-typing-coalesces-reads', async page => {
+    const state = await liveApi(page);
+    await page.goto(base + '/?tab=knowledge');
+    await page.locator('table tbody tr').first().waitFor();
+    const before = state.calls.filter(call => call.path === '/knowledge').length;
+    await page.getByLabel('搜索知识库', { exact: true }).pressSequentially('routing', { delay: 25 });
+    await page.waitForTimeout(500);
+    assert.equal(state.calls.filter(call => call.path === '/knowledge').length - before, 1, 'rapid typing should perform one filtered read');
+  });
+  await run('workspace-knowledge-live-fields-and-double-delete', async page => {
+    await liveApi(page); const [entry] = F.MOCK_KNOWLEDGE; const deletes = [];
+    await page.route('**/admin/api/v1/knowledge/*', route => { deletes.push(route); });
+    await page.goto(base + '/?tab=knowledge');
+    await page.locator('table').getByRole('button', { name: '编辑条目 ' + entry.title, exact: true }).click();
+    assert(await page.locator('#knowledge-scope').isDisabled(), 'existing scope must not advertise unsupported moves');
+    assert(await page.locator('#knowledge-owner').getAttribute('readonly') !== null);
+    assert.equal(await page.locator('#knowledge-conflict-simulate').count(), 0, 'test controls stay in demo');
+    await page.keyboard.press('Escape');
+    await page.locator('table').getByRole('button', { name: '删除条目 ' + entry.title, exact: true }).click();
+    await page.locator('#delete-confirm-input').fill(entry.id);
+    await page.getByRole('button', { name: '彻底执行删除', exact: true }).evaluate(button => { button.click(); button.click(); });
+    await page.waitForTimeout(100);
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].request().method(), 'DELETE');
+    await page.keyboard.press('Escape'); assert(await page.getByRole('dialog').isVisible());
+    await deletes[0].fulfill({ contentType: 'application/json', body: JSON.stringify({ id: entry.id, success: true }) });
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  });
+  await run('workspace-knowledge-counts-and-mobile-themes', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/knowledge', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: F.MOCK_KNOWLEDGE, total: 510, limit: 500, hasMore: true }) }));
+    await page.setViewportSize({ width: 390, height: 640 });
+    await page.goto(base + '/?tab=knowledge');
+    await page.getByText(/已显示 3 条，匹配 510 条/).waitFor();
+    await page.getByText(/还有更早的匹配资料未显示/).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.screenshot({ path: path.join(output, 'workspace-knowledge-mobile-day.png'), fullPage: true });
+    await page.getByTestId('theme-toggle').click();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('header')).backgroundColor === 'rgb(11, 17, 30)');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-testid="knowledge-container"] [class*="md:hidden"] > div')).backgroundColor === 'rgb(11, 17, 30)');
+    await page.screenshot({ path: path.join(output, 'workspace-knowledge-mobile-night.png'), fullPage: true });
+  });
+  for (const outcome of ['success', 'error']) await run(`workspace-conversation-late-refresh-${outcome}`, async page => {
+    await liveApi(page); const [a, b] = F.MOCK_CONVERSATIONS; let aReads = 0, held;
+    let ready; const heldReady = new Promise(resolve => { ready = resolve; });
+    const payload = conversation => ({ conversation, messages: [{ id: 'qa-' + conversation.id, conversationId: conversation.id, senderId: 'qa', senderName: 'QA', isBot: false, content: 'BODY_' + conversation.id, timestamp: new Date().toISOString() }] });
+    await page.route('**/admin/api/v1/conversations/*', route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop();
+      if (id === a.id && ++aReads === 2) { held = route; ready(); return; }
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(payload(id === a.id ? a : b)) });
+    });
+    await page.goto(base + '/?tab=conversations');
+    await page.getByText('BODY_' + a.id, { exact: true }).waitFor();
+    await page.getByRole('button', { name: '刷新会话', exact: true }).click();
+    await heldReady;
+    await page.getByText(b.title, { exact: true }).click();
+    await page.getByText('BODY_' + b.id, { exact: true }).waitFor();
+    await held.fulfill(outcome === 'success'
+      ? { contentType: 'application/json', body: JSON.stringify(payload(a)) }
+      : { status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'STALE', message: 'OLD_CHAT_REFRESH_FAILED' } }) });
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByText('BODY_' + b.id, { exact: true }).count(), 1);
+    assert.equal(await page.getByText('BODY_' + a.id, { exact: true }).count(), 0);
+    assert.equal(await page.getByText(/OLD_CHAT_REFRESH_FAILED/).count(), 0);
+  });
+  await run('workspace-conversation-refresh-failure-keeps-known-data', async page => {
+    await liveApi(page); const conversation = F.MOCK_CONVERSATIONS[0]; let fail = false, empty = false;
+    await page.route('**/admin/api/v1/conversations', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: empty ? [] : F.MOCK_CONVERSATIONS }) }));
+    await page.route('**/admin/api/v1/conversations/*', route => fail
+      ? route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEMPORARY', message: 'DETAIL_REFRESH_FAILED' } }) })
+      : route.fulfill({ contentType: 'application/json', body: JSON.stringify({ conversation, messages: [{ id: 'known-data', conversationId: conversation.id, senderId: 'qa', senderName: 'QA', isBot: false, content: 'KNOWN_CHAT_BODY', timestamp: new Date().toISOString() }] }) }));
+    await page.goto(base + '/?tab=conversations');
+    await page.getByText('KNOWN_CHAT_BODY', { exact: true }).waitFor(); fail = true;
+    await page.getByRole('button', { name: '刷新会话', exact: true }).click();
+    await page.getByText(/会话详情刷新失败，当前显示上次读取结果/).waitFor();
+    assert.equal(await page.getByText('KNOWN_CHAT_BODY', { exact: true }).count(), 1);
+    fail = false;
+    await page.getByRole('button', { name: '重试会话详情', exact: true }).click();
+    await page.getByText(/会话详情刷新失败/).waitFor({ state: 'hidden' });
+    empty = true;
+    await page.getByRole('button', { name: '刷新会话', exact: true }).click();
+    await page.getByText('请选择左侧会话', { exact: true }).waitFor();
+    assert.equal(await page.getByText('KNOWN_CHAT_BODY', { exact: true }).count(), 0);
+  });
+  for (const olderOutcome of ['success', 'error']) await run(`workspace-knowledge-stale-${olderOutcome}`, async page => {
+    await liveApi(page); let olderRoute;
+    let captured; const capturedRequest = new Promise(resolve => { captured = resolve; });
+    const latest = { ...F.MOCK_KNOWLEDGE[0], id: 'latest-note', title: 'LATEST_NOTE', tags: [] };
+    await page.route('**/admin/api/v1/knowledge?**', route => {
+      if (new URL(route.request().url()).searchParams.get('query') === 'older') { olderRoute = route; captured(); return; }
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: [latest], total: 1, limit: 500, hasMore: false }) });
+    });
+    await page.goto(base + '/?tab=knowledge');
+    const olderRequest = page.waitForRequest(req => req.url().includes('/knowledge?query=older'));
+    await page.getByLabel('搜索知识库', { exact: true }).fill('older');
+    await olderRequest;
+    await capturedRequest;
+    assert(olderRoute, 'old request captured');
+    await page.getByLabel('搜索知识库', { exact: true }).fill('latest');
+    await page.locator('table tbody tr').filter({ hasText: 'LATEST_NOTE' }).waitFor();
+    await olderRoute.fulfill(olderOutcome === 'error'
+      ? { status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'STALE', message: 'OLD_QUERY_FAILURE' } }) }
+      : { contentType: 'application/json', body: JSON.stringify({ items: [{ ...latest, id: 'old-note', title: 'OLD_NOTE' }] }) });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('table tbody tr').filter({ hasText: 'LATEST_NOTE' }).count(), 1, 'late results must not replace latest filter');
+    assert.equal(await page.getByText('OLD_QUERY_FAILURE', { exact: true }).count(), 0);
+  });
+  await run('workspace-knowledge-filter-prunes-export-selection', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/knowledge?**', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: [F.MOCK_KNOWLEDGE[1]], total: 1, limit: 500, hasMore: false }) }));
+    await page.goto(base + '/?tab=knowledge');
+    await page.locator('table').getByLabel(`选择条目 ${F.MOCK_KNOWLEDGE[0].title}`, { exact: true }).check();
+    await page.getByRole('button', { name: '导出所选 (1)', exact: true }).waitFor();
+    await page.getByLabel('搜索知识库', { exact: true }).fill('new-filter');
+    await page.locator('table tbody tr').filter({ hasText: F.MOCK_KNOWLEDGE[1].title }).waitFor();
+    assert.equal(await page.getByRole('button', { name: /导出所选/ }).count(), 0, 'hidden records cannot produce an empty export');
+    await page.locator('table').getByLabel('全选所有条目', { exact: true }).check();
+    const downloaded = page.waitForEvent('download');
+    await page.getByRole('button', { name: '导出所选 (1)', exact: true }).click();
+    const download = await downloaded;
+    assert.deepEqual(JSON.parse(fs.readFileSync(await download.path(), 'utf8')).map(note => note.id), [F.MOCK_KNOWLEDGE[1].id]);
+  });
+  await run('workspace-knowledge-double-submit-is-single-write', async page => {
+    await liveApi(page); const requests = [];
+    await page.route('**/admin/api/v1/knowledge', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      requests.push(route);
+    });
+    await page.goto(base + '/?tab=knowledge');
+    await page.getByRole('button', { name: '新增资料条目', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('#knowledge-title').fill('Single write');
+    await dialog.locator('#knowledge-content').fill('Local simulated fixture');
+    await dialog.getByRole('button', { name: '保存资料版本', exact: true }).evaluate(button => { button.click(); button.click(); });
+    await page.waitForTimeout(150);
+    assert.equal(requests.length, 1, 'double click must produce one write');
+    await page.keyboard.press('Escape');
+    assert(await dialog.isVisible(), 'in-flight write keeps its own dialog');
+    await requests[0].fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_KNOWLEDGE[0], title: 'Single write' }) });
+    await dialog.waitFor({ state: 'hidden' });
+  });
+  await run('workspace-conversation-switch-failure-does-not-show-other-chat', async page => {
+    await liveApi(page); const [a, b] = F.MOCK_CONVERSATIONS; let fail = true;
+    await page.route('**/admin/api/v1/conversations/*', route => {
+      const id = new URL(route.request().url()).pathname.split('/').pop();
+      if (id === b.id && fail) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEMPORARY', message: 'CHAT_B_UNAVAILABLE' } }) });
+      const conversation = id === a.id ? a : b;
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ conversation, messages: [{ id: 'test-message-' + id, conversationId: id, senderId: 'synthetic', senderName: 'QA', isBot: false, content: id === a.id ? 'CHAT_A_PRIVATE_BODY' : 'CHAT_B_BODY', timestamp: new Date().toISOString() }] }) });
+    });
+    await page.goto(base + '/?tab=conversations');
+    await page.getByText('CHAT_A_PRIVATE_BODY', { exact: true }).waitFor();
+    await page.getByText(b.title, { exact: true }).click();
+    await page.getByText('CHAT_B_UNAVAILABLE', { exact: true }).first().waitFor();
+    assert.equal(await page.getByText('CHAT_A_PRIVATE_BODY', { exact: true }).count(), 0, 'failed selection must not display previous chat');
+    fail = false;
+    await page.getByRole('button', { name: '重试会话详情', exact: true }).click();
+    await page.getByText('CHAT_B_BODY', { exact: true }).waitFor();
+  });
+  await run('workspace-conversation-refreshes-new-messages', async page => {
+    await liveApi(page); let reads = 0; const conversation = F.MOCK_CONVERSATIONS[0];
+    await page.route('**/admin/api/v1/conversations/*', route => {
+      reads++;
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ conversation, messages: [{ id: 'synthetic-message', conversationId: conversation.id, senderId: 'qa', senderName: 'QA', isBot: false, content: reads === 1 ? 'ORIGINAL_BODY' : 'NEW_MESSAGE_BODY', timestamp: new Date().toISOString() }] }) });
+    });
+    await page.goto(base + '/?tab=conversations');
+    await page.getByText('ORIGINAL_BODY', { exact: true }).waitFor();
+    await page.getByText('NEW_MESSAGE_BODY', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(await page.getByText('ORIGINAL_BODY', { exact: true }).count(), 0);
+  });
   await run('profile-save-dismiss-only-clears-local-record', async page => {
     const state = await liveApi(page); let writes = 0;
     await page.route('**/admin/api/v1/profiles/*', route => {

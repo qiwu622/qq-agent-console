@@ -16,7 +16,7 @@ import {
   ProviderDiscoverPayload,
   ProviderDiscoverResult,
 } from '../types/model';
-import { KnowledgeEntry } from '../types/knowledge';
+import { KnowledgeEntry, KnowledgeList } from '../types/knowledge';
 import { SystemInfo, SystemDiagnosticEvent, AuditLog, QQLoginState } from '../types/system';
 import {
   MOCK_BOOTSTRAP,
@@ -91,7 +91,7 @@ export interface Transport {
     draft: Partial<ModelProfile>
   ): Promise<{ compatible: boolean; warnings: string[]; fieldErrors: Record<string, string> }>;
   getBehaviorPolicy(): Promise<BehaviorPolicy>;
-  getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeEntry[]>;
+  getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeList>;
   createKnowledge(entry: Omit<KnowledgeEntry, 'id' | 'version' | 'updatedAt'>): Promise<KnowledgeEntry>;
   updateKnowledge(
     id: string,
@@ -638,13 +638,13 @@ export class MockTransport implements Transport {
     return MOCK_BEHAVIOR_POLICY;
   }
 
-  async getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeEntry[]> {
+  async getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeList> {
     let result = [...this.knowledge];
     if (query) {
       const q = query.toLowerCase();
       result = result.filter(
         (k) =>
-          k.title.toLowerCase().includes(q) ||
+          k.id.toLowerCase().includes(q) || k.title.toLowerCase().includes(q) ||
           k.content.toLowerCase().includes(q) ||
           k.tags.some((t) => t.toLowerCase().includes(q))
       );
@@ -655,7 +655,7 @@ export class MockTransport implements Transport {
     if (kind && kind !== 'all') {
       result = result.filter((k) => k.kind === kind);
     }
-    return result;
+    return { items: result.slice(0, 500), total: result.length, limit: 500, hasMore: result.length > 500 };
   }
 
   async createKnowledge(
@@ -1023,14 +1023,14 @@ export class HttpTransport implements Transport {
     return this.request<BehaviorPolicy>('/behavior/policy');
   }
 
-  async getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeEntry[]> {
+  async getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeList> {
     const params = new URLSearchParams();
     if (query) params.set('query', query);
     if (scope) params.set('scope', scope);
     if (kind) params.set('kind', kind);
     const queryStr = params.toString() ? `?${params.toString()}` : '';
-    const res = await this.request<{ items: KnowledgeEntry[] }>(`/knowledge${queryStr}`);
-    return res.items || [];
+    const res = await this.request<KnowledgeList>(`/knowledge${queryStr}`);
+    return { items: res.items || [], total: res.total, limit: res.limit || 500, hasMore: res.hasMore === true };
   }
 
   async createKnowledge(

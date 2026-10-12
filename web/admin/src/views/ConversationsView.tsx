@@ -10,10 +10,12 @@ import {
   ExternalLink,
   Loader2,
   Info,
+  RefreshCw,
 } from 'lucide-react';
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
+import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
 export const ConversationsView: React.FC = () => {
   const { transport, openTaskDetail, addToast, mode, bootstrap } = useApp();
@@ -28,6 +30,11 @@ export const ConversationsView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [msgLoading, setMsgLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [listRefreshError, setListRefreshError] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const listRequestRef = useRef(0);
+  const refreshBusyRef = useRef(false);
 
   // Draft message state isolated per conversation (Review 2 Item 10)
   const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
@@ -47,54 +54,68 @@ export const ConversationsView: React.FC = () => {
   const canMutate = bootstrap?.capabilities.canMutateTasks ?? false;
 
   const currentDraft = activeConvId ? draftsByConv[activeConvId] || '' : '';
+  const selectConversation = useCallback((id: string | null) => {
+    if (activeConvIdRef.current === id) return;
+    activeConvIdRef.current = id;
+    detailReqSeqRef.current++;
+    setActiveConvId(id);
+    setActiveConversation(null);
+    setMessages([]);
+    setDetailError(null);
+    setMsgLoading(!!id);
+    setStopWatchOpStatus(null);
+    setStoppingWatch(false);
+  }, []);
   const setDraft = (val: string) => {
     if (activeConvId) {
       setDraftsByConv((prev) => ({ ...prev, [activeConvId]: val }));
     }
   };
 
-  const loadConversations = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadConversations = useCallback(async (background = false) => {
+    const request = ++listRequestRef.current;
+    if (!background) { setLoading(true); setError(null); }
     try {
       const list = await transport.getConversations();
+      if (request !== listRequestRef.current) return;
       setConversations(list);
-      if (list.length > 0 && !activeConvIdRef.current) {
-        setActiveConvId(list[0].id);
-      }
+      setError(null);
+      setListRefreshError(false);
+      if (!list.some(item => item.id === activeConvIdRef.current)) selectConversation(list[0]?.id || null);
     } catch (err: any) {
-      setError(err.message || '加载会话列表失败');
+      if (request !== listRequestRef.current) return;
+      if (background) setListRefreshError(true);
+      else setError(err.message || '加载会话列表失败');
     } finally {
-      setLoading(false);
+      if (request === listRequestRef.current) setLoading(false);
     }
-  }, [transport]);
+  }, [transport, selectConversation]);
 
   useEffect(() => {
     loadConversations();
   }, [loadConversations]);
 
   const loadConversationDetail = useCallback(
-    async (id: string) => {
+    async (id: string, background = false) => {
       const seq = ++detailReqSeqRef.current;
-      setMsgLoading(true);
+      if (!background) { setMsgLoading(true); setDetailError(null); }
       try {
         const { conversation, messages } = await transport.getConversation(id);
-        if (detailReqSeqRef.current !== seq) return; // drop stale response!
+        if (detailReqSeqRef.current !== seq || activeConvIdRef.current !== id) return;
+        if (conversation.id !== id) throw new Error('返回的会话不匹配，请重新读取');
         setActiveConversation(conversation);
         setMessages(messages);
+        setDetailError(null);
       } catch (err: any) {
-        if (detailReqSeqRef.current !== seq) return;
-        addToast({
-          type: 'error',
-          message: err.message || '获取会话详情失败',
-        });
+        if (detailReqSeqRef.current !== seq || activeConvIdRef.current !== id) return;
+        setDetailError(err.message || '获取会话详情失败');
       } finally {
         if (detailReqSeqRef.current === seq) {
           setMsgLoading(false);
         }
       }
     },
-    [transport, addToast]
+    [transport]
   );
 
   useEffect(() => {
@@ -102,6 +123,21 @@ export const ConversationsView: React.FC = () => {
       loadConversationDetail(activeConvId);
     }
   }, [activeConvId, loadConversationDetail]);
+
+  const refreshConversations = async () => {
+    if (refreshBusyRef.current) return;
+    refreshBusyRef.current = true;
+    setRefreshing(true);
+    const id = activeConvIdRef.current;
+    try { await Promise.all([loadConversations(true), id ? loadConversationDetail(id, true) : Promise.resolve()]); }
+    finally { refreshBusyRef.current = false; setRefreshing(false); }
+  };
+  useVisiblePolling(refreshConversations, mode === 'live' && !loading);
+  useEffect(() => () => {
+    listRequestRef.current++;
+    detailReqSeqRef.current++;
+    activeConvIdRef.current = null;
+  }, []);
 
   const handleStopWatch = async () => {
     if (!activeConversation || !canMutate || stoppingWatch || mode === 'live') return;
@@ -134,7 +170,7 @@ export const ConversationsView: React.FC = () => {
   };
 
   const handleExplicitSend = () => {
-    if (!currentDraft.trim() || !activeConversation) return;
+    if (!currentDraft.trim() || !activeConversation || activeConversation.id !== activeConvIdRef.current || sendingDraft) return;
 
     if (mode === 'live') {
       addToast({
@@ -199,12 +235,16 @@ export const ConversationsView: React.FC = () => {
   return (
     <div className="space-y-4 pb-12" data-testid="conversations-container">
       {/* Header */}
-      <div className="border-b border-console-800 pb-4">
+      <div className="border-b border-console-800 pb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
         <h2 className="text-xl font-semibold text-console-100 tracking-tight">会话</h2>
         <p className="text-xs text-console-400 mt-0.5">
           审查群聊与私聊会话隔离、追问观察窗口、被动通知状态及任务路由关系
         </p>
+        </div>
+        <Button size="sm" loading={refreshing} disabled={loading || msgLoading} onClick={refreshConversations}><RefreshCw className="w-3.5 h-3.5" />刷新会话</Button>
       </div>
+      {listRefreshError && <p role="status" className="text-xs text-amber-400">会话列表刷新失败，当前显示上次读取结果；连接恢复后会继续更新。</p>}
 
       {loading ? (
         <div className="p-12 text-center">
@@ -217,7 +257,7 @@ export const ConversationsView: React.FC = () => {
           title="加载会话失败"
           description={error}
           actionLabel="重试"
-          onAction={loadConversations}
+          onAction={() => loadConversations()}
         />
       ) : (
         /* Responsive Grid: natural height on mobile, full height on desktop (Review 3 Item 3) */
@@ -267,10 +307,12 @@ export const ConversationsView: React.FC = () => {
               {filteredConversations.map((conv) => {
                 const isSelected = activeConvId === conv.id;
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={conv.id}
-                    onClick={() => setActiveConvId(conv.id)}
-                    className={`p-3 cursor-pointer transition-colors space-y-1 ${
+                    aria-pressed={isSelected}
+                    onClick={() => selectConversation(conv.id)}
+                    className={`w-full text-left p-3 cursor-pointer transition-colors space-y-1 focus-visible:outline focus-visible:outline-accent ${
                       isSelected
                         ? 'bg-console-850 border-l-2 border-accent text-content-strong'
                         : 'hover:bg-console-850/50 text-console-300'
@@ -299,14 +341,14 @@ export const ConversationsView: React.FC = () => {
 
                     <div className="flex items-center justify-between text-[10px]">
                       <span className="text-console-500 font-mono">ID: {conv.targetId}</span>
-                      {conv.supplementWatch?.active && (
+                      {conv.supplementWatch?.active && (!conv.supplementWatch.expiresAt || new Date(conv.supplementWatch.expiresAt).getTime() > now) && (
                         <span className="text-amber-400 flex items-center gap-1 font-mono">
                           <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
                           观察中 ({conv.supplementWatch.messageCount}/{conv.supplementWatch.maxMessages})
                         </span>
                       )}
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -314,7 +356,7 @@ export const ConversationsView: React.FC = () => {
 
           {/* Chat Window & Detail (8 Cols, min-h-[60dvh] on mobile per Review 3 Item 3) */}
           <div className="md:col-span-8 lg:col-span-8 flex flex-col rounded-lg border border-console-800 bg-console-900 overflow-hidden min-h-[60dvh] md:min-h-0 md:h-full">
-            {activeConversation ? (
+            {activeConversation?.id === activeConvId && activeConversation ? (
               <>
                 {/* Conversation Header & Supplement Watch Bar */}
                 <div className="p-3.5 border-b border-console-800 bg-console-950 flex flex-col gap-2 shrink-0">
@@ -389,10 +431,15 @@ export const ConversationsView: React.FC = () => {
                   ) : (
                     <div className="text-[11px] text-console-500 flex items-center gap-1.5">
                       <Info className="w-3.5 h-3.5 text-console-400" />
-                      追问观察窗口未激活（新任务派发或回复后将自动开启 5 分钟/12 条消息观察期）
+                      当前没有有效的追问观察窗口
                     </div>
                   )}
                 </div>
+
+                {detailError && <div role="status" className="p-3 text-xs text-amber-400 border-b border-console-800 space-y-2">
+                  <p>会话详情刷新失败，当前显示上次读取结果：{detailError}</p>
+                  <Button size="sm" disabled={msgLoading || refreshing} onClick={() => loadConversationDetail(activeConversation.id, true)}>重试会话详情</Button>
+                </div>}
 
                 {/* Messages Body (Usable height on mobile) */}
                 <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-console-950/40 min-h-[280px]">
@@ -510,6 +557,10 @@ export const ConversationsView: React.FC = () => {
                   </div>
                 </div>
               </>
+            ) : msgLoading ? (
+              <div className="p-12 text-center text-xs text-console-400"><Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-accent" />加载会话历史中...</div>
+            ) : detailError ? (
+              <EmptyState isError title="无法加载会话详情" description={detailError} actionLabel="重试会话详情" onAction={() => { if (activeConvId) void loadConversationDetail(activeConvId); }} />
             ) : (
               <div className="p-12 text-center text-xs text-console-400">
                 请选择左侧会话

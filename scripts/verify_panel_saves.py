@@ -12,7 +12,7 @@ from pathlib import Path
 root = Path(os.environ.get('PANEL_TEST_ROOT', Path(__file__).resolve().parents[1])).resolve()
 sys.path[:0] = [str(root), str(root/'tests')]
 suite = unittest.TestSuite()
-for name in ('test_admin_panel', 'test_model_switching', 'test_task_timing_projection', 'test_provider_save_recovery', 'test_model_validation_recovery', 'test_profile_publication', 'test_profile_save_recovery'):
+for name in ('test_admin_panel', 'test_model_switching', 'test_task_timing_projection', 'test_provider_save_recovery', 'test_model_validation_recovery', 'test_profile_publication', 'test_profile_save_recovery', 'test_knowledge_search'):
     module = importlib.import_module(name)
     for value in vars(module).values():
         if isinstance(value, type) and issubclass(value, unittest.TestCase) and value.__module__ == name:

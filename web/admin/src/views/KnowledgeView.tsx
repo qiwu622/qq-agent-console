@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { KnowledgeEntry, KnowledgeKind, KnowledgeScope, KnowledgeSource } from '../types/knowledge';
 import {
@@ -9,6 +9,7 @@ import {
   Download,
   AlertTriangle,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
@@ -16,12 +17,16 @@ import { Modal } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
 
 export const KnowledgeView: React.FC = () => {
-  const { transport, addToast, bootstrap } = useApp();
+  const { transport, addToast, bootstrap, mode } = useApp();
   const canManageKnowledge = bootstrap?.capabilities.canManageKnowledge ?? false;
 
   const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [pageInfo, setPageInfo] = useState<{ total?: number; hasMore: boolean }>({ hasMore: false });
+  const requestRef = useRef(0);
+  const mutationRef = useRef(false);
+  const [mutation, setMutation] = useState<'save' | 'delete' | null>(null);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -61,6 +66,7 @@ export const KnowledgeView: React.FC = () => {
   const [deleteConfirmationText, setDeleteConfirmationText] = useState('');
 
   const loadKnowledge = useCallback(async () => {
+    const request = ++requestRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -69,19 +75,27 @@ export const KnowledgeView: React.FC = () => {
         scopeFilter === 'all' ? undefined : scopeFilter,
         kindFilter === 'all' ? undefined : kindFilter
       );
-      setEntries(list);
+      if (request !== requestRef.current) return;
+      setEntries(list.items);
+      setPageInfo({ total: list.total, hasMore: list.hasMore });
+      setSelectedIds(previous => previous.filter(id => list.items.some(item => item.id === id)));
     } catch (err: any) {
-      setError(err.message || '加载记忆与资料库失败');
+      if (request === requestRef.current) setError(err.message || '加载记忆与资料库失败');
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) setLoading(false);
     }
   }, [transport, searchQuery, scopeFilter, kindFilter]);
 
   useEffect(() => {
-    loadKnowledge();
+    setLoading(true);
+    const timer = setTimeout(() => { void loadKnowledge(); }, 250);
+    return () => { clearTimeout(timer); requestRef.current++; };
   }, [loadKnowledge]);
+  const reloadRef = useRef(loadKnowledge);
+  reloadRef.current = loadKnowledge;
 
   const openCreateModal = () => {
+    if (mutationRef.current) return;
     setEditingEntry(null);
     setConflictError(null);
     setConflictSimulate(false);
@@ -98,6 +112,7 @@ export const KnowledgeView: React.FC = () => {
   };
 
   const openEditModal = (entry: KnowledgeEntry) => {
+    if (mutationRef.current) return;
     setEditingEntry(entry);
     setConflictError(null);
     setConflictSimulate(false);
@@ -114,6 +129,7 @@ export const KnowledgeView: React.FC = () => {
   };
 
   const handleSaveEntry = async () => {
+    if (mutationRef.current) return;
     if (!canManageKnowledge) {
       addToast({ type: 'error', message: '当前权限不足或未连接后端，无法修改知识资料' });
       return;
@@ -128,6 +144,8 @@ export const KnowledgeView: React.FC = () => {
       .map((t) => t.trim())
       .filter(Boolean);
 
+    mutationRef.current = true;
+    setMutation('save');
     try {
       if (editingEntry) {
         // If conflict simulator is checked, deliberately submit expectedVersion - 1
@@ -150,7 +168,7 @@ export const KnowledgeView: React.FC = () => {
           message: `知识条目已保存并升级为新版本 (v${editingEntry.version + 1})`,
         });
         setShowEditModal(false);
-        await loadKnowledge();
+        await reloadRef.current();
       } else {
         await transport.createKnowledge({
           title: entryForm.title,
@@ -164,7 +182,7 @@ export const KnowledgeView: React.FC = () => {
 
         addToast({ type: 'success', message: '新记忆资料条目已登记入库' });
         setShowEditModal(false);
-        await loadKnowledge();
+        await reloadRef.current();
       }
     } catch (err: any) {
       if (err.code === 'VERSION_CONFLICT') {
@@ -174,16 +192,21 @@ export const KnowledgeView: React.FC = () => {
         type: 'error',
         message: err.message || '保存知识资料失败',
       });
+    } finally {
+      mutationRef.current = false;
+      setMutation(null);
     }
   };
 
   const handleDeleteEntry = async () => {
-    if (!deletingEntry) return;
+    if (!deletingEntry || mutationRef.current || deleteConfirmationText !== deletingEntry.id) return;
     if (!canManageKnowledge) {
       addToast({ type: 'error', message: '无删除知识条目权限' });
       return;
     }
 
+    mutationRef.current = true;
+    setMutation('delete');
     try {
       await transport.deleteKnowledge(deletingEntry.id, deletingEntry.version);
       addToast({
@@ -192,18 +215,22 @@ export const KnowledgeView: React.FC = () => {
       });
       setDeletingEntry(null);
       setDeleteConfirmationText('');
-      await loadKnowledge();
+      await reloadRef.current();
     } catch (err: any) {
       addToast({
         type: 'error',
         message: err.message || '删除知识条目失败',
       });
+    } finally {
+      mutationRef.current = false;
+      setMutation(null);
     }
   };
 
   const handleExportSelected = () => {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || loading || error) return;
     const selectedEntries = entries.filter((e) => selectedIds.includes(e.id));
+    if (!selectedEntries.length) return;
     const jsonStr = JSON.stringify(selectedEntries, null, 2);
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -219,7 +246,7 @@ export const KnowledgeView: React.FC = () => {
   };
 
   const toggleSelectAll = () => {
-    if (selectedIds.length === entries.length) {
+    if (entries.every(entry => selectedIds.includes(entry.id))) {
       setSelectedIds([]);
     } else {
       setSelectedIds(entries.map((e) => e.id));
@@ -248,8 +275,11 @@ export const KnowledgeView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" disabled={loading || !!mutation} onClick={loadKnowledge}>
+            <RefreshCw className="w-3.5 h-3.5" />刷新资料
+          </Button>
           {selectedIds.length > 0 && (
-            <Button size="sm" variant="outline" onClick={handleExportSelected}>
+            <Button size="sm" variant="outline" disabled={loading || !!error} onClick={handleExportSelected}>
               <Download className="w-3.5 h-3.5 mr-1" />
               导出所选 ({selectedIds.length})
             </Button>
@@ -278,7 +308,7 @@ export const KnowledgeView: React.FC = () => {
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索资料标题、内容正文或标签..."
+            placeholder="搜索资料 ID、标题、内容或标签..."
             className="w-full bg-console-950 border border-console-700 rounded pl-8 pr-2.5 py-1.5 text-xs text-console-100 placeholder:text-console-500 focus:border-accent focus:outline-none"
           />
         </div>
@@ -316,6 +346,10 @@ export const KnowledgeView: React.FC = () => {
       </div>
 
       {/* Content Table / Cards */}
+      {!loading && !error && <div className="text-xs text-console-400 space-y-1" role="status">
+        <p>已显示 {entries.length} 条{pageInfo.total == null ? '' : `，匹配 ${pageInfo.total} 条`}；导出仅包含当前列表中勾选的条目。</p>
+        {pageInfo.hasMore && <p className="text-amber-400">还有更早的匹配资料未显示，请按 ID、关键词或范围缩小筛选。</p>}
+      </div>}
       {loading ? (
         <div className="p-12 text-center">
           <Loader2 className="w-6 h-6 animate-spin text-accent mx-auto mb-2" />
@@ -428,7 +462,7 @@ export const KnowledgeView: React.FC = () => {
                     <th className="px-4 py-3 w-10">
                       <input
                         type="checkbox"
-                        checked={selectedIds.length === entries.length}
+                        checked={entries.length > 0 && entries.every(entry => selectedIds.includes(entry.id))}
                         onChange={toggleSelectAll}
                         aria-label="全选所有条目"
                         className="rounded bg-console-900 border-console-700 text-accent focus:ring-accent"
@@ -546,21 +580,21 @@ export const KnowledgeView: React.FC = () => {
       {/* Edit & Create Modal with Version Conflict Simulation (Review 3 Item 2: Labels bound to inputs) */}
       <Modal
         isOpen={showEditModal}
-        onClose={() => setShowEditModal(false)}
+        onClose={() => { if (!mutationRef.current) setShowEditModal(false); }}
         title={editingEntry ? `编辑资料规范: ${editingEntry.title} (当前 v${editingEntry.version})` : '登记新记忆资料规范'}
         maxWidth="xl"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setShowEditModal(false)}>
+            <Button variant="ghost" disabled={!!mutation} onClick={() => setShowEditModal(false)}>
               取消
             </Button>
-            <Button variant="primary" onClick={handleSaveEntry}>
+            <Button variant="primary" loading={mutation === 'save'} disabled={!!mutation || !canManageKnowledge} onClick={handleSaveEntry}>
               保存资料版本
             </Button>
           </>
         }
       >
-        <div className="space-y-4 text-xs">
+        <fieldset disabled={!!mutation} className="space-y-4 text-xs min-w-0">
           {/* Conflict Error Banner (Mandatory 409 conflict display) */}
           {conflictError && (
             <div className="p-3 rounded bg-rose-950/50 border border-rose-800 text-rose-200 space-y-1">
@@ -615,6 +649,7 @@ export const KnowledgeView: React.FC = () => {
               <select
                 id="knowledge-scope"
                 value={entryForm.scope}
+                disabled={mode === 'live'}
                 onChange={(e) =>
                   setEntryForm({ ...entryForm, scope: e.target.value as KnowledgeScope })
                 }
@@ -624,6 +659,7 @@ export const KnowledgeView: React.FC = () => {
                 <option value="group_specific">群组专属 (group_specific)</option>
                 <option value="task_template">任务模板约束 (task_template)</option>
               </select>
+              {mode === 'live' && <p className="text-[10px] text-console-500 mt-1">{editingEntry ? '保留原资料所属范围。' : '新资料保存到面板资料库，不自动注入群聊。'}</p>}
             </div>
 
             <div>
@@ -634,6 +670,7 @@ export const KnowledgeView: React.FC = () => {
                 id="knowledge-owner"
                 type="text"
                 value={entryForm.owner}
+                readOnly={mode === 'live'}
                 onChange={(e) => setEntryForm({ ...entryForm, owner: e.target.value })}
                 className="w-full bg-console-950 border border-console-700 rounded px-2.5 py-1.5 text-console-100 focus:border-accent focus:outline-none"
               />
@@ -667,7 +704,7 @@ export const KnowledgeView: React.FC = () => {
           </div>
 
           {/* Test 409 Conflict Simulation Checkbox */}
-          {editingEntry && (
+          {editingEntry && mode === 'demo' && (
             <div className="p-2.5 rounded bg-console-950 border border-console-800 flex items-center justify-between">
               <label htmlFor="knowledge-conflict-simulate" className="cursor-pointer">
                 <span className="text-amber-400 font-medium block">仿真测试：故意模拟 409 版本冲突</span>
@@ -684,23 +721,24 @@ export const KnowledgeView: React.FC = () => {
               />
             </div>
           )}
-        </div>
+        </fieldset>
       </Modal>
 
       {/* Deliberate Deletion Modal with Confirm Step */}
       <Modal
         isOpen={!!deletingEntry}
-        onClose={() => setDeletingEntry(null)}
+        onClose={() => { if (!mutationRef.current) setDeletingEntry(null); }}
         title="谨慎删除知识条目确认"
         maxWidth="md"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setDeletingEntry(null)}>
+            <Button variant="ghost" disabled={!!mutation} onClick={() => setDeletingEntry(null)}>
               取消
             </Button>
             <Button
               variant="danger"
-              disabled={deleteConfirmationText !== deletingEntry?.id}
+              disabled={!!mutation || !canManageKnowledge || deleteConfirmationText !== deletingEntry?.id}
+              loading={mutation === 'delete'}
               onClick={handleDeleteEntry}
             >
               彻底执行删除
@@ -729,6 +767,7 @@ export const KnowledgeView: React.FC = () => {
             <input
               id="delete-confirm-input"
               type="text"
+              disabled={!!mutation}
               value={deleteConfirmationText}
               onChange={(e) => setDeleteConfirmationText(e.target.value)}
               placeholder={`在此输入 ${deletingEntry.id}`}
