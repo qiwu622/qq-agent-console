@@ -82,23 +82,46 @@ export const ModelsView: React.FC = () => {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const historyRequestRef = useRef(0);
   const mountedRef = useRef(true);
+  const validationAdmissionRef = useRef<{ selection: string; requestId: string } | null>(null);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const runInterfaceValidation = async (draft: Partial<ModelProfile>) => {
     setValidatingInterface(true);
     setInterfaceValidation(null);
+    const selection = JSON.stringify([mode, draft.providerId, draft.modelId, draft.harnessId, draft.reasoningEffort, draft.enableReasoning]);
+    const previous = validationAdmissionRef.current?.selection === selection ? validationAdmissionRef.current : null;
+    const admission = previous || { selection, requestId: crypto.randomUUID() };
+    validationAdmissionRef.current = admission;
+    const unknown = () => ({ code: 'VALIDATION_OUTCOME_UNKNOWN', message: '验证提交结果尚未确认，配置未保存。恢复连接后再次验证会先核对原请求。' });
     try {
-      let result = await transport.startModelValidation(draft, crypto.randomUUID());
+      let result: ModelValidation | null = null;
+      if (previous) {
+        try { result = await transport.getModelValidationByRequest(admission.requestId); }
+        catch (err: any) { if (err.code !== 'VALIDATION_UNKNOWN') throw unknown(); }
+      }
+      if (!result) {
+        try { result = await transport.startModelValidation(draft, admission.requestId); }
+        catch (err: any) {
+          if (err.status >= 400 && err.status < 500 && err.status !== 408) {
+            validationAdmissionRef.current = null;
+            throw err;
+          }
+          try { result = await transport.getModelValidationByRequest(admission.requestId); }
+          catch { throw unknown(); }
+        }
+      }
       for (let poll = 0; poll < 200; poll++) {
         if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
         setInterfaceValidation(result);
         if (!['queued', 'running'].includes(result.status)) break;
         await new Promise(resolve => setTimeout(resolve, 1500));
         if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
-        result = await transport.getModelValidation(result.id);
+        try { result = await transport.getModelValidation(result.id); }
+        catch { throw { code: 'VALIDATION_READ_UNKNOWN', message: '验证结果暂时无法读取，配置未保存。再次验证会继续核对原记录。' }; }
       }
       if (!mountedRef.current) throw new Error('页面已切换；配置未保存');
       setInterfaceValidation(result);
+      if (!['queued', 'running'].includes(result.status)) validationAdmissionRef.current = null;
       if (result.status !== 'passed') throw new Error(['queued', 'running'].includes(result.status) ? '接口验证仍在进行，配置尚未保存；请稍后核对验证结果。' : result.status === 'stale' ? '服务商配置在验证期间变更，请重新验证；策略尚未保存。' : '文字或工具调用验证未通过，配置尚未保存。');
       return result;
     } finally {

@@ -72,6 +72,96 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-validation-draft-change-does-not-reuse-old-admission', async page => {
+    const state = await liveApi(page); const requests = [];
+    await page.route('**/admin/api/v1/model-validations', route => {
+      requests.push(route.request().postDataJSON());
+      if (requests.length === 1) return route.abort('connectionfailed');
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: 'new-draft-validation', status: 'passed', level: 'provider_endpoint', executorStatus: 'not_verified', checks: [] }) });
+    });
+    await page.route('**/admin/api/v1/model-validations/by-request/*', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'VALIDATION_UNKNOWN', message: 'unknown' } }) }));
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await page.getByText(/验证提交结果尚未确认/).waitFor();
+    await dialog.locator('#profile-model-input').fill('different-model-after-disconnect');
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(requests.length, 2); assert.notEqual(requests[0].requestId, requests[1].requestId);
+    assert.equal(requests[1].modelId, 'different-model-after-disconnect');
+    assert.equal(state.calls.find(c => c.path.startsWith('/profiles/') && c.method === 'PUT').body.modelId, requests[1].modelId);
+  });
+  await run('fourhour-validation-poll-disconnect-resumes-original-record', async page => {
+    const state = await liveApi(page);
+    let starts = 0, lookup = 0, requestId;
+    const result = { id: 'validation-with-disconnected-poll', status: 'running', level: 'provider_endpoint', executorStatus: 'not_verified', checks: [] };
+    await page.route('**/admin/api/v1/model-validations', route => {
+      starts++; requestId = route.request().postDataJSON().requestId;
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(result) });
+    });
+    await page.route('**/admin/api/v1/model-validations/validation-with-disconnected-poll', route => route.abort('connectionfailed'));
+    await page.route('**/admin/api/v1/model-validations/by-request/*', route => {
+      lookup++; assert.equal(new URL(route.request().url()).pathname.split('/').at(-1), requestId);
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...result, status: 'passed' }) });
+    });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await page.getByText(/验证结果暂时无法读取/).waitFor();
+    assert.equal(state.calls.filter(c => c.path.startsWith('/profiles/') && c.method === 'PUT').length, 0);
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(starts, 1); assert.equal(lookup, 1);
+    assert.equal(state.calls.filter(c => c.path.startsWith('/profiles/') && c.method === 'PUT').length, 1);
+  });
+  await run('fourhour-validation-terminal-failure-allows-fresh-probe', async page => {
+    const state = await liveApi(page);
+    const ids = [];
+    await page.route('**/admin/api/v1/model-validations', route => {
+      ids.push(route.request().postDataJSON().requestId);
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ id: ids.at(-1), status: ids.length === 1 ? 'failed' : 'passed', level: 'provider_endpoint', executorStatus: 'not_verified', checks: [] }) });
+    });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await page.getByText('文字或工具调用验证未通过，配置尚未保存。', { exact: true }).waitFor();
+    assert.equal(state.calls.filter(c => c.path.startsWith('/profiles/') && c.method === 'PUT').length, 0);
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(ids.length, 2); assert.notEqual(ids[0], ids[1]);
+  });
+  for (const received of [true, false]) await run(`fourhour-validation-lost-response-${received ? 'admitted' : 'not-received'}`, async page => {
+    const state = await liveApi(page);
+    const submissions = []; let validation, readCount = 0;
+    await page.route('**/admin/api/v1/model-validations', async route => {
+      const body = route.request().postDataJSON(); submissions.push(body);
+      if (received || submissions.length > 1) validation = { id: 'durable-validation', requestId: body.requestId, status: 'passed', level: 'provider_endpoint', executorStatus: 'not_verified', checks: [] };
+      if (submissions.length === 1) return route.abort('connectionfailed');
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(validation) });
+    });
+    await page.route('**/admin/api/v1/model-validations/by-request/*', async route => {
+      readCount++;
+      assert.equal(new URL(route.request().url()).pathname.split('/').at(-1), submissions[0].requestId);
+      return route.fulfill({ status: validation ? 200 : 404, contentType: 'application/json', body: JSON.stringify(validation || { error: { code: 'VALIDATION_UNKNOWN', message: '尚未查到验证凭据' } }) });
+    });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    if (!received) {
+      await page.getByText(/验证提交结果尚未确认/).waitFor();
+      assert.equal(state.calls.filter(c => c.path.startsWith('/profiles/') && c.method === 'PUT').length, 0);
+      await dialog.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    }
+    await dialog.waitFor({ state: 'hidden' });
+    assert(readCount >= 1, 'check admission receipt before retrying');
+    assert.equal(submissions.length, received ? 1 : 2);
+    assert(submissions.every(s => s.requestId === submissions[0].requestId), 'retry must retain the original admission ID');
+    assert.equal(state.calls.filter(c => c.path.startsWith('/profiles/') && c.method === 'PUT').length, 1);
+  });
   await run('fourhour-provider-save-retry-keeps-original-draft-and-id', async page => {
     const state = await liveApi(page);
     let applied, requests = [];

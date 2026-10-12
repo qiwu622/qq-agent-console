@@ -328,6 +328,15 @@ class Panel:
                 warnings.append('图片验证未通过，不能将此组合视为支持看图')
         return dict(compatible=not errors, warnings=warnings, fieldErrors=errors, validation=validation)
 
+    async def model_validation_request(self, request):
+        request_id = field(dict(requestId=request.match_info['id']), 'requestId', 160)
+        matches = [v for v in self.state.list('model_validation') if v.get('requestId') == request_id]
+        if not matches:
+            raise ApiFailure(404, 'VALIDATION_UNKNOWN', '尚未查到验证提交凭据；不能据此断定原验证未开始')
+        if len(matches) != 1:
+            raise ApiFailure(409, 'VALIDATION_AMBIGUOUS', '验证编号对应多条记录，需要核对，未自动重试')
+        return web.json_response(matches[0])
+
     async def model_validations(self, request):
         if request.method=='GET':
             return web.json_response(self.state.get('model_validation',request.match_info['id']))
@@ -592,6 +601,7 @@ def create_app(config):
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]
+    routes += [('GET','/model-validations/by-request/{id}',panel.model_validation_request)]
     for method,path,handler in routes:
         app.router.add_route(method,PREFIX+path,handler)
     app.router.add_get(PREFIX+'/health/components',panel.component_health)

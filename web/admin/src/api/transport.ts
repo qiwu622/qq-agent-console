@@ -76,6 +76,7 @@ export interface Transport {
   getProfiles(): Promise<ModelProfile[]>;
   startModelValidation(draft: Partial<ModelProfile>, requestId: string): Promise<ModelValidation>;
   getModelValidation(id: string): Promise<ModelValidation>;
+  getModelValidationByRequest(requestId: string): Promise<ModelValidation>;
   getProfileHistory(id: string): Promise<ModelProfile[]>;
   restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile>;
   updateProfile(
@@ -134,6 +135,11 @@ export class MockTransport implements Transport {
   async getModelValidation(id: string): Promise<ModelValidation> {
     const result = this.validations.get(id);
     if (!result) throw new Error('未找到接口验证记录');
+    return result;
+  }
+  async getModelValidationByRequest(requestId: string): Promise<ModelValidation> {
+    const result = this.validations.get(requestId);
+    if (!result) throw { code: 'VALIDATION_UNKNOWN', status: 404, message: '尚未查到验证提交凭据' } as ApiError;
     return result;
   }
   async getProfileHistory(id: string): Promise<ModelProfile[]> { return [...(this.profileHistory.get(id) || [])].reverse(); }
@@ -714,6 +720,7 @@ export class HttpTransport implements Transport {
     return this.request('/model-validations', { method: 'POST', body: JSON.stringify({ ...draft, requestId }) });
   }
   async getModelValidation(id: string): Promise<ModelValidation> { return this.request(`/model-validations/${encodeURIComponent(id)}`); }
+  async getModelValidationByRequest(requestId: string): Promise<ModelValidation> { return this.request(`/model-validations/by-request/${encodeURIComponent(requestId)}`); }
   async getProfileHistory(id: string): Promise<ModelProfile[]> {
     const result = await this.request<{ items: ModelProfile[] }>(`/profiles/${encodeURIComponent(id)}/history`);
     return result.items;
