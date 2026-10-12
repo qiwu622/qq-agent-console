@@ -74,6 +74,8 @@ export const ModelsView: React.FC = () => {
   const [historyProfile, setHistoryProfile] = useState<ModelProfile | null>(null);
   const [profileHistory, setProfileHistory] = useState<ModelProfile[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const historyRequestRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
@@ -100,10 +102,21 @@ export const ModelsView: React.FC = () => {
   };
 
   const openHistory = async (profile: ModelProfile) => {
-    setHistoryProfile(profile); setProfileHistory([]); setHistoryLoading(true);
-    try { setProfileHistory(await transport.getProfileHistory(profile.id)); }
-    catch (err: any) { addToast({ type: 'error', message: err.message || '读取配置历史失败' }); }
-    finally { setHistoryLoading(false); }
+    const request = ++historyRequestRef.current;
+    setHistoryProfile(profile); setProfileHistory([]); setHistoryLoading(true); setHistoryError(null);
+    try {
+      const history = await transport.getProfileHistory(profile.id);
+      if (mountedRef.current && request === historyRequestRef.current) setProfileHistory(history);
+    } catch (err: any) {
+      if (mountedRef.current && request === historyRequestRef.current) setHistoryError(err.message || '读取配置历史失败');
+    } finally {
+      if (mountedRef.current && request === historyRequestRef.current) setHistoryLoading(false);
+    }
+  };
+
+  const closeHistory = () => {
+    ++historyRequestRef.current;
+    setHistoryProfile(null); setProfileHistory([]); setHistoryLoading(false); setHistoryError(null);
   };
 
   const restoreHistory = async (entry: ModelProfile) => {
@@ -112,7 +125,7 @@ export const ModelsView: React.FC = () => {
     try {
       await transport.restoreProfile(historyProfile.id, historyProfile.version, entry.version);
       addToast({ type: 'success', message: `已恢复历史 v${entry.version} 的配置，仅对新任务生效` });
-      setHistoryProfile(null);
+      closeHistory();
       await loadAll();
     } catch (err: any) { addToast({ type: 'error', message: err.message || '恢复配置失败' }); }
     finally { setSavingProfile(false); }
@@ -239,6 +252,13 @@ export const ModelsView: React.FC = () => {
   // Harness Session Migration Modal (Review 3 Item 6: route to actual updateProfile)
   const [migrationModalHarness, setMigrationModalHarness] = useState<HarnessDescriptor | null>(null);
   const [migrationTargetProfileId, setMigrationTargetProfileId] = useState<string>('');
+
+  // Validation belongs to the exact draft that was submitted. A changed
+  // endpoint, model, or harness must never inherit its predecessor's result.
+  useEffect(() => {
+    setInterfaceValidation(null);
+    setProfileValidation(null);
+  }, [profileForm, providerForm, selectedModelId, targetProfileId, migrationTargetProfileId]);
 
   const canManageProviders = bootstrap?.capabilities.canManageProviders ?? false;
   const canManageProfiles = bootstrap?.capabilities.canManageProfiles ?? false;
@@ -1387,7 +1407,7 @@ export const ModelsView: React.FC = () => {
               <div className="flex items-center gap-2 pt-0.5">
                 <span className="text-[11px] text-console-400">选择状态:</span>
                 {discoverResult?.models.some((m) => m.id === selectedModelId) ? (
-                  <Badge variant="success" size="sm">已通过探活验证</Badge>
+                  <Badge variant="neutral" size="sm">已从服务商列出</Badge>
                 ) : (
                   <Badge variant="warning" size="sm">手动指定 (未验证 / unverified)</Badge>
                 )}
@@ -1425,7 +1445,7 @@ export const ModelsView: React.FC = () => {
                   </Button>
                 </div>
                 <span className="text-[10px] text-amber-400/90 block">
-                  手动输入的模型将标记为“未验证 (unverified)”，仍可正常绑定至策略并保存。
+                  手动输入的模型会标记为未验证；保存策略前仍需通过接口能力与执行器兼容性验证。
                 </span>
               </div>
             )}
@@ -1551,9 +1571,9 @@ export const ModelsView: React.FC = () => {
               </label>
               {profileForm.modelId && (
                 activeProviderDiscovered?.models.some((m) => m.id === profileForm.modelId) ? (
-                  <Badge variant="success" size="sm">已探活验证</Badge>
+                  <Badge variant="neutral" size="sm">已从服务商列出</Badge>
                 ) : (
-                  <Badge variant="warning" size="sm">手动指定 / 未探活验证</Badge>
+                  <Badge variant="warning" size="sm">手动指定 / 待验证</Badge>
                 )
               )}
             </div>
@@ -1591,7 +1611,7 @@ export const ModelsView: React.FC = () => {
               className="w-full bg-console-950 border border-console-700 rounded px-2.5 py-1.5 font-mono text-console-100 focus:border-accent focus:outline-none"
             />
             <span className="text-[10px] text-console-500 block">
-              允许手动指定模型 ID；若未经过服务商探活，系统将以黄色徽标提示未探活状态。
+              模型列表仅确认名称；文字、工具与图片能力以下方接口验证结果为准。
             </span>
           </div>
 
@@ -1694,8 +1714,11 @@ export const ModelsView: React.FC = () => {
         <ModelValidationResult result={interfaceValidation} />
       </Modal>
 
-      <Modal isOpen={!!historyProfile} onClose={() => { if (!savingProfile) setHistoryProfile(null); }} title={`历史配置: ${historyProfile?.label || ""}`} maxWidth="xl">
-        {historyLoading ? <p className="text-xs text-console-400">正在读取历史配置…</p> : profileHistory.length === 0 ? <p className="text-xs text-console-400">尚无历史配置记录；之后的配置变更会保留版本。</p> : <div className="space-y-3">
+      <Modal isOpen={!!historyProfile} onClose={() => { if (!savingProfile) closeHistory(); }} title={`历史配置: ${historyProfile?.label || ""}`} maxWidth="xl">
+        {historyLoading ? <p className="text-xs text-console-400">正在读取历史配置…</p> : historyError ? <div role="alert" className="space-y-3 text-xs text-rose-300">
+          <p>读取配置历史失败：{historyError}</p>
+          <Button size="sm" variant="outline" onClick={() => { if (historyProfile) void openHistory(historyProfile); }}>重新读取</Button>
+        </div> : profileHistory.length === 0 ? <p className="text-xs text-console-400">尚无历史配置记录；之后的配置变更会保留版本。</p> : <div className="space-y-3">
           <p className="text-xs text-console-400">恢复仅影响新任务，运行中的任务继续使用原配置。</p>
           {profileHistory.map(entry => <div key={entry.version} className="p-3 bg-console-950 rounded border border-console-800 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs">v{entry.version} · {new Date(entry.updatedAt).toLocaleString("zh-CN")}</span>

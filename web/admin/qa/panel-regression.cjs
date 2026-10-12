@@ -72,6 +72,50 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-model-history-keeps-selected-profile', async page => {
+    const state = await liveApi(page);
+    const [first, second] = state.profiles;
+    let resolveOld;
+    const pending = new Promise(resolve => { resolveOld = resolve; });
+    await page.route('**/admin/api/v1/profiles/*/history', async route => {
+      if (route.request().url().includes('/' + first.id + '/')) return resolveOld(route);
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: [{ ...second, modelId: 'second-history-model', version: 2 }] }) });
+    });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    const buttons = page.getByRole('button', { name: '历史配置', exact: true });
+    await buttons.nth(0).click(); const oldRead = await pending;
+    await page.keyboard.press('Escape'); await buttons.nth(1).click();
+    await page.getByRole('dialog').getByText(/second-history-model/).waitFor();
+    await oldRead.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: [{ ...first, modelId: 'first-history-model', version: 1 }] }) });
+    await page.waitForTimeout(100);
+    assert((await page.getByRole('dialog').innerText()).includes('second-history-model'));
+    assert(!(await page.getByRole('dialog').innerText()).includes('first-history-model'));
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('fourhour-model-history-error-is-not-empty-history', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/profiles/*/history', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'TEMPORARY', message: 'QA history unavailable' } }) }));
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '历史配置', exact: true }).first().click();
+    await page.getByRole('dialog').getByText(/QA history unavailable/).waitFor();
+    assert(!(await page.getByRole('dialog').innerText()).includes('尚无历史配置'));
+    assert.equal(await page.getByRole('dialog').getByRole('button', { name: /恢复 v/ }).count(), 0);
+  });
+  await run('fourhour-model-validation-clears-after-draft-change', async page => {
+    const state = await liveApi(page);
+    await page.route('**/admin/api/v1/profiles/*', async route => {
+      if (route.request().method() === 'PUT') return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'VERSION_CONFLICT', message: 'QA configuration changed elsewhere' } }) });
+      await route.fallback();
+    });
+    await page.goto(base + '/?tab=models'); await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: '调整配置', exact: true }).first().click();
+    await page.getByRole('button', { name: '验证并保存策略', exact: true }).click();
+    await page.getByText('QA configuration changed elsewhere', { exact: true }).waitFor();
+    await page.getByRole('dialog').getByTestId('model-validation-result').getByText('文字与工具通过', { exact: true }).waitFor();
+    await page.getByLabel('目标模型 ID', { exact: true }).fill('different-unverified-model');
+    await page.getByRole('dialog').getByTestId('model-validation-result').getByText('尚未验证', { exact: true }).waitFor();
+    assert.equal(state.calls.filter(call => call.path === '/model-validations' && call.method === 'POST').length, 1);
+  });
   await run('fourhour-task-back-forward-does-not-duplicate-history', async page => {
     await page.goto(base + '/?mode=demo&tab=tasks');
     await page.getByRole('button', { name: '查看任务 task-20260920-001 详情', exact: true }).click();
