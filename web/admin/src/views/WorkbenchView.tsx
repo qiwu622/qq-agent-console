@@ -204,9 +204,9 @@ export const WorkbenchView: React.FC = () => {
           </div>
 
           <div className="bg-console-900 border border-console-800 rounded-lg p-3 sm:p-3.5">
-            <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider">今日累计调度</div>
+            <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider" title={data.reportingDate}>今日新增任务</div>
             <div className="text-xl sm:text-2xl font-semibold font-mono text-console-200 mt-0.5 sm:mt-1">{data.counts.todayTasksTotal}</div>
-            <div className="text-[10px] sm:text-[11px] text-console-500 mt-1">会话触发总数</div>
+            <div className="text-[10px] sm:text-[11px] text-console-500 mt-1">{data.reportingTimezone === 'Asia/Shanghai' ? '北京时间' : data.reportingTimezone || '统计时区'} · 按任务创建时间</div>
           </div>
 
           <div

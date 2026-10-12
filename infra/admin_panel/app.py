@@ -175,12 +175,14 @@ class Panel:
         return nodes
 
     async def overview(self, request):
+        observed = time.time()
+        daily = self.ledger.daily_tasks(self.config.get('reportingTimezone', 'Asia/Shanghai'), observed)
         tasks = self.ledger.tasks()
         active = [t for t in tasks if t['executionStatus'] in ('pending','running','waiting','blocked','recovering','delegated')]
         actions = [dict(id=t['id'], type='delivery_unknown' if t['deliveryStatus']=='unknown' else 'stale_worker', title=t['title'], description='任务需要检查：'+t['executionStatus'], taskId=t['id'], severity='medium', createdAt=t['updatedAt'], actionLabel='查看任务', actionType='view_task') for t in tasks if t['executionStatus'] in ('blocked','failed') or t['executionStatus']=='completed' and t['deliveryStatus']=='unknown']
         nodes, components = await asyncio.gather(self.nodes(), self.health.components(self.connections.http))
         components = components + [dict(id=n['id'], name=n['name'], status=n['status'], lastCheckTime=n['lastSampleTime'], summary='执行器接口实时探测；QQ 登录与消息通道单独检测') for n in nodes]
-        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=sum(t['createdAt'][:10]==now_iso()[:10] for t in tasks), activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions, activeTasks=active[:30], componentHealth=components, observedAt=now_iso()))
+        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=daily['total'], activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions, activeTasks=active[:30], componentHealth=components, reportingTimezone=daily['timezone'], reportingDate=daily['date'], observedAt=now_iso(observed)))
 
     async def component_health(self, request):
         return web.json_response(dict(components=await self.health.components(self.connections.http), observedAt=now_iso()))

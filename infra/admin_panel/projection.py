@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .state import ApiFailure, now_iso
 
@@ -110,6 +112,19 @@ def runtime_timing(task, observation, delivered_at):
 class LedgerProjection:
     def __init__(self, state):
         self.state = state
+
+    def daily_tasks(self, timezone_name='Asia/Shanghai', at=None):
+        """Count the whole ledger within a calendar day, independent of list limits."""
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ValueError, TypeError, ZoneInfoNotFoundError) as exc:
+            raise ApiFailure(503, 'REPORTING_TIMEZONE_INVALID', '任务统计时区配置无效，请检查 reportingTimezone') from exc
+        start = datetime.fromtimestamp(time.time() if at is None else at, zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        with self.state.bridge() as db:
+            total = db.execute('SELECT COUNT(*) FROM tracked_tasks WHERE created_at>=? AND created_at<?',
+                               (start.timestamp(), end.timestamp())).fetchone()[0]
+        return dict(total=total, timezone=timezone_name, date=start.date().isoformat())
 
     def tasks(self, query=None, task_id=None):
         query = query or {}

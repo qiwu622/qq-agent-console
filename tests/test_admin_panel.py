@@ -9,8 +9,9 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -192,6 +193,47 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_endpoints_rejected(self):
         for url in ('http://public.test','https://127.0.0.1','https://169.254.169.254/latest','https://[::1]','https://user:pass@host.test','https://test/?secret=x'):
             with self.assertRaises(ApiFailure,msg=url):validate_url(url)
+
+    async def test_overview_uses_beijing_day_boundaries(self):
+        await self.login()
+        self.panel.nodes=AsyncMock(return_value=[])
+        self.panel.health.components=AsyncMock(return_value=[])
+        now=datetime(2026,10,11,16,30,tzinfo=timezone.utc).timestamp()
+        with self.panel.state.bridge(True) as db:
+            for name,stamp in [('today',now-60),('yesterday',now-1860),('tomorrow',now+84600)]:
+                db.execute("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1','test','hapi','server','completed','result',?,?,?,?)",(name,stamp,stamp,stamp,stamp))
+        with patch('infra.admin_panel.app.time.time',return_value=now):
+            r=await self.client.get(PREFIX+'/overview');data=await r.json()
+        self.assertEqual(r.status,200)
+        self.assertEqual(data['counts']['todayTasksTotal'],1)
+        self.assertEqual(data['reportingTimezone'],'Asia/Shanghai')
+
+    async def test_overview_today_total_is_not_capped_by_task_list(self):
+        await self.login()
+        self.panel.nodes=AsyncMock(return_value=[])
+        self.panel.health.components=AsyncMock(return_value=[])
+        now=datetime(2026,10,12,5,0,tzinfo=timezone.utc).timestamp()
+        with self.panel.state.bridge(True) as db:
+            db.executemany("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1','test','hapi','server','completed','result',?,?,?,?)",[(str(i),now,now,now,now) for i in range(510)])
+        with patch('infra.admin_panel.app.time.time',return_value=now):
+            r=await self.client.get(PREFIX+'/overview');data=await r.json()
+        self.assertEqual(r.status,200)
+        self.assertEqual(data['counts']['todayTasksTotal'],510)
+
+    async def test_overview_respects_configured_reporting_timezone(self):
+        await self.login()
+        self.panel.config['reportingTimezone']='UTC'
+        self.panel.nodes=AsyncMock(return_value=[])
+        self.panel.health.components=AsyncMock(return_value=[])
+        now=datetime(2026,10,11,16,30,tzinfo=timezone.utc).timestamp()
+        with self.panel.state.bridge(True) as db:
+            for name,stamp in [('one',now-60),('two',now-1860)]:
+                db.execute("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1','test','hapi','server','completed','result',?,?,?,?)",(name,stamp,stamp,stamp,stamp))
+        with patch('infra.admin_panel.app.time.time',return_value=now):
+            r=await self.client.get(PREFIX+'/overview');data=await r.json()
+        self.assertEqual(r.status,200)
+        self.assertEqual(data['counts']['todayTasksTotal'],2)
+        self.assertEqual(data['reportingTimezone'],'UTC')
 
 
 if __name__=='__main__':unittest.main()

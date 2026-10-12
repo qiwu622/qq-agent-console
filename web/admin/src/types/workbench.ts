@@ -41,4 +41,6 @@ export interface OverviewData {
   activeTasks: Task[];
   componentHealth: ComponentHealth[];
   observedAt: string;
+  reportingTimezone?: string;
+  reportingDate?: string;
 }
