@@ -111,6 +111,7 @@ export interface Task {
 }
 
 export interface TaskFilter {
+  taskGroup?: 'active' | 'action_required' | 'all';
   query?: string;
   executionStatus?: TaskExecutionStatus | 'all';
   resultStatus?: TaskResultStatus | 'all';

@@ -55,6 +55,16 @@ def task_states(task, receipts):
     return dict(executionStatus=status, resultStatus=result, deliveryStatus=delivery)
 
 
+def task_in_group(task, group):
+    """One definition for overview counts and the list opened by those counts."""
+    if group == 'active':
+        return task['executionStatus'] in ('pending','running','waiting','blocked','recovering','delegated','pending_approval')
+    if group == 'action_required':
+        return task['executionStatus'] in ('blocked','failed','pending_approval') or (
+            task['executionStatus'] == 'completed' and task['deliveryStatus'] in ('unknown','failed'))
+    return True
+
+
 def task_diagnostic(task, delivery):
     """Explain observed failures; never infer replay safety or expose raw bodies."""
     code = summary = action = None
@@ -157,6 +167,9 @@ class LedgerProjection:
 
     def tasks(self, query=None, task_id=None, *, task_ids=None, limit=500):
         query = query or {}
+        group = query.get('taskGroup')
+        if group not in (None, '', 'all', 'active', 'action_required'):
+            raise ApiFailure(400, 'INVALID_TASK_GROUP', '任务分组无效')
         with self.state.bridge() as db:
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runtime_observations'").fetchone())
             sql = 'SELECT t.*,c.scope,c.peer_id FROM tracked_tasks t LEFT JOIN chats c ON c.umo=t.umo'
@@ -179,7 +192,7 @@ class LedgerProjection:
                 parameters.append(needle)
                 conditions.append('(' + ' OR '.join(text_matches) + ')')
             filters = {key:query[key] for key in ('executionStatus','resultStatus','deliveryStatus') if query.get(key) and query[key] != 'all'}
-            eligible = {t['id'] for t in self.task_summaries(db) if all(t[key] == value for key,value in filters.items())} if filters else None
+            eligible = {t['id'] for t in self.task_summaries(db) if task_in_group(t, group) and all(t[key] == value for key,value in filters.items())} if filters or group in ('active','action_required') else None
             rows = db.execute(sql + (' WHERE ' + ' AND '.join(conditions) if conditions else '') + ' ORDER BY t.updated_at DESC,t.id DESC', parameters)
             output = []
             for row in rows:
@@ -230,7 +243,7 @@ class LedgerProjection:
                 item['childTaskIds'] = [x[0] for x in db.execute('SELECT id FROM tracked_tasks WHERE parent_id=?',(r['id'],))]
                 if r['backend']=='hapi' and r['session_id'] and status in ('running','waiting','blocked','recovering'):
                     item['allowedActions'] = ['reconcile']
-                if all(item[key] == value for key,value in filters.items()):
+                if task_in_group(item, group) and all(item[key] == value for key,value in filters.items()):
                     output.append(item)
                     if limit is not None and len(output) >= limit:
                         break

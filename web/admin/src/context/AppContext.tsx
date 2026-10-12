@@ -78,12 +78,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const qParam = params.get('q') || undefined;
     const statusParam = (params.get('status') as TaskExecutionStatus) || undefined;
     const deliveryParam = (params.get('delivery') as TaskDeliveryStatus) || undefined;
+    const group = params.get('taskGroup');
 
     return {
       mode: modeParam,
       tab: safeTab,
       taskId: taskParam,
       filters: {
+        taskGroup: group === 'active' || group === 'action_required' ? group : undefined,
         query: qParam,
         executionStatus: statusParam,
         deliveryStatus: deliveryParam,
@@ -157,6 +159,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else {
         url.searchParams.delete('delivery');
       }
+
+      if (filters.taskGroup && filters.taskGroup !== 'all') url.searchParams.set('taskGroup', filters.taskGroup);
+      else url.searchParams.delete('taskGroup');
 
       if (url.toString() === window.location.href) return;
       if (usePush) {

@@ -2,7 +2,7 @@ import { Task } from './task';
 
 export interface ActionItem {
   id: string;
-  type: 'approval_required' | 'missing_attachment' | 'delivery_unknown' | 'stale_worker';
+  type: 'approval_required' | 'missing_attachment' | 'delivery_unknown' | 'delivery_failed' | 'stale_worker';
   title: string;
   description: string;
   taskId?: string;
@@ -29,6 +29,7 @@ export interface ComponentHealth {
 export interface OverviewCounts {
   activeTasks: number;
   actionRequired: number;
+  componentActionRequired?: number;
   todayTasksTotal: number;
   activeConversations: number;
   registeredProviders: number;

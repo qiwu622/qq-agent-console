@@ -19,7 +19,7 @@ from aiohttp import web
 
 from .integrations import Connections, response_json, validate_url
 from .health import HealthProbes
-from .projection import LedgerProjection, decode, safe
+from .projection import LedgerProjection, decode, safe, task_in_group
 from .state import ApiFailure, PanelState, now_iso
 from .model_validation import fingerprint, latest_validation, run_validation
 
@@ -178,12 +178,23 @@ class Panel:
         observed = time.time()
         daily = self.ledger.daily_tasks(self.config.get('reportingTimezone', 'Asia/Shanghai'), observed)
         tasks = self.ledger.task_summaries()
-        active = [t for t in tasks if t['executionStatus'] in ('pending','running','waiting','blocked','recovering','delegated')]
-        actions = [dict(id=t['id'], type='delivery_unknown' if t['deliveryStatus']=='unknown' else 'stale_worker', title=t['title'], description='任务需要检查：'+t['executionStatus'], taskId=t['id'], severity='medium', createdAt=t['updatedAt'], actionLabel='查看任务', actionType='view_task') for t in tasks if t['executionStatus'] in ('blocked','failed') or t['executionStatus']=='completed' and t['deliveryStatus']=='unknown']
+        active = [t for t in tasks if task_in_group(t, 'active')]
+        actions = []
+        for task in tasks:
+            if not task_in_group(task, 'action_required'):
+                continue
+            if task['executionStatus'] == 'pending_approval':
+                kind, description = 'approval_required', '执行器正在等待人工审批。'
+            elif task['executionStatus'] == 'completed' and task['deliveryStatus'] in ('unknown','failed'):
+                kind = 'delivery_' + task['deliveryStatus']
+                description = '执行已结束，最终答复发送失败。' if kind == 'delivery_failed' else '执行已结束，最终答复送达尚未确认。'
+            else:
+                kind, description = 'stale_worker', '任务执行失败或受阻，请核对已有进度和执行记录。'
+            actions.append(dict(id=task['id'], type=kind, title=task['title'], description=description, taskId=task['id'], severity='medium', createdAt=task['updatedAt'], actionLabel='查看任务', actionType='view_task'))
         nodes, components = await asyncio.gather(self.nodes(), self.health.components(self.connections.http))
         components = components + [dict(id=n['id'], name=n['name'], status=n['status'], lastCheckTime=n['lastSampleTime'], summary='执行器接口实时探测；QQ 登录与消息通道单独检测') for n in nodes]
         active_details = self.ledger.tasks(task_ids=[t['id'] for t in active[:30]])
-        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=daily['total'], activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions[:50], actionItemsTotal=len(actions), activeTasks=active_details, componentHealth=components, reportingTimezone=daily['timezone'], reportingDate=daily['date'], observedAt=now_iso(observed)))
+        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions), componentActionRequired=sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=daily['total'], activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions[:50], actionItemsTotal=len(actions), activeTasks=active_details, componentHealth=components, reportingTimezone=daily['timezone'], reportingDate=daily['date'], observedAt=now_iso(observed)))
 
     async def component_health(self, request):
         return web.json_response(dict(components=await self.health.components(self.connections.http), observedAt=now_iso()))

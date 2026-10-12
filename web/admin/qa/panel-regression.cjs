@@ -72,6 +72,46 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-workbench-cards-use-complete-task-groups', async page => {
+    const state = await liveApi(page);
+    const tasks = ['running', 'waiting', 'blocked', 'completed'].map((executionStatus, i) => ({ ...state.tasks[0], id: `group-task-${i}`, executionStatus, deliveryStatus: i === 3 ? 'failed' : 'pending' }));
+    await page.route('**/admin/api/v1/tasks*', route => {
+      const group = new URL(route.request().url()).searchParams.get('taskGroup');
+      const items = group === 'active' ? tasks.slice(0, 3) : group === 'action_required' ? tasks.slice(2) : tasks;
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items, hasMore: false }) });
+    });
+    for (const [label, group, count] of [['活跃任务', 'active', 3], ['待人工介入', 'action_required', 2]]) {
+      await page.goto(base + '/?tab=workbench');
+      const read = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/tasks'));
+      await page.getByText(label, { exact: true }).click();
+      const url = new URL((await read).url());
+      assert.equal(url.searchParams.get('taskGroup'), group);
+      assert.equal(url.searchParams.get('executionStatus'), null);
+      await page.getByText(`共找到 ${count} 条记录`, { exact: true }).waitFor();
+      await page.getByTestId('task-group-filter').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('taskGroup'), group);
+      await page.reload();
+      await page.getByText(`共找到 ${count} 条记录`, { exact: true }).waitFor();
+      const narrowed = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/tasks') && new URL(req.url()).searchParams.get('query') === 'group-task');
+      await page.getByLabel('搜索任务', { exact: true }).fill('group-task');
+      assert.equal(new URL((await narrowed).url()).searchParams.get('taskGroup'), group);
+      await page.getByRole('button', { name: '清除任务分组', exact: true }).click();
+      await page.getByText('共找到 4 条记录', { exact: true }).waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('taskGroup'), null);
+    }
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('fourhour-workbench-failed-delivery-is-explicit', async page => {
+    await liveApi(page);
+    const item = { ...F.MOCK_OVERVIEW.actionItems[0], type: 'delivery_failed', title: 'QA failed delivery', description: '执行已结束，最终答复发送失败。', actionLabel: '查看任务', taskId: 'qa-failed' };
+    await page.route('**/admin/api/v1/overview', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_OVERVIEW, actionItems: [item], actionItemsTotal: 1, counts: { ...F.MOCK_OVERVIEW.counts, actionRequired: 1, componentActionRequired: 2 } }) }));
+    await page.goto(base + '/?tab=workbench');
+    await page.getByText('QQ 发送失败', { exact: true }).waitFor();
+    await page.getByText('另有 2 项组件异常', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    await page.screenshot({ path: path.join(output, 'workbench-task-groups-mobile-day.png'), fullPage: true });
+  });
   await run('fourhour-history-list-limit-is-visible', async page => {
     const state = await liveApi(page);
     await page.route('**/admin/api/v1/tasks*', async route => {

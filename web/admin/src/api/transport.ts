@@ -3,7 +3,7 @@ import {
   Operation,
   ApiError,
 } from '../types/api';
-import { OverviewData } from '../types/workbench';
+import { OverviewData, ActionItem } from '../types/workbench';
 import { Task, TaskFilter, TaskList } from '../types/task';
 import { Conversation, ConversationMessage } from '../types/conversation';
 import { DeviceState } from '../types/device';
@@ -34,6 +34,13 @@ import {
   MOCK_SYSTEM_DIAGNOSTICS,
   MOCK_AUDIT_LOGS,
 } from '../mock/fixtures';
+
+function taskInGroup(task: Task, group: TaskFilter['taskGroup']): boolean {
+  if (group === 'active') return ['pending', 'running', 'waiting', 'blocked', 'recovering', 'delegated', 'pending_approval'].includes(task.executionStatus);
+  if (group === 'action_required') return ['blocked', 'failed', 'pending_approval'].includes(task.executionStatus) ||
+    (task.executionStatus === 'completed' && ['unknown', 'failed'].includes(task.deliveryStatus));
+  return true;
+}
 
 export interface Transport {
   getBootstrap(): Promise<Bootstrap>;
@@ -141,9 +148,16 @@ export class MockTransport implements Transport {
   }
 
   async getOverview(): Promise<OverviewData> {
+    const activeTasks = this.tasks.filter(task => taskInGroup(task, 'active'));
+    const actionItems: ActionItem[] = this.tasks.filter(task => taskInGroup(task, 'action_required')).map(task =>
+      MOCK_OVERVIEW.actionItems.find(item => item.taskId === task.id) || {
+        id: task.id, taskId: task.id, title: task.title, type: task.deliveryStatus === 'failed' ? 'delivery_failed' : 'stale_worker',
+        description: '请核对任务进度与发送回执。', severity: 'medium', createdAt: task.updatedAt, actionLabel: '查看任务', actionType: 'view_task',
+      });
     return {
       ...MOCK_OVERVIEW,
-      activeTasks: this.tasks.filter((t) => t.executionStatus === 'running' || t.executionStatus === 'pending_approval'),
+      counts: { ...MOCK_OVERVIEW.counts, activeTasks: activeTasks.length, actionRequired: actionItems.length },
+      activeTasks, actionItems, actionItemsTotal: actionItems.length,
       observedAt: new Date().toISOString(),
     };
   }
@@ -151,6 +165,7 @@ export class MockTransport implements Transport {
   async getTasks(filter?: TaskFilter): Promise<Task[]> {
     let result = [...this.tasks];
     if (!filter) return result;
+    result = result.filter(task => taskInGroup(task, filter.taskGroup));
 
     if (filter.query) {
       const q = filter.query.toLowerCase();
@@ -805,6 +820,7 @@ export class HttpTransport implements Transport {
 
   async getTaskList(filter?: TaskFilter): Promise<TaskList> {
     const params = new URLSearchParams();
+    if (filter?.taskGroup) params.set('taskGroup', filter.taskGroup);
     if (filter?.query) params.set('query', filter.query);
     if (filter?.executionStatus) params.set('executionStatus', filter.executionStatus);
     if (filter?.resultStatus) params.set('resultStatus', filter.resultStatus);

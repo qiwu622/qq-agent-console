@@ -78,6 +78,7 @@ export const TasksView: React.FC = () => {
     if (!background) { setLoading(true); setError(null); }
     try {
       const filter: TaskFilter = {
+        taskGroup: taskFilter.taskGroup,
         query: filterQuery.trim() || undefined,
         executionStatus: statusFilter === 'all' ? undefined : (statusFilter as any),
         deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
@@ -95,7 +96,7 @@ export const TasksView: React.FC = () => {
     } finally {
       if (request === listRequestRef.current) setLoading(false);
     }
-  }, [transport, filterQuery, statusFilter, deliveryFilter]);
+  }, [transport, filterQuery, statusFilter, deliveryFilter, taskFilter.taskGroup]);
 
   useEffect(() => {
     loadTasks();
@@ -429,6 +430,11 @@ export const TasksView: React.FC = () => {
         当前显示最近 {tasks.length} 条匹配任务；还有更早的记录。搜索和筛选会查询全部历史，可缩小范围继续查找。
       </p>}
 
+      {taskFilter.taskGroup && taskFilter.taskGroup !== 'all' && <div className="flex flex-wrap items-center gap-3 text-xs text-console-300" data-testid="task-group-filter">
+        <span>{taskFilter.taskGroup === 'active' ? '活跃任务：包含待执行、运行、等待补充、受阻及待审批等未结束状态' : '待人工介入：包含受阻、失败、待审批，以及最终答复送达异常的任务'}</span>
+        <Button size="sm" variant="ghost" aria-label="清除任务分组" onClick={() => setTaskFilter({ ...taskFilter, taskGroup: undefined })}>清除分组</Button>
+      </div>}
+
       {/* Filter Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-2 bg-console-900 p-3 rounded-lg border border-console-800">
         <div className="relative">
@@ -442,6 +448,7 @@ export const TasksView: React.FC = () => {
             onChange={(e) => {
               setFilterQuery(e.target.value);
               setTaskFilter({
+                taskGroup: taskFilter.taskGroup,
                 query: e.target.value,
                 executionStatus: statusFilter === 'all' ? undefined : (statusFilter as any),
                 deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
@@ -459,6 +466,7 @@ export const TasksView: React.FC = () => {
             onChange={(e) => {
               setStatusFilter(e.target.value);
               setTaskFilter({
+                taskGroup: taskFilter.taskGroup,
                 query: filterQuery,
                 executionStatus: e.target.value === 'all' ? undefined : (e.target.value as any),
                 deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
@@ -467,7 +475,12 @@ export const TasksView: React.FC = () => {
             className="w-full bg-console-950 border border-console-700 rounded px-2.5 py-1.5 text-xs text-console-200 focus:border-accent focus:outline-none"
           >
             <option value="all">全部运行状态</option>
+            <option value="pending">待执行</option>
             <option value="running">运行中</option>
+            <option value="waiting">等待补充</option>
+            <option value="blocked">执行受阻</option>
+            <option value="recovering">恢复中</option>
+            <option value="delegated">已委派</option>
             <option value="pending_approval">待人工审批</option>
             <option value="completed">已完成</option>
             <option value="stopped">已终止</option>
@@ -483,6 +496,7 @@ export const TasksView: React.FC = () => {
             onChange={(e) => {
               setDeliveryFilter(e.target.value);
               setTaskFilter({
+                taskGroup: taskFilter.taskGroup,
                 query: filterQuery,
                 executionStatus: statusFilter === 'all' ? undefined : (statusFilter as any),
                 deliveryStatus: e.target.value === 'all' ? undefined : (e.target.value as any),

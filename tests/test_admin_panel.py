@@ -268,7 +268,7 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status,200)
         self.assertEqual(data['counts']['activeTasks'],1)
         self.assertEqual([t['id'] for t in data['activeTasks']],['legacy-waiting'])
-        self.assertEqual(data['actionItemsTotal'],505)
+        self.assertEqual(data['actionItemsTotal'],506)
         self.assertEqual(len(data['actionItems']),50)
 
     async def test_task_list_limit_reports_remaining_matches(self):
@@ -291,6 +291,43 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([t['id'] for t in (await r.json())['items']],['legacy-waiting'])
         r=await self.client.get(PREFIX+'/tasks',params={'query':"' OR 1=1 --"})
         self.assertEqual((await r.json())['items'],[])
+
+    def seed_task_groups(self):
+        now=time.time()
+        statuses={name:name for name in ('queued','running','waiting','blocked','recovering','delegated','pending_approval','failed','cancelled')}
+        statuses.update(done_failed='completed',done_unknown='completed',done_sent='completed')
+        with self.panel.state.bridge(True) as db:
+            for name,status in statuses.items():
+                db.execute("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1',?,'hapi','server',?,?, ?,?,?,?)",(name,name,status,'answer' if status=='completed' else '',now,now,now,now))
+            db.execute("INSERT INTO qq_reply_outbox VALUES('u','done_failed','m','r','failed','final','failed','',?)",(now,))
+            db.execute("INSERT INTO qq_reply_outbox VALUES('u','done_sent','m','r','sent','final','sent',?,?)",(json.dumps([{'transport':'onebot','message_id':17}]),now))
+
+    async def test_workbench_groups_match_task_filters_and_exclude_component_counts(self):
+        await self.login();self.seed_task_groups()
+        self.panel.nodes=AsyncMock(return_value=[])
+        self.panel.health.components=AsyncMock(return_value=[dict(id='qq',name='QQ',status='offline',actionRequired=True)])
+        r=await self.client.get(PREFIX+'/overview');data=await r.json()
+        active={'queued','running','waiting','blocked','recovering','delegated','pending_approval'}
+        attention={'blocked','failed','pending_approval','done_failed','done_unknown'}
+        self.assertEqual(data['counts']['activeTasks'],len(active))
+        self.assertEqual(data['counts']['actionRequired'],len(attention))
+        self.assertEqual(data['counts']['componentActionRequired'],1)
+        self.assertEqual({t['id'] for t in data['activeTasks']},active)
+        self.assertEqual({t['taskId'] for t in data['actionItems']},attention)
+        self.assertEqual(next(t['type'] for t in data['actionItems'] if t['taskId']=='done_failed'),'delivery_failed')
+        for group,expected in [('active',active),('action_required',attention)]:
+            r=await self.client.get(PREFIX+'/tasks',params={'taskGroup':group})
+            self.assertEqual(r.status,200)
+            self.assertEqual({t['id'] for t in (await r.json())['items']},expected)
+
+    async def test_task_group_combines_with_search_and_status(self):
+        await self.login();self.seed_task_groups()
+        for query,expected in [({'taskGroup':'active','executionStatus':'waiting'},{'waiting'}),({'taskGroup':'action_required','query':'done_'},{'done_failed','done_unknown'})]:
+            r=await self.client.get(PREFIX+'/tasks',params=query)
+            self.assertEqual(r.status,200)
+            self.assertEqual({t['id'] for t in (await r.json())['items']},expected)
+        r=await self.client.get(PREFIX+'/tasks',params={'taskGroup':'typo'})
+        self.assertEqual(r.status,400)
 
 
 if __name__=='__main__':unittest.main()

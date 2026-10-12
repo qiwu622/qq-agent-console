@@ -47,11 +47,7 @@ export const WorkbenchView: React.FC = () => {
   };
 
   const handleFilterClick = (filterType: 'active' | 'action_required') => {
-    if (filterType === 'active') {
-      setTaskFilter({ executionStatus: 'running' });
-    } else {
-      setTaskFilter({ executionStatus: 'pending_approval' });
-    }
+    setTaskFilter({ taskGroup: filterType });
     setActiveTab('tasks');
   };
 
@@ -117,11 +113,11 @@ export const WorkbenchView: React.FC = () => {
       <div className="flex flex-col space-y-6">
         {/* Priority 1 on Mobile: Action-Required Items Section */}
         <section className="order-1 md:order-2 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-400" />
               <h3 className="text-sm font-semibold text-console-100 uppercase tracking-wider">
-                待办人工介入项 (Action Required)
+                待处理任务
               </h3>
             </div>
             <span className="text-xs text-console-400 font-mono">共 {data.actionItemsTotal ?? data.actionItems.length} 项任务需处理{(data.actionItemsTotal ?? 0) > data.actionItems.length ? `，当前显示 ${data.actionItems.length} 项` : ''}</span>
@@ -145,6 +141,8 @@ export const WorkbenchView: React.FC = () => {
                           ? '高危人工审批'
                           : item.type === 'delivery_unknown'
                           ? 'QQ 送达未知'
+                          : item.type === 'delivery_failed'
+                          ? 'QQ 发送失败'
                           : '异常介入'}
                       </Badge>
                       {item.taskId && (
@@ -163,7 +161,7 @@ export const WorkbenchView: React.FC = () => {
 
                 <div className="flex items-center justify-between pt-2 border-t border-console-800/80">
                   <span className="text-[11px] text-console-500">
-                    {item.type === 'delivery_unknown' ? '禁止自动重发任务' : '需要确认后恢复分发'}
+                    {item.type === 'delivery_unknown' || item.type === 'delivery_failed' ? '先核对发送回执，再决定后续处理' : '核对已有进度与执行记录'}
                   </span>
                   <Button
                     size="sm"
@@ -181,27 +179,28 @@ export const WorkbenchView: React.FC = () => {
 
         {/* Priority 2 on Mobile (Priority 1 on Desktop): Metric Cards Grid */}
         <div className="order-2 md:order-1 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3">
-          <div
+          <button type="button"
             onClick={() => handleFilterClick('active')}
-            className="bg-console-900 border border-console-800 hover:border-console-600 rounded-lg p-3 sm:p-3.5 cursor-pointer transition-colors"
+            className="text-left bg-console-900 border border-console-800 hover:border-console-600 rounded-lg p-3 sm:p-3.5 cursor-pointer transition-colors"
           >
             <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider">活跃任务</div>
             <div className="text-xl sm:text-2xl font-semibold font-mono text-sky-400 mt-0.5 sm:mt-1">{data.counts.activeTasks}</div>
             <div className="text-[10px] sm:text-[11px] text-console-500 mt-1 flex items-center gap-1">
               点击过滤 <ArrowRight className="w-3 h-3" />
             </div>
-          </div>
+          </button>
 
-          <div
+          <button type="button"
             onClick={() => handleFilterClick('action_required')}
-            className="bg-console-900 border border-console-800 hover:border-amber-700/60 rounded-lg p-3 sm:p-3.5 cursor-pointer transition-colors"
+            className="text-left bg-console-900 border border-console-800 hover:border-amber-700/60 rounded-lg p-3 sm:p-3.5 cursor-pointer transition-colors"
           >
             <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider">待人工介入</div>
             <div className="text-xl sm:text-2xl font-semibold font-mono text-amber-400 mt-0.5 sm:mt-1">{data.counts.actionRequired}</div>
             <div className="text-[10px] sm:text-[11px] text-amber-400/80 mt-1 flex items-center gap-1">
-              审批核验 <ArrowRight className="w-3 h-3" />
+              任务核验 <ArrowRight className="w-3 h-3" />
             </div>
-          </div>
+            {!!data.counts.componentActionRequired && <div className="text-[10px] text-console-500 mt-1">另有 {data.counts.componentActionRequired} 项组件异常</div>}
+          </button>
 
           <div className="bg-console-900 border border-console-800 rounded-lg p-3 sm:p-3.5">
             <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider" title={data.reportingDate}>今日新增任务</div>
@@ -268,7 +267,7 @@ export const WorkbenchView: React.FC = () => {
           <div className="space-y-2">
             {data.activeTasks.length === 0 ? (
               <div className="p-6 text-center text-xs text-console-500 border border-console-800 rounded-lg">
-                当前无运行中或待审批的任务
+                当前无未结束的任务
               </div>
             ) : (
               data.activeTasks.map((task) => (
