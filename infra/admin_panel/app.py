@@ -112,8 +112,8 @@ class Panel:
             providerRelayMachines=self.config.get('providerRelayMachines', {'admin':['server-admin'],'public':['qq-public']}))
         return data['profiles'] if all(data.get(key)==value for key,value in controls.items()) else {}
 
-    def observed_profiles(self):
-        result=self.state.list('profile')
+    def observed_profiles(self, profiles=None):
+        result=self.state.list('profile') if profiles is None else [dict(profile) for profile in profiles]
         published=self.profile_publications()
         for profile in result:
             path=Path(self.config['bridgeDb']).parent/'admin-panel'/('applied-'+profile['scope']+'.json')
@@ -426,6 +426,16 @@ class Panel:
         self.state.get('profile',pid)
         return web.json_response(self.list_response(self.state.profile_history(pid)))
 
+    def profile_save_response(self, saved):
+        # Return the saved version even when a later edit exists. Observing a
+        # receipt never republishes or overwrites current configuration.
+        result=self.observed_profiles([saved])[0]
+        result['currentProfileVersion']=self.state.get('profile',saved['id'])['version']
+        return web.json_response(result)
+
+    async def profile_save(self, request):
+        return self.profile_save_response(self.state.saved_request(request.match_info['id'],kind='profile'))
+
     async def relay_ready(self, scope):
         if not self.config.get('providerRelayEnabled'):
             return
@@ -446,6 +456,15 @@ class Panel:
         if request.match_info.get('id') is None:
             return web.json_response(self.validate_profile(draft))
         pid=request.match_info['id']
+        receipt=None
+        if 'requestId' in draft:
+            request_id=draft['requestId']
+            digest=self.state.save_identity(request_id,dict(kind='profile',id=pid,
+                operation='restore' if request.path.endswith('/restore') else 'save',draft=draft))
+            prior=self.state.saved_request(request_id,digest,required=False,kind='profile')
+            if prior is not None:
+                return self.profile_save_response(prior)
+            receipt=(request_id,digest)
         old=self.state.get('profile',pid)
         expected(draft)
         if request.path.endswith('/restore'):
@@ -454,11 +473,15 @@ class Panel:
                 raise ApiFailure(404,'PROFILE_HISTORY_UNKNOWN','历史配置不存在')
             if previous.get('harnessId')=='codex' and self.config.get('providerRelayEnabled'):
                 await self.relay_ready(previous['scope'])
+                if receipt:
+                    prior=self.state.saved_request(*receipt,required=False,kind='profile')
+                    if prior is not None:
+                        return self.profile_save_response(prior)
                 if not previous.get('runtimeModelId'):
                     raise ApiFailure(422,'PROFILE_ROUTE_MISSING','历史配置早于模型路由部署，请重新验证后保存')
                 self.state.route(previous['runtimeModelId'],previous['scope'])
             merged={**previous,'applicationStatus':'future_only','restoredFromVersion':previous['version']}
-            self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
+            self.state.put('profile',pid,merged,expected=draft['expectedVersion'],receipt=receipt)
             return self.finish_profile_publication(request,pid,'profile.restore')
         merged={**old, **{k:v for k,v in draft.items() if k in ('providerId','modelId','harnessId','enableReasoning','reasoningEffort')}}
         validation=self.validate_profile(merged)
@@ -467,17 +490,22 @@ class Panel:
         # Runtime acknowledgement is separate from a successful settings write.
         merged.update(applicationStatus='future_only', effectiveSessionHarnessId=old.get('effectiveSessionHarnessId'), effectiveSessionModelId=old.get('effectiveSessionModelId'))
         merged.pop('runtimeModelId',None)
+        route=None
         if merged['harnessId']=='codex' and self.config.get('providerRelayEnabled'):
             await self.relay_ready(merged['scope'])
+            if receipt:
+                prior=self.state.saved_request(*receipt,required=False,kind='profile')
+                if prior is not None:
+                    return self.profile_save_response(prior)
             # The health request yielded; a concurrent credential edit must not
             # sneak into a route approved using a different validation result.
             validation=self.validate_profile(merged)
             if not validation['compatible']:
                 raise ApiFailure(422,'PROFILE_INCOMPATIBLE','；'.join(validation['fieldErrors'].values()))
             provider=self.state.get('provider',merged['providerId'])
-            merged['runtimeModelId']=self.state.create_route(merged['scope'],provider,merged['modelId'],fingerprint(self.state,merged))
+            route=(merged['scope'],provider,merged['modelId'],fingerprint(self.state,merged))
         merged['validationId']=(validation.get('validation') or {}).get('id')
-        self.state.put('profile',pid,merged,expected=draft['expectedVersion'])
+        self.state.put('profile',pid,merged,expected=draft['expectedVersion'],receipt=receipt,route=route)
         return self.finish_profile_publication(request,pid,'profile.save')
 
     async def knowledge(self, request):
@@ -653,6 +681,7 @@ def create_app(config):
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]
+    routes += [('GET','/profile-saves/{id}',panel.profile_save)]
     routes += [('POST','/profiles/{id}/publish',panel.publish_profile)]
     routes += [('GET','/model-validations/by-request/{id}',panel.model_validation_request)]
     for method,path,handler in routes:

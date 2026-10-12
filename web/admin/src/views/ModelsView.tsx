@@ -36,6 +36,7 @@ import { Modal } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
 import { ModelValidationResult } from '../components/ModelValidationResult';
 import { useVisiblePolling } from '../hooks/useVisiblePolling';
+import { useProfileSave } from '../hooks/useProfileSave';
 
 type ModelTab = 'providers' | 'profiles' | 'harnesses' | 'behavior';
 const supportsReasoningOff = (harnessId: string) => harnessId.replace(/_/g, '-') === 'deepseek-harness';
@@ -45,6 +46,7 @@ const reasoningOptions = (harnessId: string): NonNullable<ModelProfile['reasonin
 
 export const ModelsView: React.FC = () => {
   const { transport, addToast, mode, bootstrap } = useApp();
+  const profileSave = useProfileSave(transport, mode, bootstrap?.instance.id || '');
 
   const [activeTab, setActiveTab] = useState<ModelTab>('providers');
 
@@ -149,14 +151,28 @@ export const ModelsView: React.FC = () => {
   };
 
   const notifyProfileSave = (result: ModelProfile, message: string) => {
-    if (result.publicationStatus && result.publicationStatus !== 'published') {
+    if (result.currentProfileVersion != null && result.currentProfileVersion !== result.version) {
+      addToast({ type: 'warn', message: `已核对：该次保存为 v${result.version}，当前已有 v${result.currentProfileVersion}。未覆盖新版本。` });
+      setActiveTab('profiles');
+    } else if (result.publicationStatus && result.publicationStatus !== 'published') {
       addToast({ type: 'warn', message: result.publicationMessage || '配置已保存，但尚未发布到运行时。' });
       setActiveTab('profiles');
     } else addToast({ type: 'success', message });
   };
 
+  const recoverProfileSave = async (action: 'read' | 'retry') => {
+    if (profileSave.busy || savingProfile || savingProvider) return;
+    setSavingProfile(true);
+    try {
+      const result = await profileSave.recover(action);
+      if (result) notifyProfileSave(result, `已核对配置保存 v${result.version}，未重复验证模型。`);
+      await loadAll();
+    } catch (err: any) { addToast({ type: 'error', message: err.message || '原保存请求被拒绝，请核对当前版本后调整配置。' }); }
+    finally { setSavingProfile(false); }
+  };
+
   const retryProfilePublication = async (profile: ModelProfile) => {
-    if (publishingProfile || savingProfile || savingProvider) return;
+    if (publishingProfile || savingProfile || savingProvider || profileSave.pending) return;
     setPublishingProfile(profile.id);
     try {
       const result = await transport.publishProfile(profile.id, profile.version);
@@ -178,11 +194,11 @@ export const ModelsView: React.FC = () => {
   };
 
   const restoreHistory = async (entry: ModelProfile) => {
-    if (!historyProfile || savingProfile) return;
+    if (!historyProfile || savingProfile || profileSave.pending) return;
     setSavingProfile(true);
     try {
-      const result = await transport.restoreProfile(historyProfile.id, historyProfile.version, entry.version);
-      notifyProfileSave(result, `已恢复历史 v${entry.version} 的配置，仅对新任务生效`);
+      const result = await profileSave.save({ operation: 'restore', id: historyProfile.id, label: historyProfile.label, expectedVersion: historyProfile.version, historyVersion: entry.version });
+      if (result) notifyProfileSave(result, `已恢复历史 v${entry.version} 的配置，仅对新任务生效`);
       closeHistory();
       await loadAll();
     } catch (err: any) { addToast({ type: 'error', message: err.message || '恢复配置失败' }); }
@@ -526,6 +542,9 @@ export const ModelsView: React.FC = () => {
 
   const handleSaveProvider = async (action: 'save' | 'reconcile' | 'retry' = 'save') => {
     if (savingProvider) return;
+    if (targetProfileId && selectedModelId && profileSave.pending) {
+      addToast({ type: 'warn', message: '请先核对上一条配置保存结果' }); return;
+    }
     if (!providerForm.label.trim() || !providerForm.baseUrl.trim()) {
       addToast({ type: 'warn', message: '请填写服务商名称与 Base URL' });
       return;
@@ -633,11 +652,11 @@ export const ModelsView: React.FC = () => {
             return;
           }
 
-          const result = await transport.updateProfile(targetProf.id, targetProf.version, {
+          const result = await profileSave.save({ operation: 'save', id: targetProf.id, label: targetProf.label, expectedVersion: targetProf.version, patch: {
             providerId: saved.id,
             modelId: selectedModelId,
-          });
-          notifyProfileSave(result, `已将所选模型 [${selectedModelId}] 绑定并保存到策略 [${targetProf.label}] (仅对未来新任务生效)`);
+          } });
+          if (result) notifyProfileSave(result, `已将所选模型 [${selectedModelId}] 绑定并保存到策略 [${targetProf.label}] (仅对未来新任务生效)`);
         } catch (profErr: any) {
           addToast({
             type: 'error',
@@ -676,7 +695,7 @@ export const ModelsView: React.FC = () => {
 
   // Error-safe validation + save flow with pending guard (Review 2 point 4)
   const handleValidateAndSaveProfile = async () => {
-    if (savingProfile) return;
+    if (savingProfile || profileSave.pending) return;
     setSavingProfile(true);
     setProfileValidation(null);
 
@@ -694,8 +713,8 @@ export const ModelsView: React.FC = () => {
       }
 
       if (editingProfile) {
-        const result = await transport.updateProfile(editingProfile.id, editingProfile.version, profileForm);
-        notifyProfileSave(result, '模型配置策略已更新（对未来新任务生效，现有会话保持当前运行配置）');
+        const result = await profileSave.save({ operation: 'save', id: editingProfile.id, label: editingProfile.label, expectedVersion: editingProfile.version, patch: profileForm });
+        if (result) notifyProfileSave(result, '模型配置策略已更新（对未来新任务生效，现有会话保持当前运行配置）');
         setShowProfileModal(false);
         await loadAll();
       }
@@ -716,7 +735,7 @@ export const ModelsView: React.FC = () => {
   };
 
   const handleApplyHarnessMigration = async () => {
-    if (!migrationModalHarness || !migrationTargetProfileId || savingProfile) return;
+    if (!migrationModalHarness || !migrationTargetProfileId || savingProfile || profileSave.pending) return;
     const targetProf = profiles.find((p) => p.id === migrationTargetProfileId);
     if (!targetProf) return;
 
@@ -742,8 +761,8 @@ export const ModelsView: React.FC = () => {
         return;
       }
 
-      const result = await transport.updateProfile(targetProf.id, targetProf.version, updatedForm);
-      notifyProfileSave(result, `已将策略 [${targetProf.label}] 的默认 Harness 更新为 ${migrationModalHarness.name} (仅对未来新任务生效)`);
+      const result = await profileSave.save({ operation: 'save', id: targetProf.id, label: targetProf.label, expectedVersion: targetProf.version, patch: updatedForm });
+      if (result) notifyProfileSave(result, `已将策略 [${targetProf.label}] 的默认 Harness 更新为 ${migrationModalHarness.name} (仅对未来新任务生效)`);
       setMigrationModalHarness(null);
       await loadAll();
     } catch (err: any) {
@@ -769,6 +788,18 @@ export const ModelsView: React.FC = () => {
 
   return (
     <div className="space-y-6 pb-12" data-testid="models-container">
+      {profileSave.pending && <div data-testid="profile-save-recovery" role="status" className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-console-200 space-y-2 break-words">
+        <p className="font-semibold">{profileSave.busy ? '正在保存或核对配置…' : '配置保存结果尚未确认'}</p>
+        <p>{profileSave.pending.label} · 原版本 v{profileSave.pending.expectedVersion}
+          {profileSave.pending.operation === 'restore' ? ` · 恢复历史 v${profileSave.pending.historyVersion}` : ` · ${profileSave.pending.patch.modelId || ''} ${profileSave.pending.patch.harnessId || ''}`}</p>
+        <p>{profileSave.error || '核对编号已保留在当前标签页；重新加载不会自动重发保存。'}</p>
+        <p>结束核对只移除本地记录，不会撤销已发送的请求；请以当前配置和历史版本为准。</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={!canManageProfiles || profileSave.busy || savingProfile || savingProvider} onClick={() => recoverProfileSave('read')}>核对配置保存</Button>
+          <Button size="sm" variant="outline" disabled={!canManageProfiles || profileSave.busy || savingProfile || savingProvider} onClick={() => recoverProfileSave('retry')}>重试原保存</Button>
+          <Button size="sm" variant="ghost" disabled={profileSave.busy || savingProfile || savingProvider} onClick={() => { profileSave.dismiss(); void loadAll(); }}>结束本地核对</Button>
+        </div>
+      </div>}
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-console-800 pb-4">
         <div>
@@ -1020,7 +1051,7 @@ export const ModelsView: React.FC = () => {
                       <p>{prof.publicationMessage}</p>
                       {prof.publicationStatus === 'unpublished' && <>
                         <p>已发布版本：{prof.publishedVersion == null ? '无法确认' : `v${prof.publishedVersion}`} · 当前保存版本：v{prof.version}</p>
-                        <Button size="sm" variant="outline" disabled={!canManageProfiles || !!publishingProfile || savingProfile || savingProvider} onClick={() => retryProfilePublication(prof)}>
+                        <Button size="sm" variant="outline" disabled={!canManageProfiles || !!publishingProfile || savingProfile || savingProvider || !!profileSave.pending} onClick={() => retryProfilePublication(prof)}>
                           {publishingProfile === prof.id ? '正在核对发布…' : '重试发布'}
                         </Button>
                       </>}
@@ -1034,8 +1065,8 @@ export const ModelsView: React.FC = () => {
                       <Button
                         size="sm"
                         variant="secondary"
-                        disabled={!canManageProfiles}
-                        disabledReason="无模型配置权限"
+                        disabled={!canManageProfiles || !!profileSave.pending || savingProfile}
+                        disabledReason={profileSave.pending ? '请先核对原配置保存' : '无模型配置权限'}
                         onClick={() => openEditProfile(prof)}
                       >
                         <Edit2 className="w-3.5 h-3.5 mr-1" />
@@ -1143,7 +1174,7 @@ export const ModelsView: React.FC = () => {
                         <Button
                           size="sm"
                           variant={isReady ? 'secondary' : 'outline'}
-                          disabled={!isReady || !canManageProfiles}
+                          disabled={!isReady || !canManageProfiles || !!profileSave.pending}
                           disabledReason={
                             !canManageProfiles
                               ? '无配置权限'
@@ -1549,7 +1580,7 @@ export const ModelsView: React.FC = () => {
             <select
               id="provider-target-profile"
               value={targetProfileId}
-              disabled={!canManageProfiles}
+              disabled={!canManageProfiles || !!profileSave.pending}
               onChange={(e) => setTargetProfileId(e.target.value)}
               className="w-full bg-console-900 border border-console-700 rounded px-2.5 py-1.5 text-xs text-console-200 focus:border-accent focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -1812,7 +1843,7 @@ export const ModelsView: React.FC = () => {
           <p className="text-xs text-console-400">恢复仅影响新任务，运行中的任务继续使用原配置。</p>
           {profileHistory.map(entry => <div key={entry.version} className="p-3 bg-console-950 rounded border border-console-800 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-mono text-xs">v{entry.version} · {new Date(entry.updatedAt).toLocaleString("zh-CN")}</span>
-              <Button size="sm" variant="outline" disabled={!canManageProfiles || savingProfile} onClick={() => restoreHistory(entry)}>恢复 v{entry.version}</Button></div>
+              <Button size="sm" variant="outline" disabled={!canManageProfiles || savingProfile || !!profileSave.pending} onClick={() => restoreHistory(entry)}>恢复 v{entry.version}</Button></div>
             <p className="font-mono text-xs text-console-400 break-all">{entry.providerId} / {entry.modelId} / {entry.harnessId}</p>
           </div>)}
         </div>}

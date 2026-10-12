@@ -78,12 +78,14 @@ export interface Transport {
   getModelValidation(id: string): Promise<ModelValidation>;
   getModelValidationByRequest(requestId: string): Promise<ModelValidation>;
   getProfileHistory(id: string): Promise<ModelProfile[]>;
-  restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile>;
+  restoreProfile(id: string, expectedVersion: number, historyVersion: number, requestId?: string): Promise<ModelProfile>;
+  getProfileSave(requestId: string): Promise<ModelProfile>;
   publishProfile(id: string, expectedVersion: number): Promise<ModelProfile>;
   updateProfile(
     id: string,
     expectedVersion: number,
-    patch: Partial<ModelProfile>
+    patch: Partial<ModelProfile>,
+    requestId?: string
   ): Promise<ModelProfile>;
   validateProfile(
     draft: Partial<ModelProfile>
@@ -108,6 +110,18 @@ export interface Transport {
  * Mock Transport - Operates completely in-memory with persistent synthetic data for demo sessions
  */
 export class MockTransport implements Transport {
+  private profileSaves = new Map<string, { identity: string; profile: ModelProfile }>();
+  async getProfileSave(requestId: string): Promise<ModelProfile> {
+    const saved = this.profileSaves.get(requestId);
+    if (!saved) throw { code: 'SAVE_UNKNOWN', status: 404, message: '尚未查到配置保存凭据' } as ApiError;
+    return { ...saved.profile, currentProfileVersion: this.profiles.find(p => p.id === saved.profile.id)?.version };
+  }
+  private savedProfileRequest(requestId: string | undefined, identity: string): Promise<ModelProfile> | null {
+    const saved = requestId ? this.profileSaves.get(requestId) : undefined;
+    if (!saved) return null;
+    if (saved.identity !== identity) throw { code: 'IDEMPOTENCY_CONFLICT', status: 409, message: '保存编号不能用于其他配置' } as ApiError;
+    return this.getProfileSave(requestId!);
+  }
   private providerSaves = new Map<string, Provider>();
   async getProviderSave(requestId: string): Promise<Provider> {
     const saved = this.providerSaves.get(requestId);
@@ -144,11 +158,16 @@ export class MockTransport implements Transport {
     return result;
   }
   async getProfileHistory(id: string): Promise<ModelProfile[]> { return [...(this.profileHistory.get(id) || [])].reverse(); }
-  async restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile> {
+  async restoreProfile(id: string, expectedVersion: number, historyVersion: number, requestId?: string): Promise<ModelProfile> {
+    const identity = JSON.stringify(['restore', id, expectedVersion, historyVersion]);
+    const prior = this.savedProfileRequest(requestId, identity);
+    if (prior) return prior;
     const entry = this.profileHistory.get(id)?.find(profile => profile.version === historyVersion);
     if (!entry) throw new Error('未找到历史配置');
     const { providerId, modelId, harnessId, enableReasoning, reasoningEffort } = entry;
-    return this.updateProfile(id, expectedVersion, { providerId, modelId, harnessId, enableReasoning, reasoningEffort });
+    const result = await this.updateProfile(id, expectedVersion, { providerId, modelId, harnessId, enableReasoning, reasoningEffort, restoredFromVersion: historyVersion });
+    if (requestId) this.profileSaves.set(requestId, { identity, profile: { ...result } });
+    return result;
   }
 
   async getQQLogin(): Promise<QQLoginState> {
@@ -544,8 +563,12 @@ export class MockTransport implements Transport {
   async updateProfile(
     id: string,
     expectedVersion: number,
-    patch: Partial<ModelProfile>
+    patch: Partial<ModelProfile>,
+    requestId?: string
   ): Promise<ModelProfile> {
+    const identity = JSON.stringify(['save', id, expectedVersion, patch]);
+    const prior = this.savedProfileRequest(requestId, identity);
+    if (prior) return prior;
     const idx = this.profiles.findIndex((p) => p.id === id);
     if (idx === -1) {
       throw {
@@ -578,6 +601,7 @@ export class MockTransport implements Transport {
       applicationStatus: isChangingDefault ? 'future_only' : current.applicationStatus,
     };
     this.profiles[idx] = updated;
+    if (requestId) this.profileSaves.set(requestId, { identity, profile: { ...updated } });
     return updated;
   }
 
@@ -734,8 +758,11 @@ export class HttpTransport implements Transport {
     const result = await this.request<{ items: ModelProfile[] }>(`/profiles/${encodeURIComponent(id)}/history`);
     return result.items;
   }
-  async restoreProfile(id: string, expectedVersion: number, historyVersion: number): Promise<ModelProfile> {
-    return this.request(`/profiles/${encodeURIComponent(id)}/restore`, { method: 'POST', body: JSON.stringify({ expectedVersion, historyVersion }) });
+  async restoreProfile(id: string, expectedVersion: number, historyVersion: number, requestId?: string): Promise<ModelProfile> {
+    return this.request(`/profiles/${encodeURIComponent(id)}/restore`, { method: 'POST', body: JSON.stringify({ expectedVersion, historyVersion, requestId }) }, requestId ? 30000 : undefined);
+  }
+  async getProfileSave(requestId: string): Promise<ModelProfile> {
+    return this.request(`/profile-saves/${encodeURIComponent(requestId)}`);
   }
 
   async getQQLogin(): Promise<QQLoginState> { return this.request('/qq/login'); }
@@ -743,7 +770,8 @@ export class HttpTransport implements Transport {
 
   private async request<T>(
     path: string,
-    options: RequestInit = {}
+    options: RequestInit = {},
+    recoverableWriteTimeout?: number
   ): Promise<T> {
     const headers = new Headers(options.headers || {});
     headers.set('Accept', 'application/json');
@@ -754,9 +782,10 @@ export class HttpTransport implements Transport {
       headers.set('Content-Type', 'application/json');
     }
 
-    // A stalled read must release background polling. Mutations keep their
-    // existing handling; timing out a write does not prove it was not applied.
-    const readController = (options.method || 'GET').toUpperCase() === 'GET' ? new AbortController() : null;
+    // Only writes with a durable save ID opt in. A write timeout is unknown,
+    // and its caller must reconcile the receipt instead of blindly retrying.
+    const isRead = (options.method || 'GET').toUpperCase() === 'GET';
+    const readController = isRead || recoverableWriteTimeout ? new AbortController() : null;
     let readTimedOut = false;
     const abortRead = () => readController?.abort();
     if (readController && options.signal) {
@@ -766,7 +795,7 @@ export class HttpTransport implements Transport {
     const deadline = readController ? setTimeout(() => {
       readTimedOut = true;
       readController.abort();
-    }, 30000) : undefined;
+    }, recoverableWriteTimeout || 30000) : undefined;
 
     try {
       let response: Response;
@@ -814,7 +843,7 @@ export class HttpTransport implements Transport {
       const payload = await response.json();
       return payload as T;
     } catch (err) {
-      if (readTimedOut) throw { code: 'READ_TIMEOUT', message: '读取后端数据超时，请稍后刷新。', status: 408 } as ApiError;
+      if (readTimedOut) throw { code: isRead ? 'READ_TIMEOUT' : 'SAVE_RESPONSE_TIMEOUT', message: isRead ? '读取后端数据超时，请稍后刷新。' : '配置保存响应超时，保存结果尚未确认。', status: 408 } as ApiError;
       throw err;
     } finally {
       clearTimeout(deadline);
@@ -969,12 +998,13 @@ export class HttpTransport implements Transport {
   async updateProfile(
     id: string,
     expectedVersion: number,
-    patch: Partial<ModelProfile>
+    patch: Partial<ModelProfile>,
+    requestId?: string
   ): Promise<ModelProfile> {
-    return this.request<ModelProfile>(`/profiles/${id}`, {
+    return this.request<ModelProfile>(`/profiles/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      body: JSON.stringify({ expectedVersion, ...patch }),
-    });
+      body: JSON.stringify({ ...patch, expectedVersion, requestId }),
+    }, requestId ? 30000 : undefined);
   }
 
   async validateProfile(

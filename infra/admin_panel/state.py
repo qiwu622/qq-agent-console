@@ -56,6 +56,7 @@ class PanelState:
             CREATE TABLE IF NOT EXISTS profile_history(profile_id TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(profile_id,version));
             CREATE TABLE IF NOT EXISTS provider_routes(id TEXT PRIMARY KEY,scope TEXT NOT NULL,body TEXT NOT NULL,secret BLOB NOT NULL,created REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS save_receipts(request_id TEXT PRIMARY KEY,identity TEXT NOT NULL,body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS profile_save_receipts(request_id TEXT PRIMARY KEY,identity TEXT NOT NULL,body TEXT NOT NULL);
             ''')
         self.path.chmod(0o600)
 
@@ -107,10 +108,17 @@ class PanelState:
         if not isinstance(request_id, str) or not 8 <= len(request_id) <= 160:
             raise ApiFailure(400, 'REQUEST_ID_REQUIRED', '保存操作必须携带有效 requestId')
 
-    def saved_request(self, request_id, fingerprint=None, required=True):
+    @staticmethod
+    def receipt_table(kind):
+        if kind not in ('provider', 'profile'):
+            raise ValueError('Unsupported save receipt kind')
+        return 'profile_save_receipts' if kind == 'profile' else 'save_receipts'
+
+    def saved_request(self, request_id, fingerprint=None, required=True, *, kind='provider'):
         self.validate_save_id(request_id)
+        table = self.receipt_table(kind)
         with self.db() as db:
-            row = db.execute('SELECT identity,body FROM save_receipts WHERE request_id=?', (request_id,)).fetchone()
+            row = db.execute(f'SELECT identity,body FROM {table} WHERE request_id=?', (request_id,)).fetchone()
         if not row:
             if required:
                 raise ApiFailure(404, 'SAVE_UNKNOWN', '尚未查到保存凭据；不能据此断定保存失败')
@@ -119,13 +127,14 @@ class PanelState:
             raise ApiFailure(409, 'IDEMPOTENCY_CONFLICT', '相同保存编号不能用于不同请求')
         return json.loads(row['body'])
 
-    def put(self, kind, item_id, body, expected=None, secret=None, create=False, receipt=None):
+    def put(self, kind, item_id, body, expected=None, secret=None, create=False, receipt=None, route=None):
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             if receipt is not None:
                 request_id, fingerprint = receipt
                 self.validate_save_id(request_id)
-                prior = db.execute('SELECT identity,body FROM save_receipts WHERE request_id=?', (request_id,)).fetchone()
+                table = self.receipt_table(kind)
+                prior = db.execute(f'SELECT identity,body FROM {table} WHERE request_id=?', (request_id,)).fetchone()
                 if prior:
                     if not hmac.compare_digest(prior['identity'], fingerprint):
                         raise ApiFailure(409, 'IDEMPOTENCY_CONFLICT', '相同保存编号不能用于不同请求')
@@ -136,6 +145,10 @@ class PanelState:
             if expected is not None and (not old or old['version'] != expected):
                 raise ApiFailure(409, 'VERSION_CONFLICT', '记录已更新，请刷新后再保存')
             clean = dict(body)
+            if route is not None:
+                if kind != 'profile':
+                    raise ValueError('Only profiles may create a route')
+                clean['runtimeModelId'] = self.create_route(*route, db=db)
             for key in ('apiKey', 'secret', 'expectedVersion'):
                 clean.pop(key, None)
             clean.update(id=item_id, version=old['version'] + 1 if old else 1, updatedAt=now_iso())
@@ -144,7 +157,7 @@ class PanelState:
                 db.execute('INSERT OR IGNORE INTO profile_history VALUES(?,?,?,?)', (item_id, old['version'], old['body'], time.time()))
             db.execute('INSERT OR REPLACE INTO entities VALUES(?,?,?,?,?)', (kind, item_id, json.dumps(clean, ensure_ascii=False), clean['version'], encrypted))
             if receipt is not None:
-                db.execute('INSERT INTO save_receipts VALUES(?,?,?)', (request_id, fingerprint, json.dumps(clean, ensure_ascii=False)))
+                db.execute(f'INSERT INTO {table} VALUES(?,?,?)', (request_id, fingerprint, json.dumps(clean, ensure_ascii=False)))
         return clean
 
     def profile_history(self, profile_id):
@@ -152,7 +165,7 @@ class PanelState:
             rows = db.execute('SELECT body FROM profile_history WHERE profile_id=? ORDER BY version DESC LIMIT 30', (profile_id,)).fetchall()
         return [json.loads(row['body']) for row in rows]
 
-    def create_route(self, scope, provider, model, fingerprint):
+    def create_route(self, scope, provider, model, fingerprint, *, db=None):
         """Immutable per-profile endpoint and credential. Never consult a mutable provider while forwarding."""
         if scope not in ('admin', 'public') or provider['protocol'] != 'openai_compatible':
             raise ApiFailure(422, 'ROUTE_UNSUPPORTED', '该执行器路由仅支持管理员或公共 Responses 协议')
@@ -163,9 +176,12 @@ class PanelState:
         value = dict(providerId=provider['id'], modelId=model, baseUrl=provider['baseUrl'],
                      protocol=provider['protocol'], trustedLocalEndpoint=bool(provider.get('trustedLocalEndpoint')),
                      fingerprint=fingerprint)
-        with self.db() as db:
-            db.execute('INSERT INTO provider_routes VALUES(?,?,?,?,?)',
-                       (route_id, scope, json.dumps(value), self.vault.encrypt(key.encode()), time.time()))
+        values = (route_id, scope, json.dumps(value), self.vault.encrypt(key.encode()), time.time())
+        if db is not None:
+            db.execute('INSERT INTO provider_routes VALUES(?,?,?,?,?)', values)
+        else:
+            with self.db() as connection:
+                connection.execute('INSERT INTO provider_routes VALUES(?,?,?,?,?)', values)
         return route_id
 
     def route(self, route_id, scope):

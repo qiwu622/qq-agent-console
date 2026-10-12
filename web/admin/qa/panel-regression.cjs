@@ -56,9 +56,10 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
     if (p === '/profiles') return ok({ items: state.profiles });
     if (p === '/model-validations' || p.startsWith('/model-validations/')) return ok({ id: 'qa-validation', status: capabilityFailure ? 'failed' : 'passed', level: 'provider_endpoint', executorStatus: 'not_verified', checks: ['text', 'tools', 'images'].map(capability => ({ capability, status: capabilityFailure && capability === 'tools' ? 'failed' : 'passed', durationMs: 600, message: 'Synthetic validation result' })) });
     if (p.endsWith('/history')) return ok({ items: [{ ...state.profiles[0], version: 1, modelId: 'previous-model' }] });
-    if (p.endsWith('/restore')) return ok({ ...state.profiles[0], version: 3, modelId: 'previous-model', applicationStatus: 'future_only' });
+    if (p.endsWith('/restore')) { state.profiles[0] = { ...state.profiles[0], version: body.expectedVersion + 1, restoredFromVersion: body.historyVersion, modelId: 'previous-model', applicationStatus: 'future_only' }; return ok(state.profiles[0]); }
+    if (p.startsWith('/profile-saves/')) return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'No saved request in this fixture' } }) });
     if (p === '/profiles/validate') { if (failValidation) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'UNAVAILABLE', message: 'QA validation unavailable' } }) }); return ok({ compatible: true, warnings: [], fieldErrors: {} }); }
-    if (p.startsWith('/profiles/') && req.method() === 'PUT') { const i = state.profiles.findIndex(x => x.id === p.split('/')[2]); state.profiles[i] = { ...state.profiles[i], ...body, applicationStatus: 'future_only' }; return ok(state.profiles[i]); }
+    if (p.startsWith('/profiles/') && req.method() === 'PUT') { const i = state.profiles.findIndex(x => x.id === p.split('/')[2]); state.profiles[i] = { ...state.profiles[i], ...body, version: body.expectedVersion + 1, applicationStatus: 'future_only' }; return ok(state.profiles[i]); }
     if (p === '/behavior/policy') return ok(F.MOCK_BEHAVIOR_POLICY);
     if (p === '/knowledge') return ok({ items: F.MOCK_KNOWLEDGE });
     if (p === '/system') return ok(F.MOCK_SYSTEM_INFO);
@@ -70,8 +71,204 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
   return state;
 }
 
+async function startProfileSaveFlow(page, state, flow) {
+  await page.goto(base + '/?tab=models');
+  if (flow === 'binding') {
+    await page.getByRole('button', { name: '添加服务商' }).click(); const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('服务商名称', { exact: true }).fill('Save Recovery Provider');
+    await dialog.getByLabel(/API Base URL/).fill('https://recovery.qa.invalid/v1');
+    await dialog.locator('input[type=password]').fill('fake-recovery-key');
+    await dialog.getByRole('button', { name: '获取可用模型', exact: true }).click();
+    await dialog.getByText('QA Fetched Model', { exact: true }).click();
+    await dialog.locator('#provider-target-profile').selectOption(state.profiles[0].id);
+    await dialog.getByRole('button', { name: '保存服务商', exact: true }).click();
+  } else if (flow === 'harness') {
+    await page.getByRole('button', { name: 'Harness 注册表', exact: true }).click();
+    await page.getByRole('button', { name: '设为默认执行器', exact: true }).nth(1).click();
+    await page.getByRole('button', { name: '校验并保存配置', exact: true }).click();
+  } else {
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    await page.getByRole('button', { name: flow === 'restore' ? '历史配置' : '调整配置', exact: true }).first().click();
+    await page.getByRole('button', { name: flow === 'restore' ? '恢复 v1' : '验证并保存策略', exact: true }).click();
+  }
+}
+
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('profile-save-dismiss-only-clears-local-record', async page => {
+    const state = await liveApi(page); let writes = 0;
+    await page.route('**/admin/api/v1/profiles/*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      writes++; return route.abort('connectionfailed');
+    });
+    await page.setViewportSize({ width: 390, height: 500 });
+    await startProfileSaveFlow(page, state, 'profile');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const recovery = page.getByTestId('profile-save-recovery');
+    await recovery.getByText('配置保存结果尚未确认', { exact: true }).waitFor();
+    await recovery.scrollIntoViewIfNeeded();
+    await recovery.getByRole('button', { name: '核对配置保存' }).click({ trial: true });
+    await recovery.getByRole('button', { name: '重试原保存' }).click({ trial: true });
+    await page.screenshot({ path: path.join(output, 'profile-save-recovery-mobile-day.png'), fullPage: true });
+    await page.getByTestId('theme-toggle').click();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('header')).backgroundColor === 'rgb(11, 17, 30)');
+    await page.screenshot({ path: path.join(output, 'profile-save-recovery-mobile-night.png'), fullPage: true });
+    await recovery.getByRole('button', { name: '结束本地核对' }).click();
+    await recovery.waitFor({ state: 'hidden' });
+    assert.equal(writes, 1); assert.equal(state.calls.filter(c => c.path === '/model-validations').length, 1);
+    assert.equal(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('qq-profile-save:')).length), 0);
+  });
+  await run('profile-save-retry-rejection-cannot-discard-unknown-original', async page => {
+    const state = await liveApi(page); let original, committed = false, writes = 0;
+    await page.route('**/admin/api/v1/profiles/*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      writes++; original ||= route.request().postDataJSON();
+      return writes === 1 ? route.abort('connectionfailed') : route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { code: 'CSRF_REJECTED', message: 'Retry rejected; original still pending' } }) });
+    });
+    await page.route('**/admin/api/v1/profile-saves/*', route => committed
+      ? route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...state.profiles[0], ...original, version: original.expectedVersion + 1, publicationStatus: 'published' }) })
+      : route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Not committed yet' } }) }));
+    await startProfileSaveFlow(page, state, 'profile');
+    const recovery = page.getByTestId('profile-save-recovery');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await recovery.getByRole('button', { name: '重试原保存' }).click();
+    await recovery.getByText('配置保存结果尚未确认', { exact: true }).waitFor();
+    committed = true;
+    await recovery.getByRole('button', { name: '核对配置保存' }).click();
+    await recovery.waitFor({ state: 'hidden' });
+    assert.equal(writes, 2); assert.equal(state.calls.filter(c => c.path === '/model-validations').length, 1);
+  });
+  for (const flow of ['harness', 'restore', 'binding']) await run(`profile-save-not-received-retry-${flow}`, async page => {
+    const state = await liveApi(page); const writes = [];
+    const save = route => {
+      const body = route.request().postDataJSON(); writes.push(body);
+      if (writes.length === 1) return route.abort('connectionfailed');
+      state.profiles[0] = { ...state.profiles[0], ...body, version: body.expectedVersion + 1, restoredFromVersion: body.historyVersion, publicationStatus: 'published', applicationStatus: 'future_only' };
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(state.profiles[0]) });
+    };
+    await page.route('**/admin/api/v1/profiles/*', route => route.request().method() === 'PUT' ? save(route) : route.fallback());
+    await page.route('**/admin/api/v1/profiles/*/restore', save);
+    await startProfileSaveFlow(page, state, flow);
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const recovery = page.getByTestId('profile-save-recovery');
+    await recovery.getByRole('button', { name: '重试原保存' }).click();
+    await recovery.waitFor({ state: 'hidden' });
+    assert.equal(writes.length, 2); assert.deepEqual(writes[0], writes[1]);
+    assert.equal(state.calls.filter(c => c.path === '/model-validations').length, flow === 'restore' ? 0 : 1);
+    assert.equal(state.calls.filter(c => c.path === '/providers' && c.method === 'POST').length, flow === 'binding' ? 1 : 0);
+  });
+  for (const scenario of ['committed', 'not-received', 'superseded', 'wrong-receipt']) await run(`profile-save-recovery-reload-${scenario}`, async page => {
+    const state = await liveApi(page); const writes = []; let receipt, lookupReady = false, lookups = 0;
+    const originalVersion = state.profiles[0].version;
+    await page.route('**/admin/api/v1/profiles/*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      const draft = route.request().postDataJSON(); writes.push(draft);
+      if (scenario !== 'not-received' || writes.length > 1) {
+        receipt = { ...state.profiles[0], ...draft, version: originalVersion + 1, publicationStatus: 'published', applicationStatus: 'future_only' };
+        state.profiles[0] = clone(receipt);
+      }
+      return writes.length === 1 ? route.abort('connectionfailed') : route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) });
+    });
+    await page.route('**/admin/api/v1/profile-saves/*', route => {
+      lookups++;
+      assert.equal(new URL(route.request().url()).pathname.split('/').pop(), writes[0].requestId);
+      if (!lookupReady && scenario === 'wrong-receipt') return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...receipt, id: 'wrong-profile' }) });
+      if (!lookupReady) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'UNAVAILABLE', message: 'Lookup temporarily unavailable' } }) });
+      if (!receipt) return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Unknown' } }) });
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...receipt, currentProfileVersion: state.profiles[0].version }) });
+    });
+    await page.setViewportSize({ width: 390, height: 700 });
+    await startProfileSaveFlow(page, state, 'profile');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const recovery = page.getByTestId('profile-save-recovery');
+    await recovery.getByText('配置保存结果尚未确认', { exact: true }).waitFor();
+    assert.equal(writes.length, 1);
+    const probes = state.calls.filter(c => c.path === '/model-validations').length;
+    const stored = await page.evaluate(() => Object.entries(sessionStorage).filter(([key]) => key.startsWith('qq-profile-save:')));
+    assert.equal(stored.length, 1); assert.equal(JSON.parse(stored[0][1]).requestId, writes[0].requestId);
+    assert(!stored[0][1].includes('apiKey'));
+    await page.reload(); await recovery.getByRole('button', { name: '核对配置保存' }).waitFor();
+    assert.equal(writes.length, 1, 'reload must not replay a save');
+    await page.getByRole('button', { name: /模型配置.*Profiles/ }).click();
+    assert(await page.getByRole('button', { name: '调整配置', exact: true }).first().isDisabled());
+    if (scenario === 'wrong-receipt') {
+      await recovery.getByRole('button', { name: '重试原保存' }).click();
+      await recovery.getByRole('button', { name: '重试原保存' }).waitFor({ state: 'visible' });
+      assert.equal(writes.length, 1, 'mismatched receipt cannot authorize retry');
+    }
+    lookupReady = true;
+    if (scenario === 'superseded') state.profiles[0] = { ...state.profiles[0], version: originalVersion + 2, modelId: 'later-editor-model' };
+    if (scenario === 'not-received') {
+      await recovery.getByRole('button', { name: '核对配置保存' }).click();
+      await recovery.getByText('配置保存结果尚未确认', { exact: true }).waitFor();
+      assert.equal(writes.length, 1);
+      await recovery.getByRole('button', { name: '重试原保存' }).click();
+    } else await recovery.getByRole('button', { name: '核对配置保存' }).click();
+    await recovery.waitFor({ state: 'hidden' });
+    if (scenario === 'superseded') { await page.getByText(/当前已有 v.*未覆盖新版本/).waitFor(); assert.equal(state.profiles[0].modelId, 'later-editor-model'); }
+    assert.equal(state.calls.filter(c => c.path === '/model-validations').length, probes);
+    assert.equal(writes.length, scenario === 'not-received' ? 2 : 1);
+    if (writes.length === 2) assert.deepEqual(writes[1], writes[0]);
+    assert(lookups >= 2);
+    assert.equal(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('qq-profile-save:')).length), 0);
+  });
+  for (const status of [422, 503, 200]) await run(`profile-save-error-reconcile-${status}`, async page => {
+    const state = await liveApi(page); let receipt, writes = 0;
+    await page.route('**/admin/api/v1/profiles/*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      writes++;
+      if (status !== 422) { receipt = { ...state.profiles[0], ...route.request().postDataJSON(), version: state.profiles[0].version + 1, publicationStatus: 'unpublished', applicationStatus: 'failed', publicationMessage: '配置已保存，但尚未发布' }; state.profiles[0] = receipt; }
+      return route.fulfill({ status, contentType: 'application/json', body: status === 200 ? '{}' : JSON.stringify({ error: { code: 'SAVE_REJECTED', message: 'QA save rejected' } }) });
+    });
+    await page.route('**/admin/api/v1/profile-saves/*', route => receipt
+      ? route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) })
+      : route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Unknown' } }) }));
+    await startProfileSaveFlow(page, state, 'profile');
+    if (status === 422) { await page.getByText('QA save rejected', { exact: true }).waitFor(); assert(await page.getByRole('dialog').locator('#profile-model-input').isEnabled()); }
+    else { await page.getByRole('dialog').waitFor({ state: 'hidden' }); await page.getByText('配置已保存，但尚未发布', { exact: true }).first().waitFor(); }
+    assert.equal(await page.getByTestId('profile-save-recovery').count(), 0); assert.equal(writes, 1);
+  });
+  await run('profile-save-hanging-response-timeout-reconciles', async page => {
+    const state = await liveApi(page); let receipt, writes = 0, held;
+    await page.clock.install();
+    await page.route('**/admin/api/v1/profiles/*', route => {
+      if (route.request().method() !== 'PUT') return route.fallback();
+      writes++; held = route;
+      receipt = { ...state.profiles[0], ...route.request().postDataJSON(), version: state.profiles[0].version + 1, publicationStatus: 'published', applicationStatus: 'future_only' };
+      state.profiles[0] = receipt;
+    });
+    await page.route('**/admin/api/v1/profile-saves/*', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) }));
+    await startProfileSaveFlow(page, state, 'profile');
+    await page.waitForFunction(() => document.querySelector('[data-testid="profile-save-recovery"]'));
+    await page.clock.fastForward(31000);
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(writes, 1); assert.equal(await page.getByTestId('profile-save-recovery').count(), 0);
+    await held.abort().catch(() => {});
+  });
+  for (const flow of ['profile', 'harness', 'restore', 'binding']) await run(`profile-save-receipt-lost-${flow}`, async page => {
+    const state = await liveApi(page); let saves = 0, lookups = 0, receipt, request;
+    const originalVersion = state.profiles[0].version;
+    const save = route => {
+      saves++; request = route.request().postDataJSON();
+      receipt = { ...state.profiles[0], ...request, version: originalVersion + 1, currentProfileVersion: originalVersion + 1, publicationStatus: 'published', applicationStatus: 'future_only' };
+      if (flow === 'restore') receipt.restoredFromVersion = request.historyVersion;
+      state.profiles[0] = receipt;
+      return route.abort('connectionfailed');
+    };
+    await page.route('**/admin/api/v1/profiles/*', route => route.request().method() === 'PUT' ? save(route) : route.fallback());
+    await page.route('**/admin/api/v1/profiles/*/restore', save);
+    await page.route('**/admin/api/v1/profile-saves/*', route => {
+      lookups++;
+      assert.equal(new URL(route.request().url()).pathname.split('/').pop(), request.requestId);
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) });
+    });
+    await startProfileSaveFlow(page, state, flow);
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(saves, 1); assert.equal(lookups, 1); assert(request.requestId);
+    assert.equal(state.calls.filter(c => c.path === '/model-validations').length, flow === 'restore' ? 0 : 1);
+    assert.equal(state.calls.filter(c => c.path === '/providers' && c.method === 'POST').length, flow === 'binding' ? 1 : 0);
+    assert.equal(await page.getByTestId('profile-save-recovery').count(), 0);
+  });
   for (const outcome of ['published', 'unknown', 'conflict']) await run(`fourhour-profile-republish-${outcome}`, async page => {
     const state = await liveApi(page); let publishes = 0;
     state.profiles[0] = { ...state.profiles[0], publicationStatus: 'unpublished', publicationMessage: '配置已保存，尚未发布。', applicationStatus: 'failed' };
@@ -108,6 +305,7 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
       state.profiles[0] = { ...state.profiles[0], ...route.request().postDataJSON(), version: originalVersion + 1,
         applicationStatus: 'failed', publicationStatus: 'unpublished', publishedVersion: originalVersion,
         publicationMessage: '配置已保存，但运行时尚未收到此版本；后续任务不能保证使用该配置。请重试发布。' };
+      if (flow === 'restore') state.profiles[0].restoredFromVersion = route.request().postDataJSON().historyVersion;
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify(state.profiles[0]) });
     };
     await page.route('**/admin/api/v1/profiles/*', route => route.request().method() === 'PUT' ? failPublication(route) : route.fallback());

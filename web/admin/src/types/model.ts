@@ -66,6 +66,8 @@ export interface ModelProfile {
   publicationStatus?: 'published' | 'unpublished' | 'disabled';
   publishedVersion?: number | null;
   publicationMessage?: string | null;
+  currentProfileVersion?: number;
+  restoredFromVersion?: number;
   version: number;
   updatedAt: string;
 }
