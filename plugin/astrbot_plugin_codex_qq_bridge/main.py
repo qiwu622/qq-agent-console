@@ -273,7 +273,7 @@ class CodexQQBridgePlugin(Star):
                 self._record_incoming, event, umo, scope, peer_id, sender_id, clean_text, sources, dispatch,
             ))
             try:
-                chat, message_row_id, claimed = await asyncio.shield(recording)
+                chat, message_row_id, claimed, dispatch = await asyncio.shield(recording)
             except asyncio.CancelledError:
                 await recording  # Do not release the ordering lock while its write is still running.
                 raise
@@ -285,10 +285,6 @@ class CodexQQBridgePlugin(Star):
                 event.stop_event()
             return
 
-        if watch and claimed:
-            # Reserve a counted, persistent watch delivery before starting the actor.
-            if not self._conversation_state().consume_watch(watch, message_row_id) and not mentioned:
-                return
         if not claimed:
             event.stop_event()
             return
@@ -1985,19 +1981,31 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
     def _record_incoming(self, event, umo, scope, peer_id, sender_id, text, sources, dispatch):
         chat = self.store.ensure_chat(umo, scope, peer_id)
         row_id = self._cache_message(event, umo, sender_id, text, sources)
+        state = self._conversation_state()
+        watch = state.active_watch(umo, sender_id) if scope == 'group' else None
+        direct = should_dispatch(scope, mentioned=self._mentions_bot(event), event=event)
+        # Re-check after durable recording: a watch may start or expire while
+        # ingestion waits for disk I/O. Only one path admits and counts a message.
+        dispatch = direct or bool(watch)
         live = self.config.get('group_live_inbox',True) if scope=='group' else self.config.get('private_live_inbox',True)
         if dispatch and live and (text or sources) and text.strip('。？！?! ') not in ('任务面板','任务列表','当前任务','任务进度') and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
-            watch=self._conversation_state().active_watch(umo,sender_id) if scope=='group' else None
-            target=watch['task_id'] if watch else None
+            target = None
             for component in event.get_messages():
                 if isinstance(component,Comp.Reply):
                     source=self.store.message_detail(umo,str(component.id))
                     if source and source['sender_id']==sender_id:
-                        item=self._conversation_state().item(source['id'])
+                        item=state.item(source['id'])
                         if item:target=item['task_id']
-            try:self._conversation_state().admit(row_id,task_id=target)
+            try:
+                watched = bool(watch and state.watch_matches_request(watch, text, target))
+                if watched and state.consume_watch(watch, row_id):
+                    pass
+                elif watched and not direct:
+                    dispatch = False
+                else:
+                    state.admit(row_id, task_id=target)
             except ValueError as exc:chat['_admission_error']=str(exc)
-        return chat, row_id, self.store.claim_request(row_id) if dispatch else False
+        return chat, row_id, self.store.claim_request(row_id) if dispatch else False, dispatch
 
     async def _maintain_conversations(self):
         while True:

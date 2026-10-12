@@ -74,7 +74,8 @@ class ConversationState(TaskLedger):
             has_files = bool(db.execute('SELECT 1 FROM attachments WHERE message_row_id=?', (row_id,)).fetchone())
             candidates = [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE umo=? AND owner=? AND external=0 AND status IN ('queued','running','waiting','blocked','recovering') ORDER BY updated_at DESC", (msg['umo'], msg['sender_id']))]
             selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',msg['text'],re.I)
-            if selected:task_id=selected.group(1).lower()
+            if NEW_TASK.search(msg['text']):task_id=None
+            elif selected:task_id=selected.group(1).lower()
             if task_id and not any(t['id'] == task_id for t in candidates):
                 raise ValueError('follow-up task is not active in this sender/window')
             if not task_id and not NEW_TASK.search(msg['text']):
@@ -215,9 +216,10 @@ class ConversationState(TaskLedger):
             raise ValueError('监听只能绑定本窗口当前未完成任务')
         seconds, count = max(1,min(int(seconds),300)), max(1,min(int(count),12))
         with self.db() as db:
-            db.execute('INSERT OR IGNORE INTO followup_watches(id,umo,sender_id,task_id,origin_row,expires_at,max_messages) VALUES(?,?,?,?,?,?,?)', (uuid.uuid4().hex,umo,task['owner'],task_id,origin_row,self.clock()+seconds,count))
-        # A duplicate start never extends time or resets the message budget.
-        self.update(task_id,status='waiting',progress='等待用户后续材料')
+            inserted = db.execute('INSERT OR IGNORE INTO followup_watches(id,umo,sender_id,task_id,origin_row,expires_at,max_messages) VALUES(?,?,?,?,?,?,?)', (uuid.uuid4().hex,umo,task['owner'],task_id,origin_row,self.clock()+seconds,count)).rowcount
+            if inserted:
+                db.execute("UPDATE tracked_tasks SET status='waiting',progress='等待用户后续材料',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled','failed','interrupted')", (self.clock(),task_id))
+        # A duplicate start never changes task state, extends time or resets budget.
         return self.watch_status(umo,task_id)
 
     def stop_watch(self, umo, task_id):
@@ -244,6 +246,14 @@ class ConversationState(TaskLedger):
         # Ambiguous watches require a new explicit mention rather than guessing.
         return dict(rows[0]) if len(rows)==1 else None
 
+    @staticmethod
+    def watch_matches_request(watch, text, task_id=None):
+        if NEW_TASK.search(text):
+            return False
+        selected = re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b', text, re.I)
+        target = selected.group(1).lower() if selected else task_id
+        return not target or target == watch['task_id']
+
     def consume_watch(self, watch, row_id):
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -251,10 +261,19 @@ class ConversationState(TaskLedger):
             m=db.execute('SELECT * FROM messages WHERE id=?',(row_id,)).fetchone()
             if not w or not m or w['state']!='active' or self.clock()>=w['expires_at'] or w['received']>=w['max_messages']: return False
             if m['umo']!=w['umo'] or m['sender_id']!=w['sender_id'] or row_id<=w['origin_row']: return False
+            if not self.watch_matches_request(w, m['text']): return False
+            task=db.execute("SELECT 1 FROM tracked_tasks WHERE id=? AND umo=? AND owner=? AND external=0 AND status IN ('queued','running','waiting','blocked','recovering')", (w['task_id'],w['umo'],w['sender_id'])).fetchone()
+            previous=db.execute('SELECT task_id,state FROM conversation_inbox WHERE message_row_id=?', (row_id,)).fetchone()
+            if not task or (previous and (previous['task_id']!=w['task_id'] or previous['state'] in ('completed','cancelled','failed'))): return False
             inserted=db.execute('INSERT OR IGNORE INTO followup_consumed VALUES(?,?)',(w['id'],row_id)).rowcount
             if not inserted: return False
+            # Admission and the finite watch budget are one commit. A database
+            # failure cannot consume a message without recording its task.
+            if not previous:
+                db.execute('INSERT INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,w['umo'],w['sender_id'],w['task_id'],self.clock()))
+                db.execute("UPDATE tracked_tasks SET status='queued',updated_at=? WHERE id=?", (self.clock(),w['task_id']))
+                db.execute('INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?,?,?,?)', (w['task_id'],'received',safe_text(f"message_id={m['message_id']}",600),self.clock()))
             db.execute("UPDATE followup_watches SET received=received+1,state=CASE WHEN received+1>=max_messages THEN 'limit' ELSE state END WHERE id=?",(w['id'],))
-        self.admit(row_id,task_id=w['task_id'])
         return True
 
     def backfill_watch(self, watch):
