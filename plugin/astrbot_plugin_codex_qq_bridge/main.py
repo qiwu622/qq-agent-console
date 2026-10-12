@@ -608,21 +608,49 @@ class CodexQQBridgePlugin(Star):
         return {'text':'已引用原消息发送。','image_urls':[]}
 
     async def _send_group_result(self, inbox, chat, result):
+        failed_tasks = set()
+
+        async def deliver(item, args):
+            if item['task_id'] in failed_tasks:
+                return
+            try:
+                await self._group_reply(chat['umo'], inbox, args)
+            except Exception as exc:
+                # One person's invalid answer or lost receipt must not discard
+                # the already-generated results and terminal events of others.
+                failed_tasks.add(item['task_id'])
+                reason = sanitise_error(exc, 300) or 'QQ 发送没有取得确认，请先核对回执'
+                for target in inbox.items.values():
+                    if target['task_id'] == item['task_id'] and not target['done'] and (target['seen'] or target is item):
+                        target['proposed_final'] = False
+                        inbox.mark(target, 'blocked', reason)
+                self.store.audit('group_reply_blocked', f"task_id={item['task_id']} reason={reason}",
+                                 umo=chat['umo'], sender_id=item['sender_id'])
+                try:
+                    # Use the same durable outbox guard. An uncertain previous
+                    # send prevents even an error notice from being sent again.
+                    await self._group_reply(chat['umo'], inbox, {
+                        'message_id':item['message_id'], 'reply_id':'final-error', 'kind':'error',
+                        'text':'任务尚未完成：'+reason+'。请求和进度已保留。'})
+                except Exception:
+                    pass  # Keep the blocked task and original uncertain receipt.
+
         text = str(result.text or '').strip()
         for message_id, body in re.findall(r'\[\[QQ_MESSAGE:([^\]]+)\]\](.*?)\[\[/QQ_MESSAGE\]\]', text, re.S):
             item = inbox.items.get(message_id.strip())
             if item and not item['done'] and not item.get('proposed_final'):
-                await self._group_reply(chat['umo'], inbox, {'message_id':item['message_id'], 'text':body.strip(),
-                                        'reply_id':'final', 'done':True})
+                await deliver(item, {'message_id':item['message_id'], 'text':body.strip(),
+                                     'reply_id':'final', 'done':True})
         pending = [inbox.items[x] for x in chat['_group_batch'] if not inbox.items[x]['done'] and not inbox.items[x].get('proposed_final') and inbox.items[x]['status'] in ('running','queued')]
         if len({x['task_id'] for x in pending}) == 1 and pending and text and text != 'GROUP_DONE' and '[[QQ_MESSAGE:' not in text:
             # Safe compatibility path for a single recipient, never guess in a multi-user batch.
-            await self._group_reply(chat['umo'],inbox,{'message_id':pending[0]['message_id'], 'text':text,
+            await deliver(pending[0], {'message_id':pending[0]['message_id'], 'text':text,
                 'reply_id':'final','kind':getattr(result,'outcome','final')})
         for item in inbox.items.values():
             if item.get('proposed_final') and getattr(result,'terminal',False):
                 inbox.mark(item,'completed')
                 self._conversation_state().receipt(item['task_id'],'terminal',getattr(result,'turn_id','') or result.session_id)
+        return not failed_tasks
 
     def _stored_sources(self, umo, row_id):
         with self.store._connect() as db:
@@ -861,7 +889,10 @@ class CodexQQBridgePlugin(Star):
                 )
                 return
             if inbox:
-                await self._send_group_result(inbox, chat, result)
+                if not await self._send_group_result(inbox, chat, result):
+                    if task:
+                        self.store.update_admin_task(task['id'], status='waiting', progress='本轮答复未能全部确认，请核对任务记录与 QQ 回执')
+                    return False
             else:
                 await self._send_result(event, result)
             if task:

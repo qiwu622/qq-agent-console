@@ -91,5 +91,95 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['run_id'] for row in rows], ['run-1','run-2'])
         self.assertTrue(all(not json.loads(row['snapshot'])['sharedRun'] for row in rows))
 
+    async def test_one_lost_delivery_receipt_does_not_discard_other_peoples_results(self):
+        self.plugin.config['group_live_inbox'] = True
+        first, second = base.Event(1, sender='alice'), base.Event(2, sender='bob')
+        attempts = []
+        async def lose_receipt(chain):
+            attempts.append(chain)
+            first.sent.append(chain)  # Gateway accepted it, but its response was lost.
+            raise TimeoutError('simulated lost QQ receipt')
+        first.send = lose_receipt
+        async def run(**kwargs):
+            self.calls.append(kwargs);self.entered.set();await self.release.wait()
+            inbox=kwargs['chat']['_group_inbox'];inbox.snapshot()
+            return base.runtime_mod.BridgeResult(text='[[QQ_MESSAGE:1]]answer-alice[[/QQ_MESSAGE]][[QQ_MESSAGE:2]]answer-bob[[/QQ_MESSAGE]]',session_id='direct',terminal=True,turn_id='final-batch')
+        self.plugin.runtime.run = run
+        self.submit(first);await self.entered.wait()
+        await self.plugin.bridge_all_messages(second);await self.drain()
+        state=self.plugin._conversation_state()
+        tasks={task['owner']:task for task in state.list(first.unified_msg_origin)}
+        self.assertEqual(set(tasks),{'alice','bob'})
+        self.assertEqual(len(self.calls),1,'already generated results must not be regenerated')
+        self.assertEqual(len(attempts),1,'uncertain delivery must not trigger another QQ send')
+        self.assertEqual(len(second.sent),1)
+        self.assertEqual(second.sent[0].chain[0].id,'2')
+        self.assertEqual(second.sent[0].chain[-1].text,'answer-bob')
+        self.assertEqual(tasks['alice']['status'],'blocked')
+        self.assertEqual(tasks['bob']['status'],'completed')
+        self.assertTrue(state.receipts(tasks['bob']['id'],'terminal'))
+        with state.db() as db:
+            self.assertEqual(db.execute("SELECT state FROM qq_reply_outbox WHERE task_id=?",(tasks['alice']['id'],)).fetchone()[0],'sending')
+        reopened=base.state_module.ConversationState(self.plugin.store.path)
+        with self.assertRaisesRegex(RuntimeError,'未确认'):
+            reopened.reserve_reply(first.unified_msg_origin,tasks['alice']['id'],'1','new-reply-id','changed-body','final')
+
+    async def test_private_lost_receipt_does_not_send_an_extra_failure_notice(self):
+        self.plugin.config['private_live_inbox']=True
+        event=base.Event(1,sender='admin',group='',text='计算 17×23')
+        event.unified_msg_origin='qq:FriendMessage:admin'
+        event.get_session_id=lambda:'admin'
+        attempts=[]
+        async def lose_receipt(chain):
+            attempts.append(chain);raise TimeoutError('simulated lost private receipt')
+        async def run(**kwargs):
+            self.calls.append(kwargs)
+            return base.runtime_mod.BridgeResult(text='391',session_id='private',terminal=True,turn_id='private-final')
+        event.send=lose_receipt;self.plugin.runtime.run=run
+        self.submit(event);await self.drain()
+        self.assertEqual(len(attempts),1)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.plugin._conversation_state().list(event.unified_msg_origin)[0]['status'],'blocked')
+        self.assertEqual(self.plugin._active_events,{})
+
+    async def test_pc_admin_delivery_failure_leaves_legacy_task_waiting(self):
+        self.plugin.config['private_live_inbox']=True
+        event=base.Event(1,sender='admin',group='',text='计算 17×23')
+        event.unified_msg_origin='qq:FriendMessage:admin';event.get_session_id=lambda:'admin'
+        self.plugin.store.ensure_chat(event.unified_msg_origin,'private','admin')
+        self.plugin.store.set_mode(event.unified_msg_origin,'pc_admin')
+        task=self.plugin.store.create_admin_task(event.unified_msg_origin,'p','calculation','simulated')
+        self.plugin._ensure_admin_context=lambda *args:(object(),task)
+        self.plugin._project_payload=lambda *args:{}
+        self.plugin._build_prompt=lambda *args:'isolated goal'
+        async def lose_receipt(chain):raise TimeoutError('simulated receipt loss')
+        async def run(**kwargs):return base.runtime_mod.BridgeResult(text='391',session_id='pc',terminal=True,turn_id='pc-final')
+        event.send=lose_receipt;self.plugin.runtime.run=run
+        self.submit(event);await self.drain()
+        self.assertEqual(self.plugin.store.get_admin_task(task['id'])['status'],'waiting')
+
+    async def test_invalid_middle_answer_keeps_other_recipients_terminal_confirmation(self):
+        self.plugin.config['group_live_inbox'] = True
+        events=[base.Event(i,sender=name,text='请完成计算') for i,name in enumerate(('alice','bob','carol'),1)]
+        async def run(**kwargs):
+            self.calls.append(kwargs);self.entered.set();await self.release.wait()
+            kwargs['chat']['_group_inbox'].snapshot()
+            return base.runtime_mod.BridgeResult(text='[[QQ_MESSAGE:1]]answer-alice[[/QQ_MESSAGE]][[QQ_MESSAGE:2]]12:30[[/QQ_MESSAGE]][[QQ_MESSAGE:3]]answer-carol[[/QQ_MESSAGE]]',session_id='direct',terminal=True,turn_id='final-batch')
+        self.plugin.runtime.run=run
+        self.submit(events[0]);await self.entered.wait()
+        for event in events[1:]:await self.plugin.bridge_all_messages(event)
+        await self.drain()
+        state=self.plugin._conversation_state()
+        tasks={task['owner']:task for task in state.list(events[0].unified_msg_origin)}
+        self.assertEqual(len(self.calls),1)
+        for event in (events[0],events[2]):
+            with self.subTest(sender=event.sender):
+                self.assertEqual(len(event.sent),1)
+                self.assertEqual(event.sent[0].chain[-1].text,'answer-'+event.sender)
+                self.assertEqual(tasks[event.sender]['status'],'completed')
+                self.assertTrue(state.receipts(tasks[event.sender]['id'],'terminal'))
+        self.assertEqual(tasks['bob']['status'],'blocked')
+        self.assertFalse(any('12:30' in chain.chain[-1].text for chain in events[1].sent))
+
 
 if __name__ == '__main__': unittest.main()
