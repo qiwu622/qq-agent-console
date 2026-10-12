@@ -4,7 +4,7 @@ import {
   ApiError,
 } from '../types/api';
 import { OverviewData } from '../types/workbench';
-import { Task, TaskFilter } from '../types/task';
+import { Task, TaskFilter, TaskList } from '../types/task';
 import { Conversation, ConversationMessage } from '../types/conversation';
 import { DeviceState } from '../types/device';
 import {
@@ -39,6 +39,7 @@ export interface Transport {
   getBootstrap(): Promise<Bootstrap>;
   getOverview(): Promise<OverviewData>;
   getTasks(filter?: TaskFilter): Promise<Task[]>;
+  getTaskList(filter?: TaskFilter): Promise<TaskList>;
   getTask(id: string): Promise<Task>;
   executeTaskAction(
     taskId: string,
@@ -170,6 +171,10 @@ export class MockTransport implements Transport {
       result = result.filter((t) => t.deliveryStatus === filter.deliveryStatus);
     }
     return result;
+  }
+
+  async getTaskList(filter?: TaskFilter): Promise<TaskList> {
+    return { items: await this.getTasks(filter), hasMore: false };
   }
 
   async getTask(id: string): Promise<Task> {
@@ -795,14 +800,18 @@ export class HttpTransport implements Transport {
   }
 
   async getTasks(filter?: TaskFilter): Promise<Task[]> {
+    return (await this.getTaskList(filter)).items;
+  }
+
+  async getTaskList(filter?: TaskFilter): Promise<TaskList> {
     const params = new URLSearchParams();
     if (filter?.query) params.set('query', filter.query);
     if (filter?.executionStatus) params.set('executionStatus', filter.executionStatus);
     if (filter?.resultStatus) params.set('resultStatus', filter.resultStatus);
     if (filter?.deliveryStatus) params.set('deliveryStatus', filter.deliveryStatus);
     const queryStr = params.toString() ? `?${params.toString()}` : '';
-    const res = await this.request<{ items: Task[] }>(`/tasks${queryStr}`);
-    return res.items || [];
+    const res = await this.request<TaskList>(`/tasks${queryStr}`);
+    return { items: res.items || [], hasMore: res.hasMore === true, limit: res.limit };
   }
 
   async getTask(id: string): Promise<Task> {

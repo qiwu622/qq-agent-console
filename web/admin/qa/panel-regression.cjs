@@ -72,6 +72,29 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('fourhour-history-list-limit-is-visible', async page => {
+    const state = await liveApi(page);
+    await page.route('**/admin/api/v1/tasks*', async route => {
+      const filtered = new URL(route.request().url()).searchParams.has('query');
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items: filtered ? state.tasks.slice(0, 1) : state.tasks.slice(0, 3), hasMore: !filtered, limit: 3 }) });
+    });
+    await page.goto(base + '/?tab=tasks');
+    await page.getByTestId('task-list-limit').waitFor();
+    assert((await page.getByTestId('task-list-limit').innerText()).includes('3'));
+    await page.getByText('已显示 3 条记录', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    await page.screenshot({ path: path.join(output, 'history-limit-mobile-day.png'), fullPage: true });
+    await page.getByLabel('搜索任务', { exact: true }).fill(state.tasks[0].id);
+    await page.getByTestId('task-list-limit').waitFor({ state: 'hidden' });
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('fourhour-workbench-action-total-is-not-visible-sample', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/overview', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_OVERVIEW, actionItems: F.MOCK_OVERVIEW.actionItems.slice(0, 2), actionItemsTotal: 52 }) }));
+    await page.goto(base + '/?tab=workbench');
+    await page.getByText('共 52 项任务需处理，当前显示 2 项', { exact: true }).waitFor();
+  });
   await run('fourhour-model-history-keeps-selected-profile', async page => {
     const state = await liveApi(page);
     const [first, second] = state.profiles;

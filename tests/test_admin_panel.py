@@ -235,5 +235,62 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['counts']['todayTasksTotal'],2)
         self.assertEqual(data['reportingTimezone'],'UTC')
 
+    def seed_large_task_history(self):
+        now=time.time()
+        with self.panel.state.bridge(True) as db:
+            db.executemany("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1','recent task','hapi','server','completed','result',?,?,?,?)",[(f'recent-{i:03}',now,now,now,now) for i in range(505)])
+            for name,status in [('legacy-waiting','waiting'),('legacy-delivery-failed','completed')]:
+                db.execute("INSERT INTO tracked_tasks(id,umo,owner,title,backend,mode,status,result,created_at,updated_at,activity_at,report_at) VALUES(?,'u','1',?,'hapi','server',?,'result',?,?,?,?)",(name,name,status,now-1000,now-1000,now-1000,now-1000))
+            db.execute("INSERT INTO qq_reply_outbox VALUES('u','legacy-delivery-failed','m','r','hash','final','failed','',?)",(now-1000,))
+
+    async def test_task_search_reaches_history_beyond_recent_limit(self):
+        await self.login();self.seed_large_task_history()
+        direct=await self.client.get(PREFIX+'/tasks/legacy-waiting')
+        self.assertEqual(direct.status,200)
+        self.assertEqual((await direct.json())['executionStatus'],'waiting')
+        r=await self.client.get(PREFIX+'/tasks',params={'query':'legacy-waiting'})
+        self.assertEqual(r.status,200)
+        self.assertEqual([t['id'] for t in (await r.json())['items']],['legacy-waiting'])
+
+    async def test_task_status_and_delivery_filters_reach_old_tasks(self):
+        await self.login();self.seed_large_task_history()
+        for query,expected in [({'executionStatus':'waiting'},'legacy-waiting'),({'deliveryStatus':'failed'},'legacy-delivery-failed')]:
+            with self.subTest(query=query):
+                r=await self.client.get(PREFIX+'/tasks',params=query)
+                self.assertEqual(r.status,200)
+                self.assertEqual([t['id'] for t in (await r.json())['items']],[expected])
+
+    async def test_overview_keeps_old_unfinished_tasks_visible(self):
+        await self.login();self.seed_large_task_history()
+        self.panel.nodes=AsyncMock(return_value=[])
+        self.panel.health.components=AsyncMock(return_value=[])
+        r=await self.client.get(PREFIX+'/overview');data=await r.json()
+        self.assertEqual(r.status,200)
+        self.assertEqual(data['counts']['activeTasks'],1)
+        self.assertEqual([t['id'] for t in data['activeTasks']],['legacy-waiting'])
+        self.assertEqual(data['actionItemsTotal'],505)
+        self.assertEqual(len(data['actionItems']),50)
+
+    async def test_task_list_limit_reports_remaining_matches(self):
+        await self.login();self.seed_large_task_history()
+        r=await self.client.get(PREFIX+'/tasks');data=await r.json()
+        self.assertEqual(len(data['items']),500)
+        self.assertTrue(data['hasMore'])
+        self.assertEqual(data['limit'],500)
+        r=await self.client.get(PREFIX+'/tasks',params={'query':'legacy-waiting'});data=await r.json()
+        self.assertFalse(data['hasMore'])
+
+    async def test_history_search_matches_sender_text_and_literal_symbols(self):
+        await self.login();self.seed_large_task_history();now=time.time()
+        with self.panel.state.bridge(True) as db:
+            row=db.execute("INSERT INTO messages(umo,message_id,sender_id,sender_name,sent_at,text,created_at) VALUES('u','old-message','1','Änne同学',?,'附件已补充 100%_ready',?)",(now,now)).lastrowid
+            db.execute("INSERT INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,'u','1','legacy-waiting',?)",(row,now))
+        for needle in ('änne同学','附件已补充','%_'):
+            with self.subTest(needle=needle):
+                r=await self.client.get(PREFIX+'/tasks',params={'query':needle})
+                self.assertEqual([t['id'] for t in (await r.json())['items']],['legacy-waiting'])
+        r=await self.client.get(PREFIX+'/tasks',params={'query':"' OR 1=1 --"})
+        self.assertEqual((await r.json())['items'],[])
+
 
 if __name__=='__main__':unittest.main()

@@ -118,3 +118,9 @@ export interface TaskFilter {
   owner?: string;
   source?: string;
 }
+
+export interface TaskList {
+  items: Task[];
+  hasMore: boolean;
+  limit?: number;
+}

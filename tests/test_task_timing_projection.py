@@ -138,5 +138,24 @@ class TimingProjection(unittest.TestCase):
         self.assertTrue(item['timing']['nextRetryAt'])
         self.assertIsNone(item['timing']['modelCallCount'])
 
+    def test_overview_and_detail_agree_on_uncertain_and_verified_receipts(self):
+        for status,kind,state,receipt,expected in [
+            ('completed','progress','sent','[{"message_id":7}]','unknown'),
+            ('completed','final','sent','[{"status":"failed"}]','unknown'),
+            ('completed','final','sent','[{"message_id":8}]','delivered'),
+            ('completed','final','failed','','failed'),
+            ('interrupted','progress','sent','[{"message_id":7}]','pending'),
+        ]:
+            with self.subTest(status=status,kind=kind,state=state,receipt=receipt):
+                with self.bridge() as db:
+                    db.execute('DELETE FROM qq_reply_outbox')
+                    db.execute('UPDATE tracked_tasks SET status=?',(status,))
+                    db.execute("INSERT INTO qq_reply_outbox VALUES('one','t','m','r','hash',?,?,?,109)",(kind,state,receipt))
+                summary=self.projection.task_summaries()[0]
+                detail=self.projection.tasks(task_id='t')
+                self.assertEqual(summary['deliveryStatus'],expected)
+                for key in ('executionStatus','resultStatus','deliveryStatus'):
+                    self.assertEqual(summary[key],detail[key])
+
 
 if __name__ == '__main__': unittest.main()

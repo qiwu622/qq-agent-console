@@ -38,6 +38,7 @@ export interface OverviewCounts {
 export interface OverviewData {
   counts: OverviewCounts;
   actionItems: ActionItem[];
+  actionItemsTotal?: number;
   activeTasks: Task[];
   componentHealth: ComponentHealth[];
   observedAt: string;

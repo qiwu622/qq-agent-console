@@ -177,12 +177,13 @@ class Panel:
     async def overview(self, request):
         observed = time.time()
         daily = self.ledger.daily_tasks(self.config.get('reportingTimezone', 'Asia/Shanghai'), observed)
-        tasks = self.ledger.tasks()
+        tasks = self.ledger.task_summaries()
         active = [t for t in tasks if t['executionStatus'] in ('pending','running','waiting','blocked','recovering','delegated')]
         actions = [dict(id=t['id'], type='delivery_unknown' if t['deliveryStatus']=='unknown' else 'stale_worker', title=t['title'], description='任务需要检查：'+t['executionStatus'], taskId=t['id'], severity='medium', createdAt=t['updatedAt'], actionLabel='查看任务', actionType='view_task') for t in tasks if t['executionStatus'] in ('blocked','failed') or t['executionStatus']=='completed' and t['deliveryStatus']=='unknown']
         nodes, components = await asyncio.gather(self.nodes(), self.health.components(self.connections.http))
         components = components + [dict(id=n['id'], name=n['name'], status=n['status'], lastCheckTime=n['lastSampleTime'], summary='执行器接口实时探测；QQ 登录与消息通道单独检测') for n in nodes]
-        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=daily['total'], activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions, activeTasks=active[:30], componentHealth=components, reportingTimezone=daily['timezone'], reportingDate=daily['date'], observedAt=now_iso(observed)))
+        active_details = self.ledger.tasks(task_ids=[t['id'] for t in active[:30]])
+        return web.json_response(dict(counts=dict(activeTasks=len(active), actionRequired=len(actions) + sum(bool(c.get('actionRequired')) for c in components), todayTasksTotal=daily['total'], activeConversations=len(self.ledger.conversations()), registeredProviders=len(self.state.list('provider')), healthyNodes=sum(n['status']=='healthy' for n in nodes)), actionItems=actions[:50], actionItemsTotal=len(actions), activeTasks=active_details, componentHealth=components, reportingTimezone=daily['timezone'], reportingDate=daily['date'], observedAt=now_iso(observed)))
 
     async def component_health(self, request):
         return web.json_response(dict(components=await self.health.components(self.connections.http), observedAt=now_iso()))
@@ -205,7 +206,10 @@ class Panel:
         return web.json_response(status)
 
     async def tasks(self, request):
-        return web.json_response(self.ledger.tasks(task_id=request.match_info['id']) if 'id' in request.match_info else self.list_response(self.ledger.tasks(request.query)))
+        if 'id' in request.match_info:
+            return web.json_response(self.ledger.tasks(task_id=request.match_info['id']))
+        items = self.ledger.tasks(request.query, limit=501)
+        return web.json_response(dict(self.list_response(items[:500]), hasMore=len(items)>500, limit=500))
 
     async def conversations(self, request):
         return web.json_response(self.ledger.conversations(request.match_info['id']) if 'id' in request.match_info else self.list_response(self.ledger.conversations()))

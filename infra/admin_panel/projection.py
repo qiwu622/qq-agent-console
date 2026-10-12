@@ -38,6 +38,23 @@ def confirmed_qq_receipt(raw):
         and entry.get('status', 'ok') in ('ok', 'success') for entry in receipts)
 
 
+def task_states(task, receipts):
+    status = {'queued':'pending', 'cancelled':'stopped', 'interrupted':'blocked'}.get(task['status'], task['status'])
+    finals = [r for r in receipts if r['kind'] in ('final', 'done')]
+    delivery = 'unknown' if status == 'completed' else 'pending'
+    if finals:
+        if all(r['state'] == 'sent' and confirmed_qq_receipt(r['receipt']) for r in finals):
+            delivery = 'delivered'
+        elif any(r['state'] in ('sending', 'unknown', 'sent') for r in finals):
+            delivery = 'unknown'
+        elif any(r['state'] == 'failed' for r in finals):
+            delivery = 'failed'
+        else:
+            delivery = 'pending'
+    result = 'success' if status == 'completed' and task['result'] else 'failure' if status == 'failed' else 'partial' if task['result'] else 'none'
+    return dict(executionStatus=status, resultStatus=result, deliveryStatus=delivery)
+
+
 def task_diagnostic(task, delivery):
     """Explain observed failures; never infer replay safety or expose raw bodies."""
     code = summary = action = None
@@ -126,30 +143,54 @@ class LedgerProjection:
                                (start.timestamp(), end.timestamp())).fetchone()[0]
         return dict(total=total, timezone=timezone_name, date=start.date().isoformat())
 
-    def tasks(self, query=None, task_id=None):
+    def task_summaries(self, db=None):
+        """Read status across the ledger without loading transcripts and attachments."""
+        if db is None:
+            with self.state.bridge() as connection:
+                return self.task_summaries(connection)
+        receipts = {}
+        for r in db.execute("SELECT task_id,kind,state,receipt FROM qq_reply_outbox WHERE kind IN ('final','done')"):
+            receipts.setdefault(r['task_id'], []).append(r)
+        return [dict(id=r['id'],title=safe(r['title'],160),updatedAt=now_iso(r['updated_at']),
+                     **task_states(r, receipts.get(r['id'], [])))
+                for r in db.execute("SELECT id,title,status,result!='' AS result,updated_at FROM tracked_tasks ORDER BY updated_at DESC,id DESC")]
+
+    def tasks(self, query=None, task_id=None, *, task_ids=None, limit=500):
         query = query or {}
         with self.state.bridge() as db:
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runtime_observations'").fetchone())
             sql = 'SELECT t.*,c.scope,c.peer_id FROM tracked_tasks t LEFT JOIN chats c ON c.umo=t.umo'
-            rows = db.execute(sql + (' WHERE t.id=?' if task_id else ' ORDER BY t.updated_at DESC LIMIT 500'), (task_id,) if task_id else ()).fetchall()
+            conditions, parameters = [], []
+            if task_id:
+                conditions.append('t.id=?'); parameters.append(task_id)
+            elif task_ids is not None:
+                if not task_ids:
+                    return []
+                conditions.append('t.id IN (' + ','.join('?' for _ in task_ids) + ')'); parameters.extend(task_ids)
+            needle = str(query.get('query') or '').strip().casefold()
+            if needle:
+                db.create_function('panel_contains', 2, lambda value, term: term in safe(value).casefold(), deterministic=True)
+                fields = ['t.id','t.title','t.owner','t.umo','t.result','t.error','c.peer_id']
+                text_matches = ['panel_contains(' + field + ',?)' for field in fields]
+                parameters.extend([needle] * len(fields))
+                text_matches.append('t.id IN (SELECT i.task_id FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE panel_contains(m.sender_name,?) OR panel_contains(m.sender_id,?) OR panel_contains(m.text,?))')
+                parameters.extend([needle] * 3)
+                text_matches.append('t.id IN (SELECT i.task_id FROM attachments a JOIN conversation_inbox i ON i.message_row_id=a.message_row_id WHERE panel_contains(a.name,?))')
+                parameters.append(needle)
+                conditions.append('(' + ' OR '.join(text_matches) + ')')
+            filters = {key:query[key] for key in ('executionStatus','resultStatus','deliveryStatus') if query.get(key) and query[key] != 'all'}
+            eligible = {t['id'] for t in self.task_summaries(db) if all(t[key] == value for key,value in filters.items())} if filters else None
+            rows = db.execute(sql + (' WHERE ' + ' AND '.join(conditions) if conditions else '') + ' ORDER BY t.updated_at DESC,t.id DESC', parameters)
             output = []
             for row in rows:
                 r = dict(row)
+                if eligible is not None and r['id'] not in eligible:
+                    continue
                 messages = [dict(x) for x in db.execute('SELECT m.* FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE i.task_id=? ORDER BY m.id', (r['id'],))]
                 receipts = [dict(x) for x in db.execute('SELECT * FROM qq_reply_outbox WHERE task_id=? ORDER BY created_at', (r['id'],))]
-                status = {'queued':'pending', 'cancelled':'stopped', 'interrupted':'blocked'}.get(r['status'], r['status'])
+                states = task_states(r, receipts)
+                status, delivery, result = (states[key] for key in ('executionStatus','deliveryStatus','resultStatus'))
                 finals = [x for x in receipts if x['kind'] in ('final', 'done')]
-                delivery = 'unknown' if status == 'completed' else 'pending'
-                if finals:
-                    if all(x['state'] == 'sent' and confirmed_qq_receipt(x['receipt']) for x in finals):
-                        delivery = 'delivered'
-                    elif any(x['state'] in ('sending', 'unknown', 'sent') for x in finals):
-                        delivery = 'unknown'
-                    elif any(x['state'] == 'failed' for x in finals):
-                        delivery = 'failed'
-                    else:
-                        delivery = 'pending'
-                result = 'success' if status == 'completed' and r['result'] else 'failure' if status == 'failed' else 'partial' if r['result'] else 'none'
                 observation = db.execute('SELECT * FROM task_runtime_observations WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1', (r['id'],)).fetchone() if has_observations else None
                 profile = decode(observation['snapshot'], {}).get('executionProfile') if observation else None
                 delivered = db.execute("SELECT MAX(created_at) FROM task_receipts WHERE task_id=? AND kind='qq_sent' AND detail='final'", (r['id'],)).fetchone()[0] if delivery == 'delivered' else None
@@ -189,8 +230,10 @@ class LedgerProjection:
                 item['childTaskIds'] = [x[0] for x in db.execute('SELECT id FROM tracked_tasks WHERE parent_id=?',(r['id'],))]
                 if r['backend']=='hapi' and r['session_id'] and status in ('running','waiting','blocked','recovering'):
                     item['allowedActions'] = ['reconcile']
-                if all(not query.get(key) or query[key]=='all' or item[key]==query[key] for key in ('executionStatus','resultStatus','deliveryStatus')) and (not query.get('query') or query['query'].lower() in json.dumps(item,ensure_ascii=False).lower()):
+                if all(item[key] == value for key,value in filters.items()):
                     output.append(item)
+                    if limit is not None and len(output) >= limit:
+                        break
         if task_id:
             if not output:
                 raise ApiFailure(404,'TASK_NOT_FOUND','任务不存在')

@@ -124,7 +124,7 @@ export const WorkbenchView: React.FC = () => {
                 待办人工介入项 (Action Required)
               </h3>
             </div>
-            <span className="text-xs text-console-400 font-mono">共 {data.actionItems.length} 项需处理</span>
+            <span className="text-xs text-console-400 font-mono">共 {data.actionItemsTotal ?? data.actionItems.length} 项任务需处理{(data.actionItemsTotal ?? 0) > data.actionItems.length ? `，当前显示 ${data.actionItems.length} 项` : ''}</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

@@ -39,6 +39,7 @@ export const TasksView: React.FC = () => {
   } = useApp();
 
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [hasMoreTasks, setHasMoreTasks] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState(false);
@@ -81,9 +82,9 @@ export const TasksView: React.FC = () => {
         executionStatus: statusFilter === 'all' ? undefined : (statusFilter as any),
         deliveryStatus: deliveryFilter === 'all' ? undefined : (deliveryFilter as any),
       };
-      const list = await transport.getTasks(filter);
+      const list = await transport.getTaskList(filter);
       if (request === listRequestRef.current) {
-        setTasks(list); setRefreshError(false); setError(null);
+        setTasks(list.items); setHasMoreTasks(list.hasMore); setRefreshError(false); setError(null);
         setLastRefreshedAt(new Date().toISOString());
       }
     } catch (err: any) {
@@ -424,6 +425,10 @@ export const TasksView: React.FC = () => {
         {lastRefreshedAt && ` 上次更新 ${new Date(lastRefreshedAt).toLocaleTimeString('zh-CN')}。`}
       </p>
 
+      {hasMoreTasks && <p className="text-xs text-amber-300" data-testid="task-list-limit" role="status">
+        当前显示最近 {tasks.length} 条匹配任务；还有更早的记录。搜索和筛选会查询全部历史，可缩小范围继续查找。
+      </p>}
+
       {/* Filter Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-2 bg-console-900 p-3 rounded-lg border border-console-800">
         <div className="relative">
@@ -494,7 +499,7 @@ export const TasksView: React.FC = () => {
         </div>
 
         <div className="flex items-center justify-end text-xs text-console-400 font-mono">
-          共找到 {tasks.length} 条记录
+          {hasMoreTasks ? '已显示' : '共找到'} {tasks.length} 条记录
         </div>
       </div>
 
