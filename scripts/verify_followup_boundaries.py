@@ -35,8 +35,10 @@ if __name__ == '__main__':
     sys.modules['test_conversation_state'] = durable
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
     from test_followup_boundaries import WatchStateTests, WatchIngressTests
+    from test_continuation_routing import ContinuationStateTests, ContinuationIngressTests
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                               for cls in (WatchStateTests, WatchIngressTests))
+                               for cls in (WatchStateTests, WatchIngressTests,
+                                           ContinuationStateTests, ContinuationIngressTests))
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     print(json.dumps({'case': 'followup_boundaries', 'passed': result.wasSuccessful(),
                       'checks': result.testsRun, 'QQSends': 0, 'realModelCalls': 0}), flush=True)

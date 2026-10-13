@@ -278,9 +278,6 @@ class CodexQQBridgePlugin(Star):
             except asyncio.CancelledError:
                 await recording  # Do not release the ordering lock while its write is still running.
                 raise
-        if chat.get('_admission_error'):
-            await self._send_reply(event,chat['_admission_error'])
-            return
         if not dispatch:
             if should_block_unmentioned_group(scope, mentioned, event, clean_text):
                 event.stop_event()
@@ -288,6 +285,10 @@ class CodexQQBridgePlugin(Star):
 
         if not claimed:
             event.stop_event()
+            return
+
+        if chat.get('_admission_error'):
+            await self._send_reply(event,chat['_admission_error'])
             return
 
         query = parse_chat_command(clean_text)
@@ -1988,6 +1989,8 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
         # Re-check after durable recording: a watch may start or expire while
         # ingestion waits for disk I/O. Only one path admits and counts a message.
         dispatch = direct or bool(watch)
+        if dispatch and self.store.request_claimed(row_id):
+            return chat, row_id, False, dispatch
         live = self.config.get('group_live_inbox',True) if scope=='group' else self.config.get('private_live_inbox',True)
         if dispatch and live and (text or sources) and not parse_chat_command(text) and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
             target = None

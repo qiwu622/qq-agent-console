@@ -338,6 +338,12 @@ class BridgeStore:
                     )
         return message_row_id
 
+    def request_claimed(self, message_row_id: int) -> bool:
+        """Read deduplication before intake can change task membership."""
+        with self._connect() as db:
+            return db.execute('SELECT 1 FROM request_claims WHERE message_row_id=? AND created_at>=?',
+                              (message_row_id, int(time.time()) - 86400)).fetchone() is not None
+
     def claim_request(self, message_row_id: int) -> bool:
         """Ignore adapter redeliveries, including after a process restart (24 hours)."""
         now = int(time.time())

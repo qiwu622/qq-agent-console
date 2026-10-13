@@ -12,10 +12,22 @@ import time
 import uuid
 
 from .task_ledger import TaskLedger, safe_text
-from .chat_commands import parse_chat_command
+from .chat_commands import LABELS, parse_chat_command
 
-FOLLOWUP = re.compile(r'^(?:继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|对|是的)')
+FOLLOWUP = re.compile(r'^(?:请继续|继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|(?:对(?:的)?|是的)(?=$|[\s，,。.!！?？:：]))')
 NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)')
+BARE_CONTINUE = re.compile(r'^(?:请)?(?:继续(?:吧|执行|处理|做)?|接着(?:做|处理|执行)?)[\s。.!！?？]*$')
+
+
+def continuation_choices(candidates):
+    lines = [f'你在当前窗口有 {len(candidates)} 个未完成任务，请选择这次补充的目标：']
+    for task in candidates[:5]:
+        title = re.sub(r'\s+', ' ', safe_text(task['title'], 65))
+        lines.append(f"{task['id']} · {LABELS.get(task['status'], '状态待核对')} · {title}")
+    if len(candidates) > 5:
+        lines.append('这里只列最近五项，发送“我的任务”可翻页查看全部。')
+    lines.append('请引用原任务消息重新发送补充，或发送“继续任务 编号 补充内容”；群聊请同时 @我。')
+    return '\n'.join(lines)
 
 
 class ConversationState(TaskLedger):
@@ -78,7 +90,7 @@ class ConversationState(TaskLedger):
             if NEW_TASK.search(msg['text']):task_id=None
             elif selected:task_id=selected.group(1).lower()
             if task_id and not any(t['id'] == task_id for t in candidates):
-                raise ValueError('follow-up task is not active in this sender/window')
+                raise ValueError('无法继续这个编号。只能继续当前窗口中自己的未完成任务；请发送“我的任务”核对。已结束的任务可用“新任务：具体要求”另开目标。')
             if not task_id and not NEW_TASK.search(msg['text']):
                 continuation = bool(FOLLOWUP.search(msg['text']) or has_files)
                 if len(candidates) == 1:
@@ -88,7 +100,9 @@ class ConversationState(TaskLedger):
                     if continuation or (files and self.clock()-last['updated_at'] <= 30):
                         task_id = last['id']
                 elif len(candidates) > 1 and continuation:
-                    raise ValueError('存在多个未完成任务，请引用目标任务的消息或说明任务编号：' + '、'.join(t['id'] for t in candidates[:5]))
+                    raise ValueError(continuation_choices(candidates))
+            if not task_id and not has_files and BARE_CONTINUE.fullmatch(msg['text'].strip()):
+                raise ValueError('当前窗口没有可继续的未完成任务。请直接描述要做的事，或发送“最近任务”查看记录后补充具体要求。')
         if task_id is None:
             task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=msg['text'] or '处理附件', mode='normal')
             task_id = task['id']
