@@ -165,6 +165,7 @@ class CodexQQBridgePlugin(Star):
             tool_lister=self._list_qq_tools,
             tool_caller=self._call_qq_tool,
             health_reader=lambda platform_id: probe_transport(self.context, platform_id),
+            desktop_monitor_reader=self._desktop_monitor_snapshot,
         )
         self._turn_queue = TurnQueue(config)
         self._group_inboxes = {}
@@ -197,6 +198,12 @@ class CodexQQBridgePlugin(Star):
             timetable_transport.send, timetable_transport.lookup, self.store.audit, prepare=timetable_transport.prepare)
         self._timetable_task = asyncio.create_task(self.timetable.run(), name='qq-timetables')
         logger.info("Codex QQ Bridge initialized")
+
+    async def _desktop_monitor_snapshot(self):
+        store = getattr(self,'desktop_watch_store',None)
+        if store is None:
+            return {'available':False,'workerState':'unknown','watches':[]}
+        return store.snapshot(running=self._desktop_monitor_is_live(getattr(self,'_managed_desktop_task',None)))
 
     def _conversation_state(self):
         if not hasattr(self, 'conversations'):

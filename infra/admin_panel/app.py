@@ -282,7 +282,8 @@ class Panel:
         return web.json_response(self.ledger.conversations(request.match_info['id']) if 'id' in request.match_info else self.list_response(self.ledger.conversations()))
 
     async def devices(self, request):
-        return web.json_response(dict(nodes=await self.nodes(), keepAwakeLease=dict(known=False, active=False, holder='', grantedAt='', expiresAt='', remainingMinutes=0, leaseId='', reason='面板尚未取得电脑亮屏租约遥测；此处不代表电脑已释放亮屏请求'), screenshotCapability=dict(availableInDemo=False, liveRequiresBridge=True, reason='电脑截图与电源控制未在本面板启用'), observedAt=now_iso()))
+        nodes, monitoring = await asyncio.gather(self.nodes(), self.health.desktop_monitoring(self.connections.http))
+        return web.json_response(dict(nodes=nodes, desktopMonitoring=monitoring, keepAwakeLease=dict(known=False, active=False, holder='', grantedAt='', expiresAt='', remainingMinutes=0, leaseId='', reason='面板尚未取得电脑亮屏租约遥测；此处不代表电脑已释放亮屏请求'), screenshotCapability=dict(availableInDemo=False, liveRequiresBridge=True, reason='电脑截图与电源控制未在本面板启用'), observedAt=now_iso()))
 
     async def providers(self, request):
         if request.method == 'GET':

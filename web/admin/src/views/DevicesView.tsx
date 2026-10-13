@@ -14,6 +14,7 @@ import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { useVisiblePolling } from '../hooks/useVisiblePolling';
+import { DesktopMonitoringCard } from '../components/DesktopMonitoringCard';
 
 export const DevicesView: React.FC = () => {
   const { transport, addToast, mode, bootstrap } = useApp();
@@ -218,6 +219,8 @@ export const DevicesView: React.FC = () => {
         {error ? `刷新失败，保留上次数据；当前状态尚未核对。${error}` : mode === 'live' ? '页面可见时每 15 秒自动更新。' : '演示数据。'}
         {lastRefreshedAt && <span className="block mt-1">上次刷新：{new Date(lastRefreshedAt).toLocaleTimeString('zh-CN')}。节点探活时间以各卡片为准。</span>}
       </div>
+
+      <DesktopMonitoringCard monitoring={deviceState.desktopMonitoring} stale={Boolean(error)} demo={mode === 'demo'} />
 
       {/* Monitor Keep-Awake Lease Card (Mandatory lease display, no power on/off) */}
       <div className="bg-console-900 border border-console-800 rounded-lg p-4 space-y-3">

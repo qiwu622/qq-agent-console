@@ -29,6 +29,7 @@ class ScopedContextServer:
         tool_lister: Callable[[str], Awaitable[list[dict]]] | None = None,
         tool_caller: Callable[[str, str, dict], Awaitable[dict]] | None = None,
         health_reader: Callable[[str], Awaitable[dict]] | None = None,
+        desktop_monitor_reader: Callable[[], Awaitable[dict]] | None = None,
     ):
         self.store = store
         self.host = host
@@ -37,6 +38,7 @@ class ScopedContextServer:
         self.tool_lister = tool_lister
         self.tool_caller = tool_caller
         self.health_reader = health_reader
+        self.desktop_monitor_reader = desktop_monitor_reader
         self._runner: web.AppRunner | None = None
         self._http: aiohttp.ClientSession | None = None
 
@@ -44,6 +46,7 @@ class ScopedContextServer:
         app = web.Application(client_max_size=1024 * 1024)
         app.router.add_get("/health", self.health)
         app.router.add_get('/internal/transport-health', self.transport_health)
+        app.router.add_get('/internal/desktop-monitoring', self.desktop_monitoring)
         app.router.add_get("/v1/recent", self.recent)
         app.router.add_get("/v1/messages/{message_id}", self.message)
         app.router.add_get("/v1/attachments/{attachment_id}", self.attachment)
@@ -74,7 +77,7 @@ class ScopedContextServer:
     async def health(_request):
         return web.json_response({"ok": True})
 
-    async def transport_health(self, request):
+    def _operator_connection(self, request):
         try:
             connection = json.loads((Path(self.store.path).parent / 'admin-panel' / 'health-connection.json').read_text())
         except (OSError, ValueError):
@@ -82,10 +85,20 @@ class ScopedContextServer:
         token = connection.get('token', '')
         if not token or not hmac.compare_digest(request.headers.get('Authorization', ''), 'Bearer ' + token):
             raise web.HTTPUnauthorized(text='operator credential required')
+        return connection
+
+    async def transport_health(self, request):
+        connection = self._operator_connection(request)
         if not self.health_reader:
             raise web.HTTPServiceUnavailable(text='transport health unavailable')
         result = await self.health_reader(str(connection.get('platformId', '')))
         return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
+    async def desktop_monitoring(self, request):
+        self._operator_connection(request)
+        if not self.desktop_monitor_reader:
+            raise web.HTTPServiceUnavailable(text='desktop monitoring unavailable')
+        return web.json_response(await self.desktop_monitor_reader(), headers={'Cache-Control':'no-store'})
 
     def _scope(self, request: web.Request) -> dict:
         value = request.headers.get("Authorization", "")

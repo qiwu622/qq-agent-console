@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .task_ledger import safe_text
@@ -59,6 +60,26 @@ class DesktopWatchStore:
     def rows(self, umo=None):
         with self.db() as db:
             return [dict(r) for r in db.execute('SELECT * FROM managed_desktop_watches'+(' WHERE umo=?' if umo else '')+' ORDER BY created_at,id', (umo,) if umo else ())]
+
+    def snapshot(self, *, running):
+        """Operator projection; excludes message bodies, QQ targets and send tokens."""
+        now = self.clock()
+        iso = lambda value: datetime.fromtimestamp(value, timezone.utc).isoformat()
+        with self.db() as db:
+            rows = [dict(r) for r in db.execute('SELECT * FROM managed_desktop_watches') if self.allowed(r['umo'])]
+            rows.sort(key=lambda r: (r['state']=='watching' and r['expires_at']>now, r['created_at'], r['id']), reverse=True)
+            watches = []
+            for row in rows[:12]:
+                resumes = dict(db.execute('SELECT status,count(*) FROM managed_desktop_resumes WHERE watch_id=? GROUP BY status',(row['id'],)).fetchall())
+                pending, latest = db.execute("SELECT sum(state='sending'),max(CASE WHEN state='sent' THEN created_at END) FROM managed_desktop_notices WHERE watch_id=?",(row['id'],)).fetchone()
+                watches.append(dict(id=row['id'],title=safe_text(row['title'],100),
+                    state='expired' if row['state']=='watching' and row['expires_at']<=now else row['state'],
+                    autoResume=bool(row['auto_resume']),expiresAt=iso(row['expires_at']),
+                    connectionUnconfirmed=bool(row['last_error']),resumeConfirmed=resumes.get('confirmed',0),
+                    resumeUnconfirmed=resumes.get('reserved',0)+resumes.get('unknown',0),noticeUnconfirmed=pending or 0,
+                    lastNoticeAt=iso(latest) if latest is not None else None))
+        return dict(available=True,workerState='running' if running else 'stopped',observedAt=iso(now),
+                    total=len(rows),hasMore=len(rows)>len(watches),watches=watches)
 
     def update(self, watch_id, **changes):
         if set(changes) - {'turn_id','state','next_poll','next_progress','outage_at','last_error'}:

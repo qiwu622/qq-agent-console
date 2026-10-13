@@ -31,6 +31,46 @@ class DesktopWatchTests(unittest.IsolatedAsyncioTestCase):
     def failed(self):
         self.snapshot.update(active=False,turn_status='failed',network_retryable=True,error='network failure')
 
+    def test_panel_snapshot_is_read_only_and_does_not_expose_payloads(self):
+        attempt, _ = self.store.reserve_resume(self.watch, TURN)
+        self.store.resume_result(self.watch, TURN, 'confirmed')
+        with self.store.db() as db:
+            db.execute("INSERT INTO managed_desktop_notices VALUES(?,?,?,'sending','',?)", (self.watch['id'], 'unknown', 'PRIVATE_NOTICE_BODY', self.now[0]))
+        self.store.update(self.watch['id'], last_error='Bearer PRIVATE_TOKEN')
+        view = self.store.snapshot(running=True)
+        self.assertEqual(view['workerState'], 'running')
+        self.assertEqual(view['total'], 1)
+        row = view['watches'][0]
+        self.assertEqual(row['resumeConfirmed'], 1)
+        self.assertEqual(row['noticeUnconfirmed'], 1)
+        self.assertTrue(row['connectionUnconfirmed'])
+        import json
+        raw = json.dumps(view)
+        for private in ('PRIVATE_TOKEN', 'PRIVATE_NOTICE_BODY', UMO, attempt['request_id']):
+            self.assertNotIn(private, raw)
+        self.assertEqual(self.store.rows()[0]['state'], 'watching')
+
+    def test_panel_snapshot_expiry_worker_and_owner_are_independent(self):
+        with self.store.db() as db:
+            db.execute("INSERT INTO managed_desktop_watches(id,umo,thread_id,title,auto_resume,expires_at,created_at) VALUES('foreign','qq:FriendMessage:999','foreign','FOREIGN_TITLE',1,9000,1000)")
+        self.now[0] = self.watch['expires_at'] + 1
+        view = self.store.snapshot(running=False)
+        self.assertEqual(view['workerState'], 'stopped')
+        self.assertEqual(view['total'], 1)
+        self.assertEqual(view['watches'][0]['state'], 'expired')
+        self.assertEqual(self.store.rows(UMO)[0]['state'], 'watching', 'read-only projection must not expire registrations')
+
+    def test_panel_snapshot_prioritizes_open_watches_and_bounds_history(self):
+        import uuid
+        for i in range(15):
+            row = self.store.register(UMO, str(uuid.uuid4()), 'finished '+str(i))
+            self.store.update(row['id'], state='completed')
+        view = self.store.snapshot(running=True)
+        self.assertEqual(view['total'], 16)
+        self.assertTrue(view['hasMore'])
+        self.assertEqual(len(view['watches']), 12)
+        self.assertEqual(view['watches'][0]['id'], self.watch['id'])
+
     async def test_progress_survives_restart_without_repeating_notice(self):
         await self.tick()
         self.assertEqual(self.transport.send.call_count,1)

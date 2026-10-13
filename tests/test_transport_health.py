@@ -22,6 +22,32 @@ from astrbot_plugin_codex_qq_bridge.transport_health import probe_transport
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_monitor_snapshot_requires_operator_credential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); (root/'admin-panel').mkdir()
+            (root/'admin-panel/health-connection.json').write_text(json.dumps({'token':'operator-secret','platformId':'configured-bot'}))
+            callback=AsyncMock(return_value={'available':True,'workerState':'running','watches':[]})
+            server=ScopedContextServer(types.SimpleNamespace(path=root/'bridge.db'),'127.0.0.1',0,desktop_monitor_reader=callback)
+            app=web.Application(); app.router.add_get('/internal/desktop-monitoring',server.desktop_monitoring)
+            async with TestClient(TestServer(app)) as client:
+                for token in ('','Bearer task-secret'):
+                    r=await client.get('/internal/desktop-monitoring',headers={'Authorization':token})
+                    self.assertEqual(r.status,401)
+                callback.assert_not_awaited()
+                r=await client.get('/internal/desktop-monitoring',headers={'Authorization':'Bearer operator-secret'})
+                self.assertEqual(r.status,200);self.assertEqual((await r.json())['workerState'],'running')
+                self.assertEqual(r.headers['Cache-Control'],'no-store');callback.assert_awaited_once_with()
+
+    async def test_missing_desktop_monitor_reader_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); (root/'admin-panel').mkdir()
+            (root/'admin-panel/health-connection.json').write_text(json.dumps({'token':'operator-secret'}))
+            server=ScopedContextServer(types.SimpleNamespace(path=root/'bridge.db'),'127.0.0.1',0)
+            app=web.Application(); app.router.add_get('/internal/desktop-monitoring',server.desktop_monitoring)
+            async with TestClient(TestServer(app)) as client:
+                r=await client.get('/internal/desktop-monitoring',headers={'Authorization':'Bearer operator-secret'})
+                self.assertEqual(r.status,503)
+
     async def test_real_onebot_status_round_trip_and_failed_ack(self):
         action = AsyncMock(side_effect=lambda name: {'online': True, 'good': True} if name == 'get_status' else {'user_id':123})
         client = types.SimpleNamespace(api=types.SimpleNamespace(call_action=action))

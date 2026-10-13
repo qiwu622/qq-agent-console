@@ -25,8 +25,9 @@ if __name__=='__main__':
     from test_desktop_watch_lifecycle import DesktopWatchLifecycleTests
     from test_desktop_watch_concurrency import DesktopWatchConcurrencyTests
     from test_desktop_monitor_acceptance import MonitorAcceptanceTests
+    from test_transport_health import TransportTests
     suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c)
-        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests,DesktopWatchConcurrencyTests))
+        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests,DesktopWatchConcurrencyTests,TransportTests))
     result=unittest.TextTestRunner(verbosity=1).run(suite)
     print(json.dumps({'case':'managed_desktop','passed':result.wasSuccessful(),
         'checks':result.testsRun,'QQSends':0,'realModelCalls':0}),flush=True)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from datetime import datetime
 
 import aiohttp
 
@@ -131,6 +132,42 @@ class HealthProbes:
         if data.get('ok') is True and data.get('service') == 'desktop-codex-bridge':
             return 'healthy', '电脑桥接入口可达；不代表桌面解锁或 Codex 任务正在执行', 'reachable', False
         return 'unknown', '入口响应未能确认电脑桥接身份', 'unverified', False
+
+    async def desktop_monitoring(self, http):
+        unknown = dict(available=False, workerState='unknown', total=0, hasMore=False,
+                       watches=[], observedAt=now_iso(), message='监控状态暂未核对，请稍后刷新或在管理员私聊查询“桌面监控状态”。')
+        base = self.settings.get('bridgeUrl')
+        path = Path(self.config['stateDir']) / 'health-connection.json'
+        if not base or not path.exists():
+            return unknown
+        try:
+            connection = json.loads(path.read_text())
+            data = await self._json(http, 'GET', base.rstrip('/') + '/internal/desktop-monitoring',
+                                    headers={'Authorization':'Bearer ' + connection['token']})
+            if data.get('available') is not True or data.get('workerState') not in ('running','stopped'):
+                return unknown
+            timestamp = datetime.fromisoformat(data['observedAt']).timestamp()
+            if not -5 <= time.time()-timestamp <= 30:
+                return unknown
+            rows, total = data['watches'], data['total']
+            if not isinstance(rows,list) or len(rows)>12 or type(total) is not int or total<len(rows) or type(data.get('hasMore')) is not bool or data['hasMore']!=(total>len(rows)):
+                return unknown
+            watches=[]
+            for row in rows:
+                if not isinstance(row,dict) or row.get('state') not in ('watching','completed','failed','interrupted','cancelled','stopped','expired'):
+                    return unknown
+                for key,limit in (('id',128),('title',100),('expiresAt',64)):
+                    if not isinstance(row.get(key),str) or len(row[key])>limit:return unknown
+                if type(row.get('autoResume')) is not bool or type(row.get('connectionUnconfirmed')) is not bool:return unknown
+                for key in ('resumeConfirmed','resumeUnconfirmed','noticeUnconfirmed'):
+                    if type(row.get(key)) is not int or row[key]<0:return unknown
+                datetime.fromisoformat(row['expiresAt'])
+                if row.get('lastNoticeAt') is not None:datetime.fromisoformat(row['lastNoticeAt'])
+                watches.append({key:row[key] for key in ('id','title','state','autoResume','expiresAt','connectionUnconfirmed','resumeConfirmed','resumeUnconfirmed','noticeUnconfirmed','lastNoticeAt')})
+            return dict(available=True,workerState=data['workerState'],watches=watches,total=total,
+                        hasMore=data['hasMore'],observedAt=data['observedAt'])
+        except Exception:
+            return unknown
 
     async def components(self, http, force=False):
         async with self._sample_lock:

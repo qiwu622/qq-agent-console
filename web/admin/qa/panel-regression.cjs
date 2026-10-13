@@ -17,6 +17,10 @@ const results = [];
 let browser;
 const tabs = ['workbench', 'tasks', 'conversations', 'devices', 'models', 'knowledge', 'system'];
 const clone = x => JSON.parse(JSON.stringify(x));
+const monitoringFixture = () => ({ available: true, workerState: 'running', total: 2, hasMore: false, observedAt: new Date().toISOString(), watches: [
+  { id: 'qa-watch-active', title: 'QA desktop development', state: 'watching', autoResume: true, expiresAt: new Date(Date.now() + 3600000).toISOString(), connectionUnconfirmed: false, resumeConfirmed: 2, resumeUnconfirmed: 1, noticeUnconfirmed: 1, lastNoticeAt: new Date().toISOString() },
+  { id: 'qa-watch-ended', title: 'QA completed work', state: 'completed', autoResume: false, expiresAt: new Date(Date.now() + 3600000).toISOString(), connectionUnconfirmed: false, resumeConfirmed: 0, resumeUnconfirmed: 0, noticeUnconfirmed: 0, lastNoticeAt: null },
+] });
 
 async function run(name, fn) {
   if (process.env.QA_FILTER && !new RegExp(process.env.QA_FILTER).test(name)) return;
@@ -1231,6 +1235,72 @@ async function startProfileSaveFlow(page, state, flow) {
     assert(!text.includes('管理员 (admin)')); assert(!text.includes('Remote Harness\nActive'));
     assert(!text.includes('task-20260920-002'));
     assert(/未连接|无法连接|断开|连接失败|未连通/.test(text));
+  });
+  await run('desktop-monitor-records-show-receipts-without-actions', async page => {
+    const state = await liveApi(page);
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: monitoringFixture() } }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    const card = page.getByTestId('desktop-monitoring'); await card.waitFor();
+    assert((await card.innerText()).includes('后台运行中'));
+    const active = page.getByTestId('desktop-watch-qa-watch-active');
+    assert((await active.innerText()).includes('继续请求已确认 2 次'));
+    assert((await active.innerText()).includes('续接待核对 1 次'));
+    assert((await active.innerText()).includes('通知待核对 1 条'));
+    assert((await page.getByTestId('desktop-watch-qa-watch-ended').innerText()).includes('本轮已结束'));
+    assert.equal(await card.getByRole('button').count(), 0);
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  await run('desktop-monitor-stopped-worker-cannot-claim-watching', async page => {
+    await liveApi(page); const monitor = monitoringFixture(); monitor.workerState = 'stopped';
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: monitor } }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByTestId('desktop-monitoring').getByText('后台未运行', { exact: true }).waitFor();
+    const row = page.getByTestId('desktop-watch-qa-watch-active');
+    assert((await row.innerText()).includes('等待后台恢复'));
+    assert(!/监控中/.test(await row.innerText()));
+  });
+  await run('desktop-monitor-unavailable-is-not-empty-or-healthy', async page => {
+    await liveApi(page);
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: { available: false, workerState: 'unknown', watches: [], message: '暂时无法读取监控状态' } } }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    const card = page.getByTestId('desktop-monitoring'); await card.getByText('状态未核对', { exact: true }).waitFor();
+    assert(!(await card.innerText()).includes('暂无已登记'));
+    assert(await page.getByRole('heading', { name: F.MOCK_DEVICE_STATE.nodes[0].name, exact: true }).isVisible());
+  });
+  await run('desktop-monitor-poll-updates-without-replaying', async page => {
+    const state = await liveApi(page); await page.clock.install(); const monitor = monitoringFixture();
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: monitor } }));
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('desktop-monitoring').waitFor();
+    monitor.watches[0].resumeUnconfirmed = 0; monitor.watches[0].resumeConfirmed = 3; monitor.watches[0].connectionUnconfirmed = true;
+    await page.clock.fastForward(15500);
+    const row = page.getByTestId('desktop-watch-qa-watch-active');
+    await row.getByText('等待连接恢复', { exact: true }).waitFor();
+    assert((await row.innerText()).includes('继续请求已确认 3 次'));
+    assert(!(await row.innerText()).includes('续接待核对 1 次'));
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  await run('desktop-monitor-refresh-failure-keeps-records-but-clears-live-badge', async page => {
+    await liveApi(page); await page.clock.install(); let fail = false;
+    await page.route('**/admin/api/v1/devices', route => fail ? route.abort('connectionfailed')
+      : route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: monitoringFixture() } }));
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('desktop-monitoring').waitFor();
+    fail = true; await page.clock.fastForward(15500);
+    const card = page.getByTestId('desktop-monitoring'); await card.getByText('状态未核对', { exact: true }).waitFor();
+    assert((await page.getByTestId('desktop-watch-qa-watch-active').innerText()).includes('状态待核对'));
+    assert(!(await card.innerText()).includes('后台运行中'));
+  });
+  await run('desktop-monitor-mobile-long-title-and-themes', async page => {
+    await liveApi(page); await page.setViewportSize({ width: 390, height: 844 }); const monitor = monitoringFixture();
+    monitor.watches[0].title = 'long-thread-title-'.repeat(6);
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: { ...F.MOCK_DEVICE_STATE, desktopMonitoring: monitor } }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    const card = page.getByTestId('desktop-monitoring'); await card.waitFor();
+    for (const theme of ['light', 'dark']) {
+      if (await page.locator('html').getAttribute('data-theme') !== theme) await page.getByTestId('theme-toggle').click();
+      await page.waitForTimeout(250); await card.scrollIntoViewIfNeeded();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await card.screenshot({ path: path.join(output, `desktop-monitors-mobile-${theme}.png`) });
+    }
   });
   await run('devices-visible-auto-refresh-read-only', async page => {
     const state = await liveApi(page);
