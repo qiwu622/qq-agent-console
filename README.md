@@ -29,10 +29,10 @@ The interface defaults to **light mode**, with an optional **cyberpunk dark mode
 
 | Page | What it provides |
 |---|---|
-| Workbench | Active work, items requiring attention, and independently checked component health |
+| Workbench | Unfinished tasks including waiting and blocked work, attention items, and independently checked health |
 | Tasks | Task state, progress, results, attachments, observed execution timings, and available task actions |
 | Conversations | Group and private conversation records linked to tasks |
-| Devices & Nodes | Execution nodes and their reported connectivity |
+| Devices & Nodes | Execution nodes, registered Codex desktop monitors, and continuation/notification receipts |
 | Models & Harness | Provider connections, model discovery, capability checks, and versioned administrator/public profiles |
 | Memory & Docs | Scoped information, versioned editing, and create/update/delete receipt recovery after disconnects |
 | System & Audit | QQ login and QR recovery, component checks, diagnostics, and management audit records |
@@ -42,6 +42,27 @@ QQ login, the OneBot message connection, and the desktop bridge are checked sepa
 Task details distinguish queueing, preparation, execution, first observed output, and QQ delivery when those events were recorded. Missing measurements remain unknown, and shared group turns are identified. First observed output is not a first-token measurement; executor submissions are not a model API call count.
 
 Task lists, open task details, and model acknowledgements refresh automatically while the page is visible. A temporary refresh failure retains the last data, and model drafts remain untouched. Delivery requires the final reply's verified message receipt; a progress message cannot mark a task as delivered. Failure explanations distinguish stream interruptions, limits, authentication problems, and stalled execution. Model profiles show the last acknowledged version and time rather than claiming that a session is still running.
+
+The workbench and device page refresh every fifteen seconds while visible, with a manual refresh option. Failed reads retain previous records and their refresh time, with an explicit unverified-state warning. A thirty-second read timeout releases the refresh control. Task totals are separate from the displayed sample, and the unfinished-task link keeps the corresponding filter.
+
+### Everyday chat controls
+
+Mention the bot in groups; send commands directly in private chats. Status queries do not invoke a model or consume pending questions, approvals, or follow-up collection capacity.
+
+| Input | Behavior |
+|---|---|
+| `/bot help` | List supported commands |
+| `/bot mine` / `/bot recent 2` | Find your unfinished tasks in this window or page through recent records |
+| `/bot task <id>` | Inspect progress, results, and the final QQ delivery receipt separately |
+| `/bot model` | Read the new-turn configuration and latest executor acknowledgement |
+| `继续任务 <id> <additional instructions>` | Continue your specified unfinished goal without guessing between multiple tasks |
+| `新任务：<goal>` | Start a new goal without resetting other group members' context |
+| `/bot watch-status` / `/bot watch-stop` | Inspect or stop registered desktop monitors, in administrator private chat |
+| `/bot timetable` | Inspect today's timetable scheduling, background worker, and delivery receipt, in administrator private chat |
+
+Desktop monitoring requires named conversations; network-failure continuation requires a separate opt-in. The computer must confirm that the same turn failed because of a network error, with no active turn or pending approval. Each registration allows at most three continuations, at least one minute apart. Disconnection alone, normal completion, or a user stop does not trigger continuation; unknown receipts are not retried. Monitoring requests temporary display wakefulness and releases it after all monitors end. Display-lease telemetry is not yet connected to the panel and remains unknown.
+
+Timetable queries do not send or replay a timetable or expose its configuration to a group. A receipt for a previous destination does not confirm delivery to the current destination. See [chat controls](docs/chat-commands.md) and [timetable configuration](docs/timetables.md) (Chinese).
 
 ### Providers, models, and Harnesses are separate
 
@@ -200,6 +221,8 @@ npm run build
 ```
 
 Browser checks live in [`panel-regression.cjs`](web/admin/qa/panel-regression.cjs). With Playwright installed in a test environment and a frontend server running, set `PANEL_URL` to that server and, if necessary, `PLAYWRIGHT_MODULE` to the installed package, then run the script with Node.
+
+**2026-10-13 acceptance:** 140 unified plugin checks, 85 management API checks, and 126 complete browser regression cases passed. After refining the timeout scenario, the 12 relevant browser checks passed again, together with type checking and the production build. Coverage includes chat ownership, queries and continuation, monitor recovery, timetable receipts, and page refresh. Tests use isolated databases and simulated QQ senders, with no QQ test messages or historical task replay. Releases, backups, rollback commands, and evidence are recorded in the [six-hour iteration log](docs/iterations/2026-10-13-six-hours.md).
 
 The **2026-10-12 update passed 45 browser regression cases**, 47 Python test files, and its production build. Coverage includes desktop/mobile scrolling, both themes, modal controls, filters and browser history, offline health presentation, failed capability checks blocking profile changes, versioned restoration, expired QR handling, background polling, transient refresh failures, and draft preservation. Browser tests use local fixtures and intercepted API responses; they do **not** establish production QQ delivery. Six isolated acceptance cases also passed against the actual administrator and public MiMo executors without sending QQ messages. See the [iteration record](deploy/panel-reliability/iteration-20261012.md) for scope and deployment checks.
 
