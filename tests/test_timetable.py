@@ -117,5 +117,55 @@ class TimetableTests(unittest.IsolatedAsyncioTestCase):
         await restarted.tick(self.at('2026-09-22T08:00:00'))
         self.assertEqual(self.send.await_count,1)
 
+    async def test_invalid_send_receipts_remain_uncertain(self):
+        for i,receipt in enumerate((True,{'message_id':123},2.5,'   ',0,'0')):
+            with self.subTest(receipt=receipt):
+                send=AsyncMock(return_value=receipt)
+                engine=mod.TimetableScheduler(self.root/f'invalid-send-{i}.db',self.root/'timetables.json',send,self.lookup)
+                await engine.tick(self.at('2026-09-22T07:00:00'))
+                await engine.tick(self.at('2026-09-22T08:00:00'))
+                with engine._db() as db:self.assertEqual(db.execute('SELECT status FROM timetable_deliveries').fetchone()[0],'uncertain')
+                self.assertEqual(send.await_count,1)
+
+    async def test_invalid_history_receipts_do_not_confirm_or_resend(self):
+        self.send.side_effect=TimeoutError()
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        for receipt in (True,{'ok':True},2.5,'   ',0,'0'):
+            self.lookup.return_value=receipt
+            await self.engine.tick(self.at('2026-09-22T08:00:00'))
+            with self.engine._db() as db:self.assertEqual(db.execute('SELECT status FROM timetable_deliveries').fetchone()[0],'uncertain')
+        self.assertEqual(self.send.await_count,1)
+
+    async def test_invalid_job_does_not_disable_other_schedules(self):
+        bad={**self.job,'id':'broken','time':'99:99'}
+        (self.root/'timetables.json').write_text(json.dumps([bad,self.job]),encoding='utf8')
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        self.send.assert_awaited_once()
+        with self.engine._db() as db:self.assertEqual(db.execute('SELECT schedule_id FROM timetable_deliveries').fetchone()[0],'semester')
+
+    async def test_duplicate_schedule_ids_fail_closed_per_id(self):
+        duplicate={**self.job,'id':'duplicate'}
+        (self.root/'timetables.json').write_text(json.dumps([duplicate,self.job,{**duplicate,'umo':'bot:FriendMessage:456'}]),encoding='utf8')
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        self.send.assert_awaited_once()
+        with self.engine._db() as db:self.assertEqual(db.execute('SELECT schedule_id FROM timetable_deliveries').fetchone()[0],'semester')
+
+    async def test_string_disabled_flag_does_not_send(self):
+        self.job['enabled']='false'
+        (self.root/'timetables.json').write_text(json.dumps([self.job]),encoding='utf8')
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        self.send.assert_not_awaited()
+
+    async def test_transport_ignores_boolean_and_malformed_message_ids(self):
+        api=SimpleNamespace(call_action=AsyncMock())
+        context=SimpleNamespace(get_platform_inst=lambda _:SimpleNamespace(get_client=lambda:SimpleNamespace(api=api)))
+        transport=mod.OneBotTimetableTransport(context)
+        for result in ({'message_id':True},{'message_id':321,'retcode':1},{'message_id':321,'status':'failed'}):
+            api.call_action.return_value=result
+            self.assertIsNone(await transport.send('bot:GroupMessage:123','course'))
+        msg=lambda mid:{'user_id':999,'message_id':mid,'message':[{'type':'text','data':{'text':'course'}}]}
+        api.call_action.side_effect=[{'user_id':999},{'messages':[msg(True),msg({'invalid':1}),msg('   '),msg(-456)]}]
+        self.assertEqual(await transport.lookup('bot:GroupMessage:123','course'),'-456')
+
 
 if __name__=='__main__':unittest.main()

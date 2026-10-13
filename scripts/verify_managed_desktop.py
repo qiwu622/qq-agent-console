@@ -26,8 +26,11 @@ if __name__=='__main__':
     from test_desktop_watch_concurrency import DesktopWatchConcurrencyTests
     from test_desktop_monitor_acceptance import MonitorAcceptanceTests
     from test_transport_health import TransportTests
+    import test_timetable
+    # Select the real installed/candidate module, not the test archive's copy.
+    test_timetable.mod=importlib.import_module('astrbot_plugin_codex_qq_bridge.timetable')
     suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c)
-        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests,DesktopWatchConcurrencyTests,TransportTests))
+        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests,DesktopWatchConcurrencyTests,TransportTests,test_timetable.TimetableTests))
     result=unittest.TextTestRunner(verbosity=1).run(suite)
     print(json.dumps({'case':'managed_desktop','passed':result.wasSuccessful(),
         'checks':result.testsRun,'QQSends':0,'realModelCalls':0}),flush=True)

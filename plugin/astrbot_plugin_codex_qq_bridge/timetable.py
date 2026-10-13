@@ -6,6 +6,7 @@ reconciled against QQ history, never retried as new external operations.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -19,8 +20,12 @@ TZ = timezone(timedelta(hours=8), 'Asia/Shanghai')
 
 
 def validate_job(job):
-    if not isinstance(job, dict) or not job.get('id'):
+    if not isinstance(job, dict) or not isinstance(job.get('id'),str) or not job['id'].strip():
         raise ValueError('课表缺少任务编号')
+    if type(job.get('enabled',False)) is not bool:
+        raise ValueError('课表启用状态必须是布尔值')
+    if not isinstance(job.get('umo'),str):
+        raise ValueError('课表发送目标无效')
     platform, kind, peer = job['umo'].split(':', 2)
     if not platform or kind not in ('GroupMessage', 'FriendMessage') or not peer.isdigit():
         raise ValueError('课表发送目标无效')
@@ -32,17 +37,27 @@ def validate_job(job):
     hour, minute = map(int, job.get('time', '07:00').split(':'))
     if not 0 <= hour <= 23 or not 0 <= minute <= 59:
         raise ValueError('课表时间无效')
+    if not isinstance(job.get('overrides',{}),dict) or not isinstance(job.get('courses'),list):
+        raise ValueError('课表课程或调课配置格式无效')
+    if job.get('review_from_week') is not None and (type(job['review_from_week']) is not int or not 1<=job['review_from_week']<=53):
+        raise ValueError('待核对课程周次无效')
     for day, weekday in job.get('overrides', {}).items():
         date.fromisoformat(day)
         if weekday is not None and (type(weekday) is not int or not 0 <= weekday <= 6):
             raise ValueError('调课星期无效')
     for course in job['courses']:
+        if not isinstance(course,dict):
+            raise ValueError('课程格式无效')
         if type(course['weekday']) is not int or not 0 <= course['weekday'] <= 6:
             raise ValueError('课程星期无效')
         if not course['weeks'] or any(type(w) is not int or not 1 <= w <= 53 for w in course['weeks']):
             raise ValueError('课程周次无效')
         if not all(isinstance(course.get(k), str) and course[k].strip() for k in ('name', 'period', 'location')):
             raise ValueError('课程缺少名称、节次或地点')
+
+
+def valid_message_receipt(value):
+    return type(value) in (str,int) and str(value).strip() not in ('','0')
 
 
 def render_timetable(job, day):
@@ -104,11 +119,19 @@ class TimetableScheduler:
             return
         async with self._lock:
             jobs = json.loads(self.config_path.read_text(encoding='utf-8'))
-            if not isinstance(jobs, list) or len({j['id'] for j in jobs}) != len(jobs):
-                raise ValueError('课表配置必须是编号唯一的列表')
-            for job in jobs:
-                validate_job(job)
-            for job in jobs:
+            if not isinstance(jobs, list):
+                raise ValueError('课表配置必须是列表')
+            counts=Counter(j.get('id') for j in jobs if isinstance(j,dict) and isinstance(j.get('id'),str))
+            valid=[]
+            for index,job in enumerate(jobs):
+                try:
+                    validate_job(job)
+                    if counts[job['id']]!=1:raise ValueError('课表编号重复')
+                except (ValueError,TypeError,KeyError):
+                    self.audit('timetable_invalid_job',f'index={index}; 该项配置未通过校验，未发送')
+                    continue
+                valid.append(job)
+            for job in valid:
                 body = render_timetable(job, now.date())
                 if not body or now.strftime('%H:%M') < job.get('time', '07:00').zfill(5):
                     continue
@@ -123,7 +146,7 @@ class TimetableScheduler:
                             receipt = await asyncio.wait_for(self.lookup(previous['umo'], previous['text']), 20)
                         except Exception:
                             receipt = None
-                        if receipt:
+                        if valid_message_receipt(receipt):
                             self._record(job['id'], day, 'sent', receipt)
                             self.audit('timetable_receipt_recovered', f'schedule={job["id"]} day={day}', umo=job['umo'])
                     continue
@@ -141,7 +164,7 @@ class TimetableScheduler:
                     continue
                 try:
                     receipt = await asyncio.wait_for(self.send(job['umo'], text), 25)
-                    if not receipt:
+                    if not valid_message_receipt(receipt):
                         raise RuntimeError('平台未返回消息编号')
                 except asyncio.CancelledError:
                     self._record(job['id'], day, 'uncertain', error='服务停止，发送回执待核对')
@@ -184,7 +207,8 @@ class OneBotTimetableTransport:
         api, kind, peer = self.target(umo)
         result = await api.call_action(f'send_{kind}_msg', **{'group_id' if kind == 'group' else 'user_id': peer},
                                        message=[{'type': 'text', 'data': {'text': text}}])
-        return result.get('message_id') if isinstance(result, dict) else None
+        receipt = result.get('message_id') if isinstance(result,dict) and result.get('retcode',0)==0 and result.get('status','ok') in ('ok','success') else None
+        return receipt if valid_message_receipt(receipt) else None
 
     async def lookup(self, umo, text):
         api, kind, peer = self.target(umo)
@@ -195,6 +219,6 @@ class OneBotTimetableTransport:
                 continue
             parts = message.get('message', [])
             actual = ''.join(p.get('data', {}).get('text', '') for p in parts if p.get('type') == 'text') if isinstance(parts, list) else str(parts)
-            if actual == text and message.get('message_id'):
+            if actual == text and valid_message_receipt(message.get('message_id')):
                 return str(message['message_id'])
         return None
