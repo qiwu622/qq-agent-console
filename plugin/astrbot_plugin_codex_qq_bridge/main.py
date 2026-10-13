@@ -309,6 +309,16 @@ class CodexQQBridgePlugin(Star):
 
         query = parse_chat_command(clean_text)
         if query:
+            if query['action'] == 'timetable_status':
+                if not self._server_mode_allowed(chat,sender_id):
+                    overview = '课表状态仅支持管理员私聊查询。'
+                elif getattr(self,'timetable',None) is None:
+                    overview = '课表服务尚未就绪，今天是否送达尚未核实。'
+                else:
+                    overview = await asyncio.to_thread(self.timetable.status_text,
+                        running=self._desktop_monitor_is_live(getattr(self,'_timetable_task',None)))
+                await self._send_reply(event,overview)
+                return
             if query['action'] in ('desktop_watch_status','desktop_watch_stop'):
                 await self._send_reply(event,self._managed_watch_control(chat,sender_id,query['action']))
                 return

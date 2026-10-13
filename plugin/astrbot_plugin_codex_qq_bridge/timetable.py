@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -113,25 +113,99 @@ class TimetableScheduler:
             db.execute('UPDATE timetable_deliveries SET status=?,receipt=?,error=?,updated_at=? WHERE schedule_id=? AND day=?',
                        (status, str(receipt), error, time.time(), job_id, day))
 
+    def _configuration(self):
+        if not self.config_path.exists():
+            return []
+        jobs = json.loads(self.config_path.read_text(encoding='utf-8'))
+        if not isinstance(jobs, list):
+            raise ValueError('课表配置必须是列表')
+        counts = Counter(j.get('id') for j in jobs if isinstance(j,dict) and isinstance(j.get('id'),str))
+        entries = []
+        for index, job in enumerate(jobs):
+            try:
+                validate_job(job)
+                if counts[job['id']] != 1:
+                    raise ValueError('课表编号重复')
+            except (ValueError,TypeError,KeyError):
+                entries.append((index, job, False))
+            else:
+                entries.append((index, job, True))
+        return entries
+
+    def status_snapshot(self, now=None):
+        """Read configuration and today's ledger without sending or reconciling."""
+        now = (now or datetime.now(TZ)).astimezone(TZ)
+        result = {'available': False, 'day': now.date().isoformat(), 'items': []}
+        try:
+            entries = self._configuration()
+            with closing(sqlite3.connect(Path(self.db_path).resolve().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                db.row_factory = sqlite3.Row
+                rows = {r['schedule_id']: r for r in db.execute(
+                    'SELECT schedule_id,umo,status,receipt FROM timetable_deliveries WHERE day=?', (result['day'],))}
+        except (OSError,ValueError,TypeError,sqlite3.Error):
+            return result
+        for index, job, valid in entries[:12]:
+            item = {'index': index+1, 'todayStatus': 'invalid', 'receiptConfirmed': False}
+            if valid:
+                item['id'] = ' '.join(job['id'].split())[:80]
+                item['time'] = job.get('time','07:00')
+                previous = rows.get(job['id'])
+                if previous:
+                    if previous['umo'] != job['umo']:
+                        status = 'target_changed'
+                    elif previous['status']=='sent' and valid_message_receipt(previous['receipt']):
+                        status = 'sent'
+                        item['receiptConfirmed'] = True
+                    elif previous['status']=='sending':
+                        status = 'sending'
+                    else:
+                        status = 'uncertain'
+                elif not job.get('enabled',False):
+                    status = 'disabled'
+                elif not render_timetable(job,now.date()):
+                    status = 'not_scheduled'
+                elif now.strftime('%H:%M') < item['time']:
+                    status = 'upcoming'
+                else:
+                    status = 'pending'
+                item['todayStatus'] = status
+            result['items'].append(item)
+        result.update(available=True,total=len(entries),hasMore=len(entries)>12)
+        return result
+
+    def status_text(self, *, running, now=None):
+        snapshot = self.status_snapshot(now)
+        lines = [f'课表状态｜{snapshot["day"]}（北京时间）',
+                 '定时后台：运行中。' if running else '定时后台：未运行，等待恢复。']
+        if not snapshot['available']:
+            return '\n'.join(lines+['配置或发送记录暂不可读，今天是否送达尚未核实。'])
+        labels = {
+            'sent':'今天已确认送达', 'sending':'正在发送，尚无送达确认',
+            'uncertain':'发送回执待核对，不自动补发',
+            'target_changed':'今天记录属于旧发送目标，当前目标未确认，不自动补发',
+            'disabled':'已停用', 'not_scheduled':'今天未安排发送',
+            'upcoming':'还未到发送时间', 'pending':'已到时间，尚无发送记录，等待调度或连接恢复',
+            'invalid':'配置无效，该项未调度',
+        }
+        for item in snapshot['items']:
+            name = item.get('id',f'配置第 {item["index"]} 项')
+            clock = f'（{item["time"]}）' if 'time' in item else ''
+            lines.append(f'• {name}{clock}：{labels[item["todayStatus"]]}。')
+        if not snapshot['items']:
+            lines.append('尚未配置定时课表。')
+        if snapshot['hasMore']:
+            lines.append(f'共 {snapshot["total"]} 项，已显示前 12 项。')
+        return '\n'.join(lines)
+
     async def tick(self, now=None):
         now = (now or datetime.now(TZ)).astimezone(TZ)
         if not self.config_path.exists():
             return
         async with self._lock:
-            jobs = json.loads(self.config_path.read_text(encoding='utf-8'))
-            if not isinstance(jobs, list):
-                raise ValueError('课表配置必须是列表')
-            counts=Counter(j.get('id') for j in jobs if isinstance(j,dict) and isinstance(j.get('id'),str))
-            valid=[]
-            for index,job in enumerate(jobs):
-                try:
-                    validate_job(job)
-                    if counts[job['id']]!=1:raise ValueError('课表编号重复')
-                except (ValueError,TypeError,KeyError):
+            for index,job,valid in self._configuration():
+                if not valid:
                     self.audit('timetable_invalid_job',f'index={index}; 该项配置未通过校验，未发送')
                     continue
-                valid.append(job)
-            for job in valid:
                 body = render_timetable(job, now.date())
                 if not body or now.strftime('%H:%M') < job.get('time', '07:00').zfill(5):
                     continue

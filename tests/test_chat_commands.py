@@ -35,6 +35,30 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.append(self.plugin._managed_desktop_task)
         return store
 
+    async def test_timetable_query_is_private_admin_only_and_never_runs_model(self):
+        from unittest.mock import Mock
+        self.plugin.timetable=Mock()
+        self.plugin.timetable.status_text.return_value='课表状态\n今天已确认送达；后台未运行。'
+        for number,group,sender in ((740,'123','admin'),(741,'','alice')):
+            event=self.message(number,'课表状态',sender=sender,group=group)
+            await asyncio.wait_for(self.plugin.bridge_all_messages(event),0.5)
+            self.assertIn('管理员私聊',self.reply(event))
+        self.plugin.timetable.status_text.assert_not_called()
+        event=self.message(742,'课表状态',sender='admin',group='')
+        await asyncio.wait_for(self.plugin.bridge_all_messages(event),0.5)
+        self.assertIn('今天已确认送达',self.reply(event))
+        self.plugin.timetable.status_text.assert_called_once_with(running=False)
+        self.assertEqual(self.calls,[])
+
+    async def test_timetable_query_does_not_become_pending_question_answer(self):
+        from unittest.mock import Mock
+        self.plugin.timetable=Mock();self.plugin.timetable.status_text.return_value='课表状态：待核对，不自动补发'
+        future=asyncio.get_running_loop().create_future()
+        self.plugin._pending_interactions['qq:FriendMessage:admin']={'sender_id':'admin','future':future}
+        event=self.message(743,'/bot timetable',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        self.assertIn('待核对',self.reply(event));self.assertFalse(future.done());self.assertEqual(self.calls,[])
+
     async def test_desktop_status_does_not_call_expired_registration_active(self):
         import uuid
         store=self.watch_store()

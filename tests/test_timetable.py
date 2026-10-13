@@ -167,5 +167,52 @@ class TimetableTests(unittest.IsolatedAsyncioTestCase):
         api.call_action.side_effect=[{'user_id':999},{'messages':[msg(True),msg({'invalid':1}),msg('   '),msg(-456)]}]
         self.assertEqual(await transport.lookup('bot:GroupMessage:123','course'),'-456')
 
+    def test_status_query_distinguishes_calendar_without_sending(self):
+        before=self.engine.status_snapshot(self.at('2026-09-22T06:59:00'))
+        self.assertEqual(before['items'][0]['todayStatus'],'upcoming')
+        due=self.engine.status_snapshot(self.at('2026-09-22T07:00:00'))
+        self.assertEqual(due['items'][0]['todayStatus'],'pending')
+        off=self.engine.status_snapshot(self.at('2026-09-24T07:00:00'))
+        self.assertEqual(off['items'][0]['todayStatus'],'not_scheduled')
+        text=self.engine.status_text(running=False,now=self.at('2026-09-22T06:59:00'))
+        self.assertIn('后台：未运行',text);self.assertIn('还未到发送时间',text)
+        self.assertIn('北京时间',text);self.assertNotIn(self.job['umo'],text)
+        self.send.assert_not_awaited();self.lookup.assert_not_awaited()
+        with self.engine._db() as db:self.assertEqual(db.execute('SELECT count(*) FROM timetable_deliveries').fetchone()[0],0)
+
+    async def test_status_query_reports_only_confirmed_receipts(self):
+        self.send.side_effect=TimeoutError()
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        view=self.engine.status_snapshot(self.at('2026-09-22T08:00:00'))
+        self.assertEqual(view['items'][0]['todayStatus'],'uncertain')
+        self.assertFalse(view['items'][0]['receiptConfirmed'])
+        self.lookup.return_value='789';await self.engine.tick(self.at('2026-09-22T08:00:00'))
+        view=self.engine.status_snapshot(self.at('2026-09-22T08:00:00'))
+        self.assertEqual(view['items'][0]['todayStatus'],'sent');self.assertTrue(view['items'][0]['receiptConfirmed'])
+        self.assertIn('今天已确认送达',self.engine.status_text(running=True,now=self.at('2026-09-22T08:00:00')))
+        with self.engine._db() as db:db.execute("UPDATE timetable_deliveries SET receipt=''")
+        self.assertEqual(self.engine.status_snapshot(self.at('2026-09-22T08:00:00'))['items'][0]['todayStatus'],'uncertain')
+        self.assertNotIn('操作系统',json.dumps(view,ensure_ascii=False));self.assertNotIn(self.job['umo'],json.dumps(view))
+        self.assertEqual(self.send.await_count,1)
+
+    def test_status_query_explains_invalid_and_disabled_entries(self):
+        jobs=[{**self.job,'id':'broken','time':'99:99'},{**self.job,'enabled':False}]
+        (self.root/'timetables.json').write_text(json.dumps(jobs),encoding='utf8')
+        view=self.engine.status_snapshot(self.at('2026-09-22T08:00:00'))
+        self.assertEqual([x['todayStatus'] for x in view['items']],['invalid','disabled'])
+        (self.root/'timetables.json').write_text('{broken',encoding='utf8')
+        self.assertFalse(self.engine.status_snapshot()['available'])
+        self.assertIn('尚未核实',self.engine.status_text(running=True))
+        self.send.assert_not_awaited()
+
+    async def test_status_query_does_not_attribute_old_target_delivery_to_new_target(self):
+        await self.engine.tick(self.at('2026-09-22T07:00:00'))
+        self.job['umo']='bot:FriendMessage:456'
+        (self.root/'timetables.json').write_text(json.dumps([self.job]),encoding='utf8')
+        view=self.engine.status_snapshot(self.at('2026-09-22T08:00:00'))
+        self.assertEqual(view['items'][0]['todayStatus'],'target_changed')
+        self.assertFalse(view['items'][0]['receiptConfirmed'])
+        self.assertEqual(self.send.await_count,1)
+
 
 if __name__=='__main__':unittest.main()

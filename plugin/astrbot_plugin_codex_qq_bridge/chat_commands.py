@@ -30,6 +30,7 @@ def parse_chat_command(text):
         '/bot': 'help', '/bot help': 'help', '/bot status': 'status',
         '/bot tasks': 'tasks', '/bot mine': 'mine', '/bot recent': 'recent',
         '/bot model': 'model',
+        '课表状态': 'timetable_status', '/bot timetable': 'timetable_status',
         '桌面监控状态': 'desktop_watch_status', '/bot watch-status': 'desktop_watch_status',
         '停止桌面监控': 'desktop_watch_stop', '/bot watch-stop': 'desktop_watch_stop',
     }
@@ -157,6 +158,7 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             '• 当前模型：查看新轮次配置及最近一次执行端确认\n'
             '• 我的任务 2 / 最近任务 2：查看第二页\n'
             '• 桌面监控状态 / 停止桌面监控：管理持续监控（管理员私聊）\n'
+            '• 课表状态：查询今天是否发送及回执（管理员私聊）\n'
             '• 继续任务 编号：补充自己的未完成任务；新任务：另开目标\n'
             '补图时可引用原消息并 @我；已开启补充监听时可直接发送。\n'
             '也支持 /bot help、status、model、tasks、mine、recent、task 编号。'
