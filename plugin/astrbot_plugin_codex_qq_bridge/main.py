@@ -313,8 +313,15 @@ class CodexQQBridgePlugin(Star):
             await self._send_reply(event, overview)
             return
 
+        command = self._parse_command(clean_text)
+        if scope == 'group' and command and command.split(None,1)[0].lower() in ('reset','重置'):
+            await self._handle_command(event,chat,command)
+            return
         pending = self._pending_interactions.get(umo)
-        if pending and pending.get('sender_id') == sender_id:
+        if command and pending and pending.get('sender_id') == sender_id:
+            await self._send_reply(event,'当前会话仍在等待补充或确认，暂未执行该控制指令。请先回复当前问题或拒绝审批，再发送控制指令；也可以随时查询“机器人状态”。')
+            return
+        if not command and pending and pending.get('sender_id') == sender_id:
             event.stop_event()
             await self._resolve_interaction(event, umo, clean_text)
             return
@@ -331,7 +338,6 @@ class CodexQQBridgePlugin(Star):
             )
             return
 
-        command = self._parse_command(clean_text)
         if clean_text.startswith(("/hapi", "/qts")):
             return
         if not clean_text and not sources:
@@ -360,7 +366,7 @@ class CodexQQBridgePlugin(Star):
             chat = self.store.get_chat(umo)
             chat['_message_row_id'] = message_row_id
             chat['_queue_deadline'] = ticket.deadline
-            if self._server_mode_allowed(chat, sender_id) and chat.get('mode') != 'server':
+            if not command and self._server_mode_allowed(chat, sender_id) and chat.get('mode') != 'server':
                 self.store.set_mode(umo, 'server')
                 chat['mode'] = 'server'
             if command:
@@ -1616,20 +1622,15 @@ class CodexQQBridgePlugin(Star):
             self.store.audit("mode_server", "ok", umo=chat["umo"], sender_id=sender_id)
             return
         if action in ("reset", "重置"):
+            if chat.get('scope') == 'group':
+                await self._send_reply(event,'群聊使用共享会话，不能重置其他人的上下文。换题请发送“新任务：具体目标”；原有任务会保留。')
+                return
             mode = chat.get("mode", "normal")
             if mode == "pc_admin":
                 task = self.store.current_admin_task(chat["umo"])
                 sid = (task or {}).get("session_id")
-                if sid:
-                    try:
-                        await session_ops.abort_session(self.runtime.admin_client, sid)
-                        await session_ops.archive_session(self.runtime.admin_client, sid)
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to archive pc-admin session %s: %s",
-                            sid[:8],
-                            sanitise_error(exc),
-                        )
+                if sid and not await self._reset_remote_session(event,chat,sid):
+                    return
                 if task:
                     self.store.clear_admin_task_session(task["id"])
                 await event.send(MessageChain().message("当前电脑项目 Codex 会话已重置。"))
@@ -1642,18 +1643,28 @@ class CodexQQBridgePlugin(Star):
                 return
             key = "admin_session_id" if mode == "server" else "public_session_id"
             sid = chat.get(key)
-            if sid:
-                try:
-                    client = self.runtime.client_for_mode(mode)
-                    await session_ops.abort_session(client, sid)
-                    await session_ops.archive_session(client, sid)
-                except Exception as exc:
-                    logger.warning("Failed to archive bridge session %s: %s", sid[:8], exc)
+            if sid and not await self._reset_remote_session(event,chat,sid):
+                return
             self.store.set_session(chat["umo"], mode, None)
             await event.send(MessageChain().message("当前Codex会话已重置。"))
             self.store.audit("session_reset", f"mode={mode} sid={sid or ''}", umo=chat["umo"], sender_id=sender_id)
             return
         await event.send(MessageChain().message("用法：/codex status|reset|normal|server"))
+
+    async def _reset_remote_session(self,event,chat,sid):
+        step = '连接执行端'
+        try:
+            mode = chat.get('mode','normal')
+            client = self.runtime.admin_client if mode=='pc_admin' else self.runtime.client_for_mode(mode)
+            for step,operation in (('停止会话',session_ops.abort_session),('归档会话',session_ops.archive_session)):
+                receipt = await operation(client,sid)
+                if not isinstance(receipt,(tuple,list)) or not receipt or receipt[0] is not True:
+                    raise RuntimeError('missing_success_receipt')
+            return True
+        except Exception as exc:
+            self.store.audit('session_reset_unconfirmed',f'{step}: {type(exc).__name__}',umo=chat['umo'],sender_id=str(event.get_sender_id() or ''))
+            await self._send_reply(event,f'重置未确认：{step}没有成功回执。已保留原会话关联；请先查询状态，不会自动重复操作。')
+            return False
 
     async def _permission_decision(self, mode: str, sid: str, rid: str, request: dict):
         umo = self._current_umo.get()

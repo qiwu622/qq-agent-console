@@ -321,14 +321,21 @@ class GroupConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM context_tokens').fetchone()[0],0)
 
     async def test_reset_waits_for_active_turn(self):
-        self.submit(Event(1))
-        await self.entered.wait()
-        reset = self.submit(Event(2, text='/codex reset'))
+        self.plugin.config['private_live_inbox']=False
+        first=Event(1,sender='alice',group='')
+        first.unified_msg_origin='qq:FriendMessage:alice'
+        first.get_session_id=lambda:'alice'
+        self.submit(first)
+        await asyncio.wait_for(self.entered.wait(),2)
+        event=Event(2,sender='alice',group='',text='/codex reset')
+        event.unified_msg_origin=first.unified_msg_origin
+        event.get_session_id=lambda:'alice'
+        reset = self.submit(event)
         await asyncio.sleep(0)
         self.assertFalse(reset.done())
         namespace['session_ops'].abort_session = namespace['session_ops'].archive_session
         await self.drain()
-        self.assertIsNone(self.plugin.store.get_chat('qq:GroupMessage:123')['public_session_id'])
+        self.assertIsNone(self.plugin.store.get_chat(first.unified_msg_origin)['public_session_id'])
 
     async def test_slow_message_storage_does_not_block_event_loop(self):
         record = self.plugin._record_incoming

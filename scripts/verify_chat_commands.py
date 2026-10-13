@@ -15,7 +15,9 @@ if __name__ == '__main__':
     sys.modules['test_group_concurrency'] = fixture
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
     from test_chat_commands import ChatCommandTests
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ChatCommandTests)
+    from test_chat_reset import ChatResetTests
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+        for cls in (ChatCommandTests,ChatResetTests))
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     print(json.dumps({'case': 'chat_commands', 'passed': result.wasSuccessful(),
                       'checks': result.testsRun, 'QQSends': 0, 'realModelCalls': 0}), flush=True)
