@@ -59,6 +59,17 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         other.cancel.assert_not_called()
         self.assertEqual(self.calls,[])
 
+    async def test_desktop_status_does_not_claim_stopped_service_is_running(self):
+        from unittest.mock import Mock
+        store = self.plugin.desktop_watch_store = Mock()
+        store.rows.return_value = [{'title':'保存的电脑工作','state':'watching','auto_resume':True,'last_error':''}]
+        self.plugin._managed_desktop_task = Mock()
+        self.plugin._managed_desktop_task.done.return_value = True
+        event=self.message(705,'桌面监控状态',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        self.assertIn('未运行',self.reply(event))
+        self.assertNotIn('· 监控中',self.reply(event))
+
     async def test_current_tasks_does_not_hide_old_unfinished_task_behind_history(self):
         older = self.task('仍在处理的旧任务')
         for i in range(15):

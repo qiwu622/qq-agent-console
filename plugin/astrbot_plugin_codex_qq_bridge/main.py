@@ -410,6 +410,10 @@ class CodexQQBridgePlugin(Star):
             return '当前没有已登记的桌面持续监控。'
         labels = {'watching':'监控中','completed':'本轮已结束','failed':'受阻','interrupted':'已停止','cancelled':'已停止','stopped':'监控已关闭','expired':'已到期'}
         lines = ['桌面持续监控']
+        live = self._desktop_monitor_is_live(getattr(self,'_managed_desktop_task',None))
+        if not live and any(row['state']=='watching' for row in rows):
+            lines.append('后台监控当前未运行，以下登记仍然保留；恢复前不会自动续接。')
+            labels['watching']='等待后台恢复'
         for row in rows[-12:]:
             lines.append(f"{row['title']} · {labels.get(row['state'],'待核对')} · 网络失败自动续接{'开启' if row['auto_resume'] else '关闭'}")
             if row['last_error']:

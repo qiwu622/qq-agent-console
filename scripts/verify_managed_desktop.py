@@ -23,9 +23,10 @@ if __name__=='__main__':
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests'))
     from test_desktop_watch_service import DesktopWatchTests
     from test_desktop_watch_lifecycle import DesktopWatchLifecycleTests
+    from test_desktop_watch_concurrency import DesktopWatchConcurrencyTests
     from test_desktop_monitor_acceptance import MonitorAcceptanceTests
     suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c)
-        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests))
+        for c in (DesktopWatchTests,DesktopWatchLifecycleTests,MonitorAcceptanceTests,DesktopWatchConcurrencyTests))
     result=unittest.TextTestRunner(verbosity=1).run(suite)
     print(json.dumps({'case':'managed_desktop','passed':result.wasSuccessful(),
         'checks':result.testsRun,'QQSends':0,'realModelCalls':0}),flush=True)

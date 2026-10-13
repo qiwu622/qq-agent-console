@@ -101,6 +101,9 @@ class DesktopWatchService:
         self.keep_awake, self.progress_interval = keep_awake, max(30,progress_interval)
         self.audit = audit or (lambda *args, **kwargs: None)
         self.lease_id, self.next_awake, self.awake_owned = str(uuid.uuid4()), 0, False
+        self.io_timeout = 30
+        self.renewal_interval = 5
+        self.poll_gate, self.awake_lock = asyncio.Semaphore(4), asyncio.Lock()
 
     async def notice(self, row, key, text):
         """Persist reservation before sending; reconcile uncertain receipts read-only."""
@@ -110,7 +113,7 @@ class DesktopWatchService:
             old = db.execute('SELECT state FROM managed_desktop_notices WHERE watch_id=? AND notice_key=?',(row['id'],key)).fetchone()
         if unknown:
             try:
-                receipt = await self.transport.lookup(row['umo'],unknown['text'])
+                receipt = await asyncio.wait_for(self.transport.lookup(row['umo'],unknown['text']),self.io_timeout)
             except Exception:
                 return False
             if not receipt or isinstance(receipt,bool):
@@ -122,15 +125,18 @@ class DesktopWatchService:
         if old:
             return old['state'] == 'sent'
         try:
-            await self.transport.prepare(row['umo'])
+            await asyncio.wait_for(self.transport.prepare(row['umo']),self.io_timeout)
         except Exception:
             return False
         with self.store.db() as db:
+            current = db.execute('SELECT state,expires_at FROM managed_desktop_watches WHERE id=?',(row['id'],)).fetchone()
+            if not current or current['state']!='watching' or (key!='expired' and current['expires_at']<=self.store.clock()):
+                return False
             inserted = db.execute("INSERT OR IGNORE INTO managed_desktop_notices VALUES(?,?,?,'sending','',?)",(row['id'],key,text,self.store.clock())).rowcount
         if not inserted:
             return False
         try:
-            receipt = await self.transport.send(row['umo'],text)
+            receipt = await asyncio.wait_for(self.transport.send(row['umo'],text),self.io_timeout)
             if not receipt or isinstance(receipt,bool):
                 raise RuntimeError('QQ receipt unavailable')
         except Exception as exc:
@@ -154,6 +160,9 @@ class DesktopWatchService:
             if snapshot.get('status_known') is not True or type(snapshot.get('active')) is not bool:
                 raise RuntimeError(snapshot.get('status_error') or '实时状态未知')
         except Exception as exc:
+            current = next((r for r in self.store.rows(row['umo']) if r['id']==row['id']),None)
+            if not current or current['state']!='watching':
+                return
             started = row['outage_at'] or now
             self.store.update(row['id'],outage_at=started,next_poll=now+30,last_error=safe_text(exc,250))
             if now-started >= 60:
@@ -210,26 +219,45 @@ class DesktopWatchService:
                 self.store.update(row['id'],state=status,turn_id=turn_id)
 
     async def tick(self):
+        await self.refresh_awake()
         rows = [r for r in self.store.rows() if r['state']=='watching']
         now = self.store.clock()
-        for row in rows:
-            if row['next_poll'] > now:
-                continue
+        async def check(row):
+            async with self.poll_gate:
+                current = next((r for r in self.store.rows(row['umo']) if r['id']==row['id']),None)
+                if not current or current['state']!='watching':return
+                try:
+                    await self.poll(current)
+                except Exception as exc:
+                    self.store.update(row['id'],next_poll=self.store.clock()+30,last_error=safe_text(exc,250))
+                    self.audit('desktop_watch_poll_error',type(exc).__name__,umo=row['umo'])
+        await asyncio.gather(*(check(row) for row in rows if row['next_poll']<=now))
+        await self.refresh_awake()
+
+    async def refresh_awake(self):
+        async with self.awake_lock:
+            now = self.store.clock()
+            active = any(r['state']=='watching' and r['expires_at']>now for r in self.store.rows())
+            if self.keep_awake and (active or self.awake_owned) and (now>=self.next_awake or not active):
+                self.next_awake = now+60
+                # The remote may accept a request even when its reply is lost.
+                if active:self.awake_owned = True
+                try:
+                    await asyncio.wait_for(self.desktop.monitor_keep_awake(self.lease_id,active),8)
+                    self.awake_owned = active
+                except Exception as exc:
+                    self.audit('desktop_watch_awake_error',type(exc).__name__)
+
+    async def awake_loop(self):
+        while True:
             try:
-                await self.poll(row)
+                await self.refresh_awake()
             except Exception as exc:
-                self.store.update(row['id'],next_poll=now+30,last_error=safe_text(exc,250))
-                self.audit('desktop_watch_poll_error',type(exc).__name__,umo=row['umo'])
-        active = any(r['state']=='watching' and r['expires_at']>now for r in self.store.rows())
-        if self.keep_awake and (active or self.awake_owned) and (now >= self.next_awake or not active):
-            try:
-                await self.desktop.monitor_keep_awake(self.lease_id,active)
-                self.awake_owned = active
-            except Exception as exc:
-                self.audit('desktop_watch_awake_error',type(exc).__name__)
-            self.next_awake = now+60
+                self.audit('desktop_watch_awake_loop_error',type(exc).__name__)
+            await asyncio.sleep(self.renewal_interval)
 
     async def run(self):
+        renewal = asyncio.create_task(self.awake_loop())
         try:
             while True:
                 try:
@@ -238,8 +266,10 @@ class DesktopWatchService:
                     self.audit('desktop_watch_service_error',type(exc).__name__)
                 await asyncio.sleep(5)
         finally:
+            renewal.cancel()
+            await asyncio.gather(renewal,return_exceptions=True)
             if self.keep_awake and self.awake_owned:
                 try:
-                    await self.desktop.monitor_keep_awake(self.lease_id,False)
+                    await asyncio.wait_for(self.desktop.monitor_keep_awake(self.lease_id,False),8)
                 except Exception:
                     pass
