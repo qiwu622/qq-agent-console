@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { DeviceState, ExecutorNode } from '../types/device';
 import {
@@ -13,33 +13,61 @@ import {
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
+import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
 export const DevicesView: React.FC = () => {
   const { transport, addToast, mode, bootstrap } = useApp();
   const [deviceState, setDeviceState] = useState<DeviceState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const [renewingLease, setRenewingLease] = useState(false);
   const [leaseOpStatus, setLeaseOpStatus] = useState<string | null>(null);
+  const requestRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const hasDataRef = useRef(false);
 
   const canOperateBridge = bootstrap?.capabilities.canOperateBridge ?? false;
 
   const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const request = ++requestRef.current;
+    if (!hasDataRef.current) setLoading(true);
+    setRefreshing(true);
     try {
       const state = await transport.getDeviceState();
+      if (request !== requestRef.current) return;
+      hasDataRef.current = true;
       setDeviceState(state);
+      setLastRefreshedAt(new Date().toISOString());
+      setError(null);
     } catch (err: any) {
-      setError(err.message || '获取执行节点及设备状态失败');
+      if (request === requestRef.current) setError(err.message || '获取执行节点及设备状态失败');
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) {
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [transport]);
 
   useEffect(() => {
-    loadData();
+    hasDataRef.current = false;
+    setDeviceState(null);
+    setLastRefreshedAt(null);
+    setError(null);
+    void loadData();
+    return () => {
+      // A response from a previous transport or departed page is no longer current.
+      requestRef.current++;
+      inFlightRef.current = false;
+    };
   }, [loadData]);
+
+  useVisiblePolling(loadData, !loading && mode === 'live', 15000);
 
   const handleRenewLease = async () => {
     if (!canOperateBridge || renewingLease || mode === 'live') return;
@@ -70,7 +98,7 @@ export const DevicesView: React.FC = () => {
     }
   };
 
-  if (loading) {
+  if (loading && !deviceState) {
     return (
       <div className="p-16 text-center">
         <Loader2 className="w-6 h-6 animate-spin text-accent mx-auto mb-2" />
@@ -79,7 +107,7 @@ export const DevicesView: React.FC = () => {
     );
   }
 
-  if (error || !deviceState) {
+  if (!deviceState) {
     return (
       <div className="p-6">
         <EmptyState
@@ -99,6 +127,7 @@ export const DevicesView: React.FC = () => {
 
   const renderNodeCard = (node: ExecutorNode) => {
     let statusBadge = <Badge variant="success">正常 (healthy)</Badge>;
+    if (node.status === 'warning') statusBadge = <Badge variant="warning">需要关注 (warning)</Badge>;
     if (node.status === 'stale') statusBadge = <Badge variant="warning">样本过旧 (stale)</Badge>;
     if (node.status === 'offline') statusBadge = <Badge variant="danger">离线 (offline)</Badge>;
     if (node.status === 'unknown') statusBadge = <Badge variant="neutral">状态未知 (unknown)</Badge>;
@@ -175,10 +204,19 @@ export const DevicesView: React.FC = () => {
           </p>
         </div>
 
-        <Button size="sm" variant="outline" onClick={loadData}>
+        <Button size="sm" variant="outline" loading={refreshing} onClick={loadData}>
           <RefreshCw className="w-3.5 h-3.5 mr-1" />
           探活刷新
         </Button>
+      </div>
+
+      <div
+        role="status"
+        data-testid="device-refresh-status"
+        className={`text-xs rounded border px-3 py-2 ${error ? 'border-amber-700/40 bg-amber-950/10 text-amber-600' : 'border-console-800 bg-console-900 text-console-400'}`}
+      >
+        {error ? `刷新失败，保留上次数据；当前状态尚未核对。${error}` : mode === 'live' ? '页面可见时每 15 秒自动更新。' : '演示数据。'}
+        {lastRefreshedAt && <span className="block mt-1">上次刷新：{new Date(lastRefreshedAt).toLocaleTimeString('zh-CN')}。节点探活时间以各卡片为准。</span>}
       </div>
 
       {/* Monitor Keep-Awake Lease Card (Mandatory lease display, no power on/off) */}
@@ -197,7 +235,7 @@ export const DevicesView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
-            <Badge variant={deviceState.keepAwakeLease.active ? 'success' : 'neutral'}>
+            <Badge variant={deviceState.keepAwakeLease.known !== false && deviceState.keepAwakeLease.active ? 'success' : 'neutral'}>
               {deviceState.keepAwakeLease.known === false ? '租约状态未知' : deviceState.keepAwakeLease.active ? '租约生效中' : '租约已失效'}
             </Badge>
             <Button
@@ -231,8 +269,8 @@ export const DevicesView: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs bg-console-950 p-3 rounded border border-console-850">
           <div>
             <div className="text-console-500 text-[11px]">剩余有效期</div>
-            <div className="font-mono text-lg font-bold text-sky-400 mt-0.5">
-              {deviceState.keepAwakeLease.remainingMinutes} 分钟
+            <div className="font-mono text-lg font-bold text-sky-400 mt-0.5" data-testid="lease-remaining">
+              {deviceState.keepAwakeLease.known === false ? '未知' : `${deviceState.keepAwakeLease.remainingMinutes} 分钟`}
             </div>
           </div>
           <div>

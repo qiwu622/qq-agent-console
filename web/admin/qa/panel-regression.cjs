@@ -1232,6 +1232,123 @@ async function startProfileSaveFlow(page, state, flow) {
     assert(!text.includes('task-20260920-002'));
     assert(/未连接|无法连接|断开|连接失败|未连通/.test(text));
   });
+  await run('devices-visible-auto-refresh-read-only', async page => {
+    const state = await liveApi(page);
+    await page.clock.install();
+    const devices = clone(F.MOCK_DEVICE_STATE);
+    let reads = 0;
+    await page.route('**/admin/api/v1/devices', route => {
+      reads++; return route.fulfill({ json: devices });
+    });
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByTestId('devices-container').waitFor();
+    devices.nodes[0].name = 'QA refreshed executor'; devices.nodes[0].status = 'offline';
+    await page.clock.fastForward(15500);
+    await page.getByRole('heading', { name: 'QA refreshed executor', exact: true }).waitFor();
+    assert(reads >= 2);
+    assert((await page.getByTestId('device-refresh-status').innerText()).includes('自动更新'));
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  await run('devices-refresh-error-keeps-data-and-recovers', async page => {
+    await liveApi(page); await page.clock.install();
+    let fail = false;
+    await page.route('**/admin/api/v1/devices', route => fail
+      ? route.fulfill({ status: 503, json: { error: { code: 'TEMPORARY', message: 'QA temporary device failure' } } })
+      : route.fulfill({ json: F.MOCK_DEVICE_STATE }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByTestId('devices-container').waitFor();
+    fail = true; await page.clock.fastForward(15500);
+    await page.getByTestId('device-refresh-status').filter({ hasText: '刷新失败' }).waitFor();
+    assert(await page.getByRole('heading', { name: F.MOCK_DEVICE_STATE.nodes[0].name, exact: true }).isVisible());
+    assert((await page.getByTestId('device-refresh-status').innerText()).includes('上次数据'));
+    await page.screenshot({ path: path.join(output, 'devices-refresh-error-day.png'), fullPage: true });
+    fail = false; await page.getByRole('button', { name: '探活刷新', exact: true }).click();
+    await page.getByTestId('device-refresh-status').filter({ hasText: '自动更新' }).waitFor();
+  });
+  await run('devices-slow-refresh-keeps-cards-and-does-not-overlap', async page => {
+    await liveApi(page); await page.clock.install();
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('devices-container').waitFor();
+    let reads = 0, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/admin/api/v1/devices', async route => {
+      reads++; await gate; await route.fulfill({ json: F.MOCK_DEVICE_STATE });
+    });
+    const pendingRead = page.waitForRequest(r => r.url().endsWith('/devices'));
+    await page.getByRole('button', { name: '探活刷新', exact: true }).click();
+    await pendingRead;
+    assert(await page.getByTestId('devices-container').isVisible(), 'manual refresh must retain known cards');
+    assert(await page.getByRole('button', { name: '探活刷新', exact: true }).isDisabled());
+    await page.clock.fastForward(15500); assert.equal(reads, 1, 'poll must not overlap a manual refresh');
+    release();
+    await page.getByRole('button', { name: '探活刷新', exact: true }).waitFor();
+  });
+  await run('devices-hidden-tab-pauses-and-resumes', async page => {
+    await liveApi(page); await page.clock.install(); let reads = 0;
+    await page.route('**/admin/api/v1/devices', route => { reads++; return route.fulfill({ json: F.MOCK_DEVICE_STATE }); });
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('devices-container').waitFor();
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const before = reads; await page.clock.fastForward(45000); assert.equal(reads, before);
+    const next = page.waitForResponse(r => r.url().endsWith('/devices'));
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await next; assert.equal(reads, before + 1);
+    await page.getByTestId('nav-item-tasks').click(); const left = reads;
+    await page.clock.fastForward(45000); assert.equal(reads, left, 'leaving Devices stops polling');
+  });
+  await run('devices-warning-is-not-healthy-and-lease-unknown-is-not-zero', async page => {
+    await liveApi(page); const devices = clone(F.MOCK_DEVICE_STATE);
+    devices.nodes[0].status = 'warning';
+    devices.keepAwakeLease = { ...devices.keepAwakeLease, known: false, active: false, remainingMinutes: 0 };
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: devices }));
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('devices-container').waitFor();
+    await page.getByText('需要关注 (warning)', { exact: true }).waitFor();
+    await page.getByTestId('lease-remaining').getByText('未知', { exact: true }).waitFor();
+    assert(await page.getByRole('button', { name: /续订租约/ }).isDisabled());
+  });
+  await run('devices-read-timeout-recovers-without-mutation', async page => {
+    const state = await liveApi(page); await page.clock.install();
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('devices-container').waitFor();
+    await page.route('**/admin/api/v1/devices', () => {});
+    const read = page.waitForRequest(r => r.url().endsWith('/devices'));
+    await page.getByRole('button', { name: '探活刷新', exact: true }).click(); await read;
+    await page.clock.fastForward(31000);
+    await page.getByTestId('device-refresh-status').filter({ hasText: '读取后端数据超时' }).waitFor();
+    assert(await page.getByTestId('devices-container').isVisible());
+    await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: F.MOCK_DEVICE_STATE }));
+    await page.getByRole('button', { name: '探活刷新', exact: true }).click();
+    await page.getByTestId('device-refresh-status').filter({ hasText: '自动更新' }).waitFor();
+    assert.equal(state.calls.filter(c => c.method !== 'GET').length, 0);
+  });
+  await run('devices-old-live-response-cannot-overwrite-demo', async page => {
+    await liveApi(page);
+    await page.goto(base + '/?mode=live&tab=devices'); await page.getByTestId('devices-container').waitFor();
+    let release; const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/admin/api/v1/devices', async route => {
+      await gate; const late = clone(F.MOCK_DEVICE_STATE); late.nodes[0].name = 'STALE_LIVE_NODE';
+      await route.fulfill({ json: late });
+    });
+    const read = page.waitForRequest(r => r.url().endsWith('/devices'));
+    await page.getByRole('button', { name: '探活刷新', exact: true }).click(); await read;
+    await page.getByRole('button', { name: '切换回演示环境', exact: true }).click();
+    await page.getByTestId('device-refresh-status').filter({ hasText: '演示数据' }).waitFor();
+    const reply = page.waitForResponse(r => r.url().endsWith('/devices')); release(); await reply;
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByRole('heading', { name: 'STALE_LIVE_NODE', exact: true }).count(), 0);
+  });
+  await run('devices-initial-failure-manual-retry', async page => {
+    await liveApi(page); let fail = true;
+    await page.route('**/admin/api/v1/devices', route => fail
+      ? route.abort('connectionfailed') : route.fulfill({ json: F.MOCK_DEVICE_STATE }));
+    await page.goto(base + '/?mode=live&tab=devices');
+    await page.getByRole('button', { name: '重试连接', exact: true }).waitFor();
+    fail = false; await page.getByRole('button', { name: '重试连接', exact: true }).click();
+    await page.getByTestId('devices-container').waitFor();
+  });
   await run('viewer-cannot-mutate', async page => {
     const state = await liveApi(page, { viewer: true });
     await page.goto(base + '/?mode=live&tab=devices');
