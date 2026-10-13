@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { OverviewData, ActionItem } from '../types/workbench';
 import {
@@ -8,35 +8,63 @@ import {
   Activity,
   Cpu,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { Badge, ExecutionStatusBadge, DeliveryStatusBadge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { ComponentHealthList } from '../components/ComponentHealthList';
+import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
 export const WorkbenchView: React.FC = () => {
-  const { transport, openTaskDetail, setActiveTab, setTaskFilter } = useApp();
+  const { transport, mode, openTaskDetail, setActiveTab, setTaskFilter } = useApp();
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [quickQuery, setQuickQuery] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const requestRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const hasDataRef = useRef(false);
 
   const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const request = ++requestRef.current;
+    if (!hasDataRef.current) setLoading(true);
+    setRefreshing(true);
     try {
       const res = await transport.getOverview();
+      if (request !== requestRef.current) return;
+      hasDataRef.current = true;
       setData(res);
+      setLastRefreshedAt(new Date().toISOString());
+      setError(null);
     } catch (err: any) {
-      setError(err.message || '获取工作台数据失败');
+      if (request === requestRef.current) setError(err.message || '获取工作台数据失败');
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) {
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [transport]);
 
   useEffect(() => {
-    loadData();
+    hasDataRef.current = false;
+    setData(null);
+    setLastRefreshedAt(null);
+    setError(null);
+    void loadData();
+    return () => {
+      requestRef.current++;
+      inFlightRef.current = false;
+    };
   }, [loadData]);
+
+  useVisiblePolling(loadData, !loading && !refreshing && mode === 'live', 15000);
 
   const handleActionClick = (action: ActionItem) => {
     if (action.taskId) {
@@ -58,7 +86,7 @@ export const WorkbenchView: React.FC = () => {
     setActiveTab('tasks');
   };
 
-  if (loading) {
+  if (loading && !data) {
     return (
       <div className="flex items-center justify-center p-16">
         <Loader2 className="w-8 h-8 animate-spin text-accent" />
@@ -67,7 +95,7 @@ export const WorkbenchView: React.FC = () => {
     );
   }
 
-  if (error || !data) {
+  if (!data) {
     return (
       <div className="p-6">
         <EmptyState
@@ -107,6 +135,17 @@ export const WorkbenchView: React.FC = () => {
             检索
           </Button>
         </form>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p data-testid="workbench-refresh-status" className={`text-xs leading-relaxed break-words ${error ? 'text-amber-400' : 'text-console-500'}`} role={error ? 'alert' : undefined}>
+          {error ? `刷新失败，当前显示上次数据，状态尚未重新核对：${error}` : mode === 'live' ? '页面可见时每 15 秒自动更新' : '演示数据'}
+          {lastRefreshedAt && <span className="block">上次刷新：{new Date(lastRefreshedAt).toLocaleString('zh-CN')}</span>}
+        </p>
+        <Button size="sm" variant="secondary" onClick={loadData} disabled={refreshing} aria-label="刷新工作台">
+          <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${refreshing ? 'animate-spin' : ''}`} />
+          刷新工作台
+        </Button>
       </div>
 
       {/* Metrics & Action Required (Responsive ordering: Action items first on mobile 390x844 per Review 2 Item 7) */}
@@ -325,7 +364,7 @@ export const WorkbenchView: React.FC = () => {
             </span>
           </div>
 
-          <ComponentHealthList components={data.componentHealth} />
+          <ComponentHealthList components={error ? data.componentHealth.map(component => ({ ...component, status: 'stale', summary: `上次检测：${component.summary}` })) : data.componentHealth} />
         </section>
       </div>
     </div>

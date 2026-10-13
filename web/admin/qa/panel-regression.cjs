@@ -869,6 +869,73 @@ async function startProfileSaveFlow(page, state, flow) {
     assert.equal(new URL((await read).url()).searchParams.get('taskGroup'), 'active');
     assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
   });
+  await run('sixhour-workbench-visible-refresh-pauses-away', async page => {
+    const state = await liveApi(page); await page.clock.install(); let reads = 0;
+    const overview = clone(F.MOCK_OVERVIEW);
+    await page.route('**/admin/api/v1/overview', route => { reads++; return route.fulfill({ json: overview }); });
+    await page.goto(base + '/?tab=workbench'); await page.getByTestId('workbench-container').waitFor();
+    await page.locator('form input').fill('QA retained query');
+    overview.counts.activeTasks = 41;
+    await page.clock.fastForward(15500);
+    await page.getByText('41', { exact: true }).waitFor();
+    assert.equal(await page.locator('form input').inputValue(), 'QA retained query');
+    assert(reads >= 2);
+    await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); });
+    const hiddenReads = reads; await page.clock.fastForward(45000); assert.equal(reads, hiddenReads);
+    const next = page.waitForResponse(r => r.url().endsWith('/overview'));
+    await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); document.dispatchEvent(new Event('visibilitychange')); });
+    await next; assert.equal(reads, hiddenReads + 1);
+    await page.getByTestId('nav-item-tasks').click(); const left = reads;
+    await page.clock.fastForward(45000); assert.equal(reads, left);
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('sixhour-workbench-refresh-error-keeps-records-marks-stale', async page => {
+    await liveApi(page); await page.clock.install(); let fail = false;
+    await page.route('**/admin/api/v1/overview', route => fail
+      ? route.fulfill({ status: 503, json: { error: { code: 'TEMPORARY', message: 'QA temporary overview failure' } } })
+      : route.fulfill({ json: F.MOCK_OVERVIEW }));
+    await page.goto(base + '/?tab=workbench'); await page.getByTestId('workbench-container').waitFor();
+    fail = true; await page.clock.fastForward(15500);
+    await page.getByTestId('workbench-refresh-status').filter({ hasText: '刷新失败' }).waitFor();
+    assert((await page.getByTestId('workbench-refresh-status').innerText()).includes('上次数据'));
+    assert(await page.getByText(F.MOCK_OVERVIEW.activeTasks[0].title, { exact: true }).count());
+    assert.equal(await page.locator('[data-health-status="healthy"]').count(), 0);
+    assert.equal(await page.locator('[data-health-status="stale"]').count(), F.MOCK_OVERVIEW.componentHealth.length);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    await page.screenshot({ path: path.join(output, 'workbench-refresh-failure-mobile-day.png'), fullPage: true });
+    fail = false; await page.getByRole('button', { name: '刷新工作台', exact: true }).click();
+    await page.getByTestId('workbench-refresh-status').filter({ hasText: '自动更新' }).waitFor();
+    assert.equal(await page.locator('[data-health-status="stale"]').count(), 0);
+  });
+  await run('sixhour-workbench-manual-refresh-lock-timeout-and-retry', async page => {
+    const state = await liveApi(page); await page.clock.install(); let reads = 0;
+    await page.goto(base + '/?tab=workbench'); await page.getByTestId('workbench-container').waitFor();
+    await page.route('**/admin/api/v1/overview', () => { reads++; });
+    const read = page.waitForRequest(r => r.url().endsWith('/overview'));
+    await page.getByRole('button', { name: '刷新工作台', exact: true }).click(); await read;
+    assert(await page.getByTestId('workbench-container').isVisible());
+    assert(await page.getByRole('button', { name: '刷新工作台', exact: true }).isDisabled());
+    await page.clock.fastForward(15500); assert.equal(reads, 1);
+    await page.clock.fastForward(16000);
+    await page.getByTestId('workbench-refresh-status').filter({ hasText: '读取后端数据超时' }).waitFor();
+    await page.route('**/admin/api/v1/overview', route => route.fulfill({ json: F.MOCK_OVERVIEW }));
+    await page.getByRole('button', { name: '刷新工作台', exact: true }).click();
+    await page.getByTestId('workbench-refresh-status').filter({ hasText: '自动更新' }).waitFor();
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('sixhour-workbench-old-live-response-cannot-overwrite-demo', async page => {
+    await liveApi(page);
+    await page.goto(base + '/?tab=workbench'); await page.getByTestId('workbench-container').waitFor();
+    let release; const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/admin/api/v1/overview', async route => { await gate; return route.fulfill({ json: { ...F.MOCK_OVERVIEW, counts: { ...F.MOCK_OVERVIEW.counts, activeTasks: 9876 } } }); });
+    const read = page.waitForRequest(r => r.url().endsWith('/overview'));
+    await page.getByRole('button', { name: '刷新工作台', exact: true }).click(); await read;
+    await page.getByRole('button', { name: '切换回演示环境', exact: true }).click();
+    await page.getByTestId('workbench-refresh-status').filter({ hasText: '演示数据' }).waitFor();
+    const response = page.waitForResponse(r => r.url().endsWith('/overview')); release(); await response;
+    await page.waitForTimeout(100); assert.equal(await page.getByText('9876', { exact: true }).count(), 0);
+  });
   await run('fourhour-workbench-failed-delivery-is-explicit', async page => {
     await liveApi(page);
     const item = { ...F.MOCK_OVERVIEW.actionItems[0], type: 'delivery_failed', title: 'QA failed delivery', description: '执行已结束，最终答复发送失败。', actionLabel: '查看任务', taskId: 'qa-failed' };
@@ -1407,7 +1474,8 @@ async function startProfileSaveFlow(page, state, flow) {
     await page.route('**/admin/api/v1/devices', () => {});
     const read = page.waitForRequest(r => r.url().endsWith('/devices'));
     await page.getByRole('button', { name: '探活刷新', exact: true }).click(); await read;
-    await page.clock.fastForward(31000);
+    await page.clock.fastForward(15500);
+    await page.clock.fastForward(16000);
     await page.getByTestId('device-refresh-status').filter({ hasText: '读取后端数据超时' }).waitFor();
     assert(await page.getByTestId('devices-container').isVisible());
     await page.route('**/admin/api/v1/devices', route => route.fulfill({ json: F.MOCK_DEVICE_STATE }));

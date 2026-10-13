@@ -68,7 +68,7 @@ export const DevicesView: React.FC = () => {
     };
   }, [loadData]);
 
-  useVisiblePolling(loadData, !loading && mode === 'live', 15000);
+  useVisiblePolling(loadData, !loading && !refreshing && mode === 'live', 15000);
 
   const handleRenewLease = async () => {
     if (!canOperateBridge || renewingLease || mode === 'live') return;
