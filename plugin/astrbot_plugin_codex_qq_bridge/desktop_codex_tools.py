@@ -249,6 +249,15 @@ class DesktopCodexTools:
             'action':'monitor_keep_awake', 'lease_id':lease_id, 'active':active, 'ttl_seconds':180,
         })
 
+    async def resume_network_turn(self, thread_id, expected_turn_id, request_id):
+        """Internal opt-in recovery. Windows verifies the same failed turn again."""
+        if not self.enabled:
+            raise RuntimeError('desktop Codex bridge is not configured')
+        return await asyncio.to_thread(self._request, {
+            'action':'resume_network_turn', 'thread_id':thread_id,
+            'expected_turn_id':expected_turn_id, 'request_id':request_id,
+        })
+
     @staticmethod
     def _screenshot_result(name: str, result: dict) -> dict:
         encoded = result.get("image_base64")

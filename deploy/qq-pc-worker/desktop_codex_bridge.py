@@ -15,6 +15,7 @@ import locale
 import os
 import queue
 import re
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import closing
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -201,6 +203,7 @@ class CodexDesktopClient:
             "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
             "params": {
                 "namespace": "codex_app", "tool": name, "arguments": arguments,
+                "callerSource": "codex", "hostId": "local",
                 "threadId": validate_uuid(thread_id), "turnId": call_id, "callId": call_id,
             },
         }
@@ -309,6 +312,7 @@ def safe_turn(turn: object) -> dict:
     if not isinstance(turn, dict):
         return {}
     error = turn.get("error")
+    retryable = network_failure(turn.get('status'), error)
     if isinstance(error, dict):
         error = error.get("message") or error.get("additionalDetails") or error.get("code")
     return {
@@ -319,7 +323,29 @@ def safe_turn(turn: object) -> dict:
         "durationMs": turn.get("durationMs"),
         "item_count": len(turn.get("items") or []) if isinstance(turn.get("items"), list) else 0,
         "error": sanitise_error(error) if error else "",
+        "network_retryable": retryable,
     }
+
+
+def network_failure(status, error):
+    """Only explicit failed network turns can be continued automatically."""
+    if normalise_turn_status(status) != 'failed' or not error:
+        return False
+    code = error.get('codexErrorInfo') if isinstance(error, dict) else None
+    http = None
+    if isinstance(code, dict) and len(code) == 1:
+        code, detail = next(iter(code.items()))
+        http = detail.get('httpStatusCode') if isinstance(detail, dict) else None
+    key = re.sub(r'[^a-z]', '', str(code or '').casefold())
+    if key in ('responsestreamconnectionfailed', 'responsestreamdisconnected', 'httpconnectionfailed'):
+        return http is None or type(http) is int and http >= 500
+    if key:
+        return False
+    text = str((error.get('message') or '') if isinstance(error, dict) else error).lower()
+    return any(phrase in text for phrase in (
+        'stream disconnected before completion', 'connection reset by peer',
+        'error sending request for url', 'tcp connect error', 'dns error', 'tls handshake',
+    )) and not any(phrase in text for phrase in ('unauthorized', 'usage limit', 'rate limit', '401', '403', '429'))
 
 
 def normalise_search(value: object) -> str:
@@ -580,6 +606,7 @@ class CodexAppServer:
                 state["status"] = status
                 state["active"] = turn_is_active(status)
                 error = (turn or {}).get("error")
+                state['network_retryable'] = network_failure(status, error)
                 if isinstance(error, dict):
                     error = error.get("message") or error.get("additionalDetails") or error.get("code")
                 state["error"] = sanitise_error(error) if error else ""
@@ -805,6 +832,7 @@ class DesktopCodexService:
         self.display_awake = DisplayAwakeLeases()
         self._live_threads: dict[str, dict] = {}
         self._owned_thread_ids: set[str] = set()
+        self.resume_path = Path(__file__).with_name('desktop-resume.sqlite3')
 
     def _remember_thread(self, item: object) -> dict:
         safe = self._safe_thread(item if isinstance(item, dict) else {})
@@ -955,6 +983,7 @@ class DesktopCodexService:
         thread_id = str(item.get("id") or "")
         event_state = self.app_server.turn_state(thread_id)
         status_source = "bridge_app_server"
+        status_error = ""
         desktop_client = getattr(self, "desktop_client", None)
         thread = None
         if desktop_client and not event_state.get("active"):
@@ -969,8 +998,9 @@ class DesktopCodexService:
                 thread = {**native_thread, "name": native_thread.get("title") or item.get("name", ""),
                           "turns": list(reversed(native.get("turns") or []))}
                 status_source = "desktop_app"
-            except BridgeError:
+            except BridgeError as exc:
                 status_source = "history_only"
+                status_error = sanitise_error(exc)
         if thread is None:
             thread = self._read_thread(thread_id)
         elif any(not turn.get("items") for turn in thread.get("turns", []) if isinstance(turn, dict)):
@@ -1065,6 +1095,8 @@ class DesktopCodexService:
             "active": active,
             "status_source": status_source,
             "status_known": active is not None,
+            "status_error": status_error,
+            "network_retryable": bool(event_state.get('network_retryable')) if use_event else bool(latest_safe.get('network_retryable')),
             "phase": phase,
             "turn_id": selected_id,
             "turn_status": selected_status,
@@ -1180,6 +1212,40 @@ class DesktopCodexService:
             "thread": item,
             "turn": turn,
         }
+
+    def resume_network_turn(self, thread_id, expected_turn_id, request_id):
+        thread_id, expected_turn_id, request_id = map(validate_uuid, (thread_id, expected_turn_id, request_id))
+        def permitted(snapshot):
+            return (snapshot.get('status_known') is True and snapshot.get('status_source') == 'desktop_app'
+                    and snapshot.get('active') is False and snapshot.get('turn_id') == expected_turn_id
+                    and snapshot.get('turn_status') == 'failed' and snapshot.get('network_retryable') is True
+                    and snapshot.get('pending_approval_count') == 0)
+        with closing(sqlite3.connect(self.resume_path, timeout=15)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS resume_attempts (thread_id TEXT, turn_id TEXT, request_id TEXT UNIQUE, status TEXT, created_at REAL, PRIMARY KEY(thread_id,turn_id))')
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT request_id,status FROM resume_attempts WHERE thread_id=? AND turn_id=?', (thread_id, expected_turn_id)).fetchone()
+            if old:
+                return {'request_id': old[0], 'status': 'unknown' if old[1] == 'sending' else old[1], 'duplicate': True}
+            if not permitted(self.thread_status(thread_id)):
+                return {'request_id': request_id, 'status': 'skipped', 'reason': 'state_changed_or_not_network_failure'}
+            db.execute('INSERT INTO resume_attempts VALUES(?,?,?,?,?)', (thread_id,expected_turn_id,request_id,'sending',time.time()))
+        status = 'unknown'
+        try:
+            # Re-read immediately before dispatch. Never steer a newer user turn.
+            if not permitted(self.thread_status(thread_id)):
+                status = 'skipped'
+            else:
+                self.desktop_client.call_tool('send_message_to_thread', {
+                    'threadId': thread_id, 'hostId': 'local',
+                    'prompt': '继续工作。上一轮因网络连接失败中断；先核对已执行的操作和产物，再继续尚未完成的目标，不要重复结果未确认的外部操作。保留用户最新范围和截止时间；若已完成或用户要求停止，就汇报状态。',
+                }, thread_id)
+                status = 'confirmed'
+        except Exception:
+            # A disconnect cannot establish whether the message was accepted.
+            status = 'unknown'
+        with closing(sqlite3.connect(self.resume_path, timeout=15)) as db, db:
+            db.execute('UPDATE resume_attempts SET status=? WHERE thread_id=? AND turn_id=?', (status,thread_id,expected_turn_id))
+        return {'request_id': request_id, 'status': status, 'duplicate': False}
 
     def create_thread(
         self,
@@ -1469,6 +1535,8 @@ class DesktopCodexService:
                 payload.get("reasoning_effort"),
                 payload.get("open_window", True),
             )
+        if action == 'resume_network_turn':
+            return self.resume_network_turn(payload.get('thread_id'), payload.get('expected_turn_id'), payload.get('request_id'))
         if action == "create_thread":
             return self.create_thread(
                 payload.get("project_path"),

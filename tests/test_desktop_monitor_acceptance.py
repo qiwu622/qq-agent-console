@@ -179,6 +179,27 @@ class MonitorAcceptanceTests(base.GroupConcurrencyTests):
         self.assertEqual(self.stored_outcome(), outcome)
         self.assertFalse(outcome['accepted'])
 
+    async def test_managed_watch_prevents_a_second_legacy_monitor(self):
+        self.set_active_snapshot()
+        p = self.plugin
+        p.desktop_watch_store = types.SimpleNamespace(clock=lambda:1000,allowed=lambda _:True,
+            rows=lambda _:[{'thread_id':'thread','state':'watching','expires_at':2000,'turn_id':'t1'}])
+        p._managed_desktop_task = types.SimpleNamespace(done=lambda:False,cancelling=lambda:False)
+        outcome = (await self.watch())['monitor']
+        self.assertTrue(outcome['accepted'])
+        self.assertTrue(outcome['existing'])
+        self.assertFalse(p._desktop_monitors)
+        p._start_desktop_monitor(self.umo,'thread','t2')
+        self.assertFalse(p._desktop_monitors)
+        self.snapshot.update(active=None,status_known=False)
+        self.assertEqual((await self.watch())['monitor']['status'],'recovering')
+
+    async def test_dead_managed_service_cannot_claim_monitoring_is_live(self):
+        self.plugin.desktop_watch_store = types.SimpleNamespace(clock=lambda:1000,allowed=lambda _:True,
+            rows=lambda _:[{'thread_id':'thread','state':'watching','expires_at':2000,'turn_id':'t1'}])
+        self.plugin._managed_desktop_task = types.SimpleNamespace(done=lambda:True,cancelling=lambda:False)
+        self.assertFalse((await self.watch())['monitor']['accepted'])
+
 
 for name in vars(base.GroupConcurrencyTests):
     if name.startswith('test_'):

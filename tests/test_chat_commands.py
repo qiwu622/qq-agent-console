@@ -28,6 +28,37 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         return '\n'.join(getattr(component, 'text', '')
                          for chain in event.sent for component in chain.chain)
 
+    async def test_desktop_watch_controls_are_private_admin_only_and_local(self):
+        from unittest.mock import Mock
+        store = self.plugin.desktop_watch_store = Mock()
+        store.rows.return_value = [{'title':'电脑当前工作','state':'watching','auto_resume':True,'last_error':''}]
+        store.stop.return_value = 1
+        for number,group,sender in ((700,'123','admin'),(701,'','alice')):
+            event = self.message(number,'停止桌面监控',sender=sender,group=group)
+            await self.plugin.bridge_all_messages(event)
+            self.assertIn('管理员私聊',self.reply(event))
+        store.stop.assert_not_called()
+        store.rows.assert_not_called()
+        for number,text in ((702,'桌面监控状态'),(703,'停止桌面监控')):
+            event = self.message(number,text,sender='admin',group='')
+            await self.plugin.bridge_all_messages(event)
+            self.assertIn('电脑当前工作' if number==702 else '已停止 1 项',self.reply(event))
+        store.stop.assert_called_once_with('qq:FriendMessage:admin')
+        self.assertEqual(self.calls,[])
+
+    async def test_desktop_stop_also_cancels_legacy_monitor_in_same_private_chat(self):
+        from unittest.mock import Mock
+        store = self.plugin.desktop_watch_store = Mock()
+        store.stop.return_value = 0
+        mine, other = Mock(), Mock()
+        mine.done.return_value = other.done.return_value = False
+        self.plugin._desktop_monitors = {'qq:FriendMessage:admin\x00a':mine,'qq:FriendMessage:someone\x00b':other}
+        event = self.message(704,'停止桌面监控',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        mine.cancel.assert_called_once()
+        other.cancel.assert_not_called()
+        self.assertEqual(self.calls,[])
+
     async def test_current_tasks_does_not_hide_old_unfinished_task_behind_history(self):
         older = self.task('仍在处理的旧任务')
         for i in range(15):

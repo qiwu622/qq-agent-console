@@ -39,6 +39,7 @@ from .event_routing import (
 from .context_server import ScopedContextServer
 from .transport_health import probe_transport
 from .desktop_codex_tools import DesktopCodexTools
+from .desktop_watch_service import DesktopWatchStore, DesktopWatchService
 from .favorite_emoji import QQFavoriteEmojiService
 from .qq_tool_bridge import AstrBotQQToolBridge
 from .store import BridgeStore
@@ -188,6 +189,10 @@ class CodexQQBridgePlugin(Star):
         await self.context_server.start()
         self._maintenance_task = asyncio.create_task(self._maintain_conversations(),name='qq-durable-inbox')
         timetable_transport = OneBotTimetableTransport(self.context)
+        self.desktop_watch_store = DesktopWatchStore(self.store.path,str(self.config.get('server_admin_qq',ADMIN_QQ_DEFAULT)))
+        self.managed_desktop_watch = DesktopWatchService(self.desktop_watch_store,self.desktop_codex_tools,timetable_transport,
+            keep_awake=self.config.get('desktop_codex_monitor_keep_awake',True),audit=self.store.audit)
+        self._managed_desktop_task = asyncio.create_task(self.managed_desktop_watch.run(),name='qq-managed-desktop-watches')
         self.timetable = TimetableScheduler(self.store.path, self.store.path.parent / 'timetables.json',
             timetable_transport.send, timetable_transport.lookup, self.store.audit, prepare=timetable_transport.prepare)
         self._timetable_task = asyncio.create_task(self.timetable.run(), name='qq-timetables')
@@ -206,6 +211,10 @@ class CodexQQBridgePlugin(Star):
 
     async def terminate(self):
         self._turn_queue.closed = True
+        managed = getattr(self,'_managed_desktop_task',None)
+        if managed:
+            managed.cancel()
+            await asyncio.gather(managed,return_exceptions=True)
         timetable = getattr(self, '_timetable_task', None)
         if timetable:
             timetable.cancel()
@@ -293,6 +302,9 @@ class CodexQQBridgePlugin(Star):
 
         query = parse_chat_command(clean_text)
         if query:
+            if query['action'] in ('desktop_watch_status','desktop_watch_stop'):
+                await self._send_reply(event,self._managed_watch_control(chat,sender_id,query['action']))
+                return
             overview = await asyncio.to_thread(
                 render_chat_command, self._conversation_state(), query,
                 umo=umo, sender=sender_id, admin=self._server_mode_allowed(chat, sender_id),
@@ -373,6 +385,31 @@ class CodexQQBridgePlugin(Star):
                 self._turn_queue.release(ticket)
             self._request_tasks.discard(request_task)
             event.stop_event()
+
+    def _managed_watch_control(self, chat, sender, action):
+        if not self._server_mode_allowed(chat,sender):
+            return '桌面持续监控只在管理员私聊中开放。'
+        store = getattr(self,'desktop_watch_store',None)
+        if store is None:
+            return '持续监控服务尚未就绪，请稍后查询。'
+        if action == 'desktop_watch_stop':
+            count = store.stop(chat['umo'])
+            for key, task in getattr(self,'_desktop_monitors',{}).items():
+                if key.startswith(chat['umo']+'\x00') and not task.done():
+                    task.cancel()
+                    count += 1
+            return f'已停止 {count} 项桌面持续监控及后续自动续接。已经提交的操作不会撤回，电脑里的任务仍按原状态运行。'
+        rows = store.rows(chat['umo'])
+        if not rows:
+            return '当前没有已登记的桌面持续监控。'
+        labels = {'watching':'监控中','completed':'本轮已结束','failed':'受阻','interrupted':'已停止','cancelled':'已停止','stopped':'监控已关闭','expired':'已到期'}
+        lines = ['桌面持续监控']
+        for row in rows[-12:]:
+            lines.append(f"{row['title']} · {labels.get(row['state'],'待核对')} · 网络失败自动续接{'开启' if row['auto_resume'] else '关闭'}")
+            if row['last_error']:
+                lines.append('最近连接问题：'+sanitise_error(row['last_error'],200))
+        lines.append('每条监控最多自动续接三次；正常完成或主动停止不会续接。')
+        return '\n'.join(lines)
 
     async def _accept_group_message(self, event, row_id, text, sources):
         umo = str(event.unified_msg_origin)
@@ -1130,7 +1167,21 @@ class CodexQQBridgePlugin(Star):
     def _desktop_monitor_is_live(task) -> bool:
         return task is not None and not task.done() and not task.cancelling()
 
+    def _active_managed_desktop_watch(self, umo, thread_id):
+        store = getattr(self,'desktop_watch_store',None)
+        if store is None or not store.allowed(umo) or not self._desktop_monitor_is_live(getattr(self,'_managed_desktop_task',None)):
+            return None
+        return next((row for row in store.rows(umo) if row['thread_id']==thread_id
+            and row['state']=='watching' and row['expires_at']>store.clock()),None)
+
     def _desktop_watch_acceptance(self, umo: str, thread_id: str, snapshot: dict) -> dict:
+        managed = self._active_managed_desktop_watch(umo,thread_id)
+        if managed:
+            known = snapshot.get('status_known') is True and isinstance(snapshot.get('active'),bool)
+            return dict(accepted=True,status='watching' if known else 'recovering',reason='EXISTING_MANAGED_WATCH',
+                retryable=not known,existing=True,thread_id=thread_id,
+                turn_id=str(snapshot.get('turn_id') or managed['turn_id']) if known else managed['turn_id'],
+                message='已有持久化监控正在跟踪此对话，没有创建重复通知。' if known else '已有持久化监控正在重连；当前进度未知，没有创建重复通知。')
         key = f"{umo}\x00{thread_id}"
         existing = self._desktop_monitor_is_live(self._desktop_monitors.get(key))
         existing_turn = self._desktop_monitor_turns.get(key, '')
@@ -1165,6 +1216,8 @@ class CodexQQBridgePlugin(Star):
 
     def _start_desktop_monitor(self, umo: str, thread_id: str, turn_id: str = "") -> None:
         if not self.desktop_codex_tools.enabled or not umo or not thread_id:
+            return
+        if self._active_managed_desktop_watch(umo,thread_id):
             return
         key = f"{umo}\x00{thread_id}"
         current = self._desktop_monitors.get(key)

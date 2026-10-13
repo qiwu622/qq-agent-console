@@ -91,6 +91,21 @@ def make_service(threads=None):
 
 
 class DesktopCodexBridgeTests(unittest.TestCase):
+    def test_native_transport_includes_current_app_caller_metadata(self):
+        def current_app(_argv, **options):
+            request = json.loads(options['input'])['request']
+            params = request['params']
+            if params.get('callerSource') != 'codex' or params.get('hostId') != 'local':
+                reply = {'id': request['id'], 'error': {'message': 'Invalid app tool request'}}
+            else:
+                reply = {'id': request['id'], 'result': {'success': True, 'contentItems': [
+                    {'type': 'inputText', 'text': json.dumps({'thread': {'id': THREAD_ID, 'status': {'type': 'active'}}})}]}}
+            return mock.Mock(returncode=0, stdout=json.dumps(reply).encode(), stderr=b'')
+        with mock.patch.object(MODULE, 'desktop_pipe_candidates', return_value=['pipe-fixture']), \
+             mock.patch.object(MODULE.subprocess, 'run', side_effect=current_app):
+            result = MODULE.CodexDesktopClient().call_tool('read_thread', {'threadId': THREAD_ID}, THREAD_ID)
+        self.assertEqual(result['thread']['status']['type'], 'active')
+
     def test_scheduled_service_discovers_store_app_physical_log_not_browser_pipe(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             logs = Path(temp_dir) / "Packages/OpenAI.Codex_test/LocalCache/Local/Codex/Logs/2026/09/16"
