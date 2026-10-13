@@ -28,17 +28,65 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         return '\n'.join(getattr(component, 'text', '')
                          for chain in event.sent for component in chain.chain)
 
+    def watch_store(self):
+        from astrbot_plugin_codex_qq_bridge.desktop_watch_service import DesktopWatchStore
+        store = self.plugin.desktop_watch_store = DesktopWatchStore(self.plugin.store.path,'admin',lambda:1000)
+        self.plugin._managed_desktop_task = asyncio.create_task(asyncio.sleep(3600))
+        self.tasks.append(self.plugin._managed_desktop_task)
+        return store
+
+    async def test_desktop_status_does_not_call_expired_registration_active(self):
+        import uuid
+        store=self.watch_store()
+        row=store.register('qq:FriendMessage:admin',str(uuid.uuid4()),'过期工作',auto_resume=True,expires_at=1010)
+        store.clock=lambda:1020
+        event=self.message(720,'桌面监控状态',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        reply=self.reply(event)
+        self.assertIn('已到期',reply);self.assertNotIn('监控中',reply);self.assertNotIn('续接开启',reply)
+        self.assertEqual(store.rows()[0]['state'],'watching');self.assertEqual(self.calls,[])
+
+    async def test_desktop_status_prioritizes_open_work_over_recent_history(self):
+        import uuid
+        store=self.watch_store()
+        store.register('qq:FriendMessage:admin',str(uuid.uuid4()),'较早的未完工作')
+        for i in range(15):
+            store.clock=lambda i=i:1001+i
+            row=store.register('qq:FriendMessage:admin',str(uuid.uuid4()),'最近已结束'+str(i))
+            store.update(row['id'],state='completed')
+        event=self.message(721,'桌面监控状态',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        self.assertIn('较早的未完工作',self.reply(event));self.assertIn('共 16 条',self.reply(event))
+        self.assertEqual(self.calls,[])
+
+    async def test_desktop_status_reports_unknown_receipts_without_leaking_other_window(self):
+        import uuid
+        store=self.watch_store();umo='qq:FriendMessage:admin'
+        row=store.register(umo,str(uuid.uuid4()),'当前工作',auto_resume=True)
+        store.register('other:FriendMessage:admin',str(uuid.uuid4()),'OTHER_PLATFORM_WORK')
+        turn=str(uuid.uuid4());store.reserve_resume(row,turn);store.resume_result(row,turn,'unknown')
+        store.update(row['id'],last_error='Bearer PRIVATE_ERROR_TOKEN')
+        with store.db() as db:
+            db.execute("INSERT INTO managed_desktop_notices VALUES(?,?,?,'sending','',1000)",(row['id'],'unknown','PRIVATE_NOTICE_BODY'))
+        event=self.message(722,'桌面监控状态',sender='admin',group='')
+        await self.plugin.bridge_all_messages(event)
+        reply=self.reply(event)
+        self.assertIn('等待连接恢复',reply);self.assertIn('续接待核对 1 次',reply);self.assertIn('通知待核对 1 条',reply)
+        for value in ('OTHER_PLATFORM_WORK','PRIVATE_ERROR_TOKEN','PRIVATE_NOTICE_BODY'):self.assertNotIn(value,reply)
+        self.assertEqual(self.calls,[])
+
     async def test_desktop_watch_controls_are_private_admin_only_and_local(self):
         from unittest.mock import Mock
-        store = self.plugin.desktop_watch_store = Mock()
-        store.rows.return_value = [{'title':'电脑当前工作','state':'watching','auto_resume':True,'last_error':''}]
-        store.stop.return_value = 1
+        store = self.watch_store()
+        store.register('qq:FriendMessage:admin','01a11410-3bd2-7152-9c22-8d67ab099c74','电脑当前工作',auto_resume=True)
+        store.stop = Mock(wraps=store.stop)
+        store.snapshot = Mock(wraps=store.snapshot)
         for number,group,sender in ((700,'123','admin'),(701,'','alice')):
             event = self.message(number,'停止桌面监控',sender=sender,group=group)
             await self.plugin.bridge_all_messages(event)
             self.assertIn('管理员私聊',self.reply(event))
         store.stop.assert_not_called()
-        store.rows.assert_not_called()
+        store.snapshot.assert_not_called()
         for number,text in ((702,'桌面监控状态'),(703,'停止桌面监控')):
             event = self.message(number,text,sender='admin',group='')
             await self.plugin.bridge_all_messages(event)
@@ -61,8 +109,8 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_desktop_status_does_not_claim_stopped_service_is_running(self):
         from unittest.mock import Mock
-        store = self.plugin.desktop_watch_store = Mock()
-        store.rows.return_value = [{'title':'保存的电脑工作','state':'watching','auto_resume':True,'last_error':''}]
+        store = self.watch_store()
+        store.register('qq:FriendMessage:admin','01a11410-3bd2-7152-9c22-8d67ab099c74','保存的电脑工作',auto_resume=True)
         self.plugin._managed_desktop_task = Mock()
         self.plugin._managed_desktop_task.done.return_value = True
         event=self.message(705,'桌面监控状态',sender='admin',group='')

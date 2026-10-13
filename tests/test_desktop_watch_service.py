@@ -58,6 +58,7 @@ class DesktopWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view['workerState'], 'stopped')
         self.assertEqual(view['total'], 1)
         self.assertEqual(view['watches'][0]['state'], 'expired')
+        self.assertFalse(view['watches'][0]['autoResume'])
         self.assertEqual(self.store.rows(UMO)[0]['state'], 'watching', 'read-only projection must not expire registrations')
 
     def test_panel_snapshot_prioritizes_open_watches_and_bounds_history(self):

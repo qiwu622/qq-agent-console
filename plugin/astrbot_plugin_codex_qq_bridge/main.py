@@ -412,19 +412,29 @@ class CodexQQBridgePlugin(Star):
                     task.cancel()
                     count += 1
             return f'已停止 {count} 项桌面持续监控及后续自动续接。已经提交的操作不会撤回，电脑里的任务仍按原状态运行。'
-        rows = store.rows(chat['umo'])
+        live = self._desktop_monitor_is_live(getattr(self,'_managed_desktop_task',None))
+        snapshot = store.snapshot(running=live,umo=chat['umo'])
+        rows = snapshot['watches']
         if not rows:
             return '当前没有已登记的桌面持续监控。'
         labels = {'watching':'监控中','completed':'本轮已结束','failed':'受阻','interrupted':'已停止','cancelled':'已停止','stopped':'监控已关闭','expired':'已到期'}
-        lines = ['桌面持续监控']
-        live = self._desktop_monitor_is_live(getattr(self,'_managed_desktop_task',None))
+        lines = [f"桌面持续监控 · 共 {snapshot['total']} 条，显示 {len(rows)} 条"]
         if not live and any(row['state']=='watching' for row in rows):
             lines.append('后台监控当前未运行，以下登记仍然保留；恢复前不会自动续接。')
             labels['watching']='等待后台恢复'
-        for row in rows[-12:]:
-            lines.append(f"{row['title']} · {labels.get(row['state'],'待核对')} · 网络失败自动续接{'开启' if row['auto_resume'] else '关闭'}")
-            if row['last_error']:
-                lines.append('最近连接问题：'+sanitise_error(row['last_error'],200))
+        from datetime import datetime, timezone, timedelta
+        for row in rows:
+            label = labels.get(row['state'],'待核对')
+            if row['state']=='watching' and live and row['connectionUnconfirmed']:
+                label = '等待连接恢复'
+            continuation = ('开启' if row['autoResume'] else '关闭') if row['state']=='watching' else '已停止'
+            deadline = datetime.fromisoformat(row['expiresAt']).astimezone(timezone(timedelta(hours=8))).strftime('%m-%d %H:%M')
+            lines.append(f"{row['title']} · {label} · 网络失败自动续接{continuation}")
+            lines.append(f"截止（北京时间）：{deadline}；继续请求已确认 {row['resumeConfirmed']} 次")
+            if row['resumeUnconfirmed'] or row['noticeUnconfirmed']:
+                lines.append(f"续接待核对 {row['resumeUnconfirmed']} 次 · 通知待核对 {row['noticeUnconfirmed']} 条；不会自动重复发送。")
+        if snapshot['hasMore']:
+            lines.append('优先显示有效监控及最近记录，每次最多十二条。')
         lines.append('每条监控最多自动续接三次；正常完成或主动停止不会续接。')
         return '\n'.join(lines)
 
