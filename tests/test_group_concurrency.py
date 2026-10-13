@@ -66,6 +66,8 @@ namespace = dict(
 group_module = load_module('astrbot_plugin_codex_qq_bridge.group_inbox', 'group_inbox.py')
 state_module = load_module('astrbot_plugin_codex_qq_bridge.conversation_state', 'conversation_state.py')
 namespace['ConversationState'] = state_module.ConversationState
+chat_commands = load_module('astrbot_plugin_codex_qq_bridge.chat_commands', 'chat_commands.py')
+namespace.update(parse_chat_command=chat_commands.parse_chat_command, render_chat_command=chat_commands.render_chat_command)
 contract_module = load_module('astrbot_plugin_codex_qq_bridge.reply_contract','reply_contract.py')
 namespace.update(StoredEvent=contract_module.StoredEvent,ReceiptEvent=contract_module.ReceiptEvent,reply_kind=contract_module.reply_kind,unrelated_clock_reply=contract_module.unrelated_clock_reply)
 namespace.update(GroupInbox=group_module.GroupInbox, GROUP_INSTRUCTION=group_module.GROUP_INSTRUCTION,

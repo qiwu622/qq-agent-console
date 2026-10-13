@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .task_ledger import TaskLedger, safe_text
+from .chat_commands import parse_chat_command
 
 FOLLOWUP = re.compile(r'^(?:继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|对|是的)')
 NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)')
@@ -251,7 +252,7 @@ class ConversationState(TaskLedger):
 
     @staticmethod
     def watch_matches_request(watch, text, task_id=None):
-        if NEW_TASK.search(text):
+        if NEW_TASK.search(text) or parse_chat_command(text):
             return False
         selected = re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b', text, re.I)
         target = selected.group(1).lower() if selected else task_id

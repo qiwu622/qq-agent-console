@@ -46,6 +46,7 @@ from .text_delivery import prepare_text_delivery
 from .turn_queue import QueueRejected, TurnQueue
 from .group_inbox import GroupInbox, GROUP_INSTRUCTION, GROUP_TOOLS
 from .conversation_state import ConversationState
+from .chat_commands import parse_chat_command, render_chat_command
 from .reply_contract import StoredEvent, ReceiptEvent, reply_kind, unrelated_clock_reply
 from .timetable import TimetableScheduler, OneBotTimetableTransport
 from .wake_events import (
@@ -289,6 +290,16 @@ class CodexQQBridgePlugin(Star):
             event.stop_event()
             return
 
+        query = parse_chat_command(clean_text)
+        if query:
+            overview = await asyncio.to_thread(
+                render_chat_command, self._conversation_state(), query,
+                umo=umo, sender=sender_id, admin=self._server_mode_allowed(chat, sender_id),
+                mode=chat.get('mode', 'normal'), dashboard_url=str(self.config.get('task_dashboard_url') or ''),
+            )
+            await self._send_reply(event, overview)
+            return
+
         pending = self._pending_interactions.get(umo)
         if pending and pending.get('sender_id') == sender_id:
             event.stop_event()
@@ -309,16 +320,6 @@ class CodexQQBridgePlugin(Star):
 
         command = self._parse_command(clean_text)
         if clean_text.startswith(("/hapi", "/qts")):
-            return
-        if clean_text.strip('。？！?! ') in ('任务面板','任务列表','当前任务','任务进度'):
-            rows=self._conversation_state().list(None if self._server_mode_allowed(chat,sender_id) else umo,limit=12)
-            labels={'queued':'待执行','running':'执行中','waiting':'等待补充','blocked':'受阻','completed':'已完成','failed':'失败','cancelled':'已取消','delegated':'子任务执行中','recovering':'正在核对连接'}
-            overview='\n'.join(f"{t['id']} · {labels.get(t['status'],t['status'])} · {t['title']}"+(f"\n原因：{t['error']}" if t['error'] else '') for t in rows) or '当前没有已登记任务。'
-            url=str(self.config.get('task_dashboard_url') or '')
-            if url and clean_text.strip('。？！?! ')=='任务面板':
-                ticket=self._conversation_state().issue_view(None if self._server_mode_allowed(chat,sender_id) else umo)
-                overview+='\n\n任务页（只读，15 分钟有效）：'+url+'#'+ticket
-            await self._send_reply(event,overview)
             return
         if not clean_text and not sources:
             await self._send_reply(event, '请把要处理的问题或图片一起发来。')
@@ -1988,7 +1989,7 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
         # ingestion waits for disk I/O. Only one path admits and counts a message.
         dispatch = direct or bool(watch)
         live = self.config.get('group_live_inbox',True) if scope=='group' else self.config.get('private_live_inbox',True)
-        if dispatch and live and (text or sources) and text.strip('。？！?! ') not in ('任务面板','任务列表','当前任务','任务进度') and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
+        if dispatch and live and (text or sources) and not parse_chat_command(text) and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
             target = None
             for component in event.get_messages():
                 if isinstance(component,Comp.Reply):

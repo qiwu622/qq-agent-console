@@ -21,6 +21,7 @@ Send a request in QQ, add images or follow-up instructions while it runs, and in
 - **Follow-up collection:** an agent can use `qq_watch_followups` to collect more messages from the same sender, including images without another mention. By default, a watch lasts up to five minutes or twelve messages and can collect messages that arrived before it opened.
 - **Separate execution lanes:** administrator and public tasks each have an execution slot, so a long group task does not occupy the administrator slot.
 - **Explicit outcomes:** progress, requests for input, blocked tasks, and final results are distinct. Sending text or losing a connection does not by itself complete a task.
+- **Immediate task queries:** `/bot help`, `/bot mine`, and `/bot task <id>` read saved task state without waiting for the execution slot or consuming follow-up collection capacity. Task completion and the final QQ delivery receipt are shown separately. [Chat commands (Chinese)](docs/chat-commands.md)
 
 ### A console for operating the bot
 
