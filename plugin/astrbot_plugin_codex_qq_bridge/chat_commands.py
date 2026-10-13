@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 from .task_ledger import ACTIVE, safe_text
+from .runtime_profiles import read_profile
 
 LABELS = {
     'queued': '待执行', 'running': '执行中', 'waiting': '等待补充',
@@ -20,12 +22,14 @@ def parse_chat_command(text):
         '机器人帮助': 'help', '使用帮助': 'help', '机器人状态': 'status',
         '任务面板': 'panel', '任务列表': 'tasks', '当前任务': 'tasks',
         '任务进度': 'tasks', '我的任务': 'mine', '最近任务': 'recent',
+        '当前模型': 'model', '你是什么模型': 'model', '你是哪个模型': 'model', '现在用的什么模型': 'model',
         '/codex': 'status', 'codex': 'status',
         '/codex status': 'status', 'codex status': 'status',
         '/codex 状态': 'status', 'codex 状态': 'status',
         '/codex help': 'help', 'codex help': 'help', '/codex 帮助': 'help',
         '/bot': 'help', '/bot help': 'help', '/bot status': 'status',
         '/bot tasks': 'tasks', '/bot mine': 'mine', '/bot recent': 'recent',
+        '/bot model': 'model',
     }
     action = aliases.get(value.lower())
     if action:
@@ -33,6 +37,12 @@ def parse_chat_command(text):
     detail = re.fullmatch(r'(?:任务详情|任务进度|/bot task)\s+([a-f0-9]{12})', value, re.I)
     if detail:
         return {'action': 'detail', 'id': detail.group(1).lower()}
+    page = re.fullmatch(r'(任务列表|当前任务|任务进度|我的任务|最近任务|/bot tasks|/bot mine|/bot recent)\s+(-?[0-9]+)', value, re.I)
+    if page:
+        number = page.group(2)
+        if len(number) > 6 or not number.isdigit() or int(number) < 1:
+            return {'action': 'help', 'pageError': True}
+        return {'action': aliases[page.group(1).lower()], 'page': int(number)}
     # A mistyped control must not silently become a model task.
     if re.match(r'^/bot(?:\s|$)', value, re.I):
         return {'action': 'help', 'invalid': True}
@@ -86,9 +96,55 @@ def _task_lines(db, row, now, detail=False):
     return '\n'.join(lines)
 
 
+def _model_status(state, admin, mode):
+    if admin and mode == 'pc_admin':
+        return '当前为电脑项目模式。这个入口尚无可核实的桌面模型配置，请查看桌面会话或对应任务的执行记录。'
+    scope = 'admin' if admin else 'public'
+    label = '管理员执行范围' if admin else '公共执行范围'
+    try:
+        profile = read_profile(state.path, 'server' if admin else 'normal')
+    except Exception:
+        return label + '的模型配置暂不可读，请在管理面板核对。'
+    if not profile:
+        return label + '尚无可核实的模型配置记录，请查看管理面板的“模型与行为”。'
+    version = profile.get('version')
+    version_label = str(version) if type(version) is int and version > 0 else '未知'
+    fields = lambda value: ('模型：' + safe_text(value.get('modelId'), 120)
+                           + '\n执行器：' + safe_text(value.get('harnessId'), 60)
+                           + '\n服务商：' + safe_text(value.get('providerId'), 80))
+    lines = [label + f' · 新轮次配置 v{version_label}', fields(profile),
+             '思考档位：' + safe_text(profile.get('reasoningEffort') or '未记录', 30)]
+    path = Path(state.path).parent / 'admin-panel' / ('applied-' + scope + '.json')
+    try:
+        ack = json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+        if ack is not None and not isinstance(ack, dict):
+            raise ValueError('invalid acknowledgement')
+    except Exception:
+        lines.append('最近一次执行确认暂不可读，不能确认当前配置已被执行端采用。')
+        return '\n'.join(lines)
+    if not ack:
+        lines.append('尚无执行端确认记录；下次实际执行后才能确认生效。')
+    else:
+        acknowledged = ack.get('profileVersion')
+        acknowledged_label = str(acknowledged) if type(acknowledged) is int and acknowledged > 0 else '未知'
+        lines.append(f'最近一次执行端确认 v{acknowledged_label}：\n' + fields(ack))
+        when = ack.get('appliedAt')
+        if type(when) in (int, float) and 0 < when <= state.clock() + 60:
+            lines.append('确认时间：' + _age(when, state.clock()))
+        matches = type(version) is int and version > 0 and type(acknowledged) is int and acknowledged == version and all(
+            profile.get(key) == ack.get(key) for key in ('modelId', 'harnessId', 'providerId'))
+        lines.append('最近确认与当前配置一致。' if matches else '当前配置尚无匹配的执行确认。')
+        lines.append('这是该执行范围最近一次的记录，不表示当前聊天有任务正在运行。')
+    return '\n'.join(lines)
+
+
 def render_chat_command(state, command, *, umo, sender, admin=False, mode='normal', dashboard_url=''):
     action = command['action']
+    if action == 'model':
+        return _model_status(state, admin, mode)
     if action == 'help':
+        if command.get('pageError'):
+            return '页码应从 1 开始，例如“我的任务 2”或“最近任务 2”。'
         return ('未识别此 /bot 指令。\n' if command.get('invalid') else '') + (
             '机器人使用帮助\n'
             '直接描述目标即可；群里请先 @我。\n'
@@ -96,9 +152,11 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             '• 当前任务：查看未完成任务；最近任务：查看最近记录\n'
             '• 任务详情 编号：查看进展、结果和 QQ 送达确认\n'
             '• 机器人状态：快速查询；任务面板：打开只读任务页（如已配置）\n'
+            '• 当前模型：查看新轮次配置及最近一次执行端确认\n'
+            '• 我的任务 2 / 最近任务 2：查看第二页\n'
             '• 继续任务 编号：补充自己的未完成任务；新任务：另开目标\n'
             '补图时可引用原消息并 @我；已开启补充监听时可直接发送。\n'
-            '也支持 /bot help、status、tasks、mine、recent、task 编号。'
+            '也支持 /bot help、status、model、tasks、mine、recent、task 编号。'
         )
 
     scope = None if admin and action != 'mine' else umo
@@ -127,7 +185,14 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             selected_where = where + (' AND ' if where else ' WHERE ') + "status IN ('queued','running','waiting','blocked','delegated','recovering')"
             order = "CASE status WHEN 'running' THEN 0 WHEN 'delegated' THEN 1 WHEN 'recovering' THEN 2 WHEN 'queued' THEN 3 WHEN 'waiting' THEN 4 ELSE 5 END,updated_at DESC,id DESC"
         limit = 3 if action == 'status' else 6
-        rows = db.execute('SELECT * FROM tracked_tasks' + selected_where + ' ORDER BY ' + order + ' LIMIT ?', (*args, limit)).fetchall()
+        matching = total if action == 'recent' else active
+        pages = max(1, (matching + limit - 1) // limit)
+        page = command.get('page', 1)
+        next_command = {'mine': '我的任务', 'recent': '最近任务'}.get(action, '当前任务')
+        if page > pages:
+            return f'{label}目前共 {matching} 项、{pages} 页。请发送“{next_command} 1”重新查询。'
+        offset = (page - 1) * limit
+        rows = db.execute('SELECT * FROM tracked_tasks' + selected_where + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?', (*args, limit, offset)).fetchall()
         lines = [label + f' · 未完成 {active} 项 · 总计 {total} 项']
         if action == 'status':
             lines.insert(0, '机器人状态 · ' + {'server': '服务器模式', 'normal': '隔离模式', 'pc_admin': '电脑项目模式'}.get(mode, '模式待核对'))
@@ -135,9 +200,15 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             lines.append(' / '.join(f'{LABELS[key]} {counts[key]}' for key in ACTIVE if counts.get(key)))
         if rows:
             lines.extend(_task_lines(db, row, now) for row in rows)
-            matching = total if action == 'recent' else active
-            if matching > len(rows):
-                lines.append(f'已显示 {len(rows)}/{matching} 项，可用“我的任务”缩小范围，或“任务详情 编号”查询。')
+            if matching > limit and action == 'status':
+                lines.append('发送“当前任务”查看完整未完成列表。')
+            elif pages > 1:
+                navigation = [f'第 {page}/{pages} 页，显示第 {offset+1}–{offset+len(rows)} 项。']
+                if page > 1:
+                    navigation.append(f'上一页：{next_command} {page-1}')
+                if page < pages:
+                    navigation.append(f'下一页：{next_command} {page+1}')
+                lines.append('\n'.join(navigation))
         else:
             lines.append('当前没有未完成任务。发送“最近任务”查看历史。' if total else '当前没有已登记任务，直接发送目标即可。')
         if rows:

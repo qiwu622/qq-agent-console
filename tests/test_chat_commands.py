@@ -2,6 +2,7 @@
 import asyncio
 import json
 import unittest
+from pathlib import Path
 
 import test_group_concurrency as base
 
@@ -138,7 +139,7 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         task = state.admit(root)['task_id']
         before_watch = state.start_watch(umo, task, root)[0]
         before_task = state.get(task)
-        for number, text in enumerate(('我的任务', '机器人帮助', '任务进度'), 40):
+        for number, text in enumerate(('我的任务', '机器人帮助', '任务进度', '当前模型', '我的任务 2'), 40):
             event = self.message(number, text)
             event.message_obj.message = []  # The active follow-up watch admits this sender.
             await asyncio.wait_for(self.submit(event), 0.5)
@@ -178,6 +179,120 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plain_request_mentions_status_without_becoming_control(self):
         event = self.message(53, '请开发一个机器人状态页面')
+        request = self.submit(event)
+        await asyncio.wait_for(self.entered.wait(), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(request.done())
+
+    async def test_tasks_second_page_does_not_start_model(self):
+        old = self.task('第七项旧目标')
+        for i in range(6):
+            self.task('新目标-' + str(i))
+        event = self.message(60, '我的任务 2')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn(old['id'], self.reply(event))
+        self.assertIn('第 2/2 页', self.reply(event))
+        self.assertNotIn('新目标-', self.reply(event))
+        self.assertEqual(self.calls, [])
+
+    async def test_model_question_without_profile_is_explicitly_unknown_and_fast(self):
+        event = self.message(61, '你是什么模型？')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn('尚无可核实的模型配置', self.reply(event))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.plugin._conversation_state().list(), [])
+
+    async def test_invalid_or_out_of_range_pages_do_not_fall_into_model(self):
+        self.task('一项目标')
+        for number, text in enumerate(('我的任务 0', '/bot tasks -1', '当前任务 99999999'), 70):
+            event = self.message(number, text)
+            await asyncio.wait_for(self.submit(event), 0.5)
+            self.assertIn('页码应从 1 开始', self.reply(event))
+        event = self.message(74, '/bot mine 3')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn('1 项、1 页', self.reply(event))
+        self.assertNotIn('没有未完成任务', self.reply(event))
+        self.assertEqual(self.calls, [])
+
+    async def test_recent_pagination_keeps_terminal_tasks_and_window_scope(self):
+        old = self.task('较早完成记录', 'completed')
+        for i in range(6):
+            self.task('较新完成-' + str(i), 'completed')
+        self.task('另一窗口私密目标', 'completed', umo='qq:FriendMessage:private-owner')
+        event = self.message(75, '/bot recent 2')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn(old['id'], self.reply(event))
+        self.assertIn('第 2/2 页', self.reply(event))
+        self.assertNotIn('另一窗口私密目标', self.reply(event))
+        self.assertIn('上一页：最近任务 1', self.reply(event))
+
+    def profiles(self):
+        directory = Path(self.plugin.store.path).parent / 'admin-panel'
+        directory.mkdir(exist_ok=True)
+        values = {scope: dict(version=5, harnessId='codex', providerId='qa-provider',
+                              modelId=scope+'-model-fixture', reasoningEffort='low') for scope in ('admin', 'public')}
+        (directory/'runtime-profiles.json').write_text(json.dumps(dict(nativeProviderId='qa-provider', profiles=values)), encoding='utf-8')
+        return directory, values
+
+    async def test_model_scope_is_public_even_when_admin_queries_in_group(self):
+        directory, profiles = self.profiles()
+        (directory/'applied-public.json').write_text(json.dumps(dict(profileVersion=5, **{k:v for k,v in profiles['public'].items() if k!='version'},
+                                                                 sessionId='PRIVATE_SESSION_ID', token='SECRET_NOT_FOR_REPLY')), encoding='utf-8')
+        event = self.message(76, '/bot model', sender='admin')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        answer = self.reply(event)
+        self.assertIn('公共执行范围', answer)
+        self.assertIn('public-model-fixture', answer)
+        self.assertIn('最近确认与当前配置一致', answer)
+        for private in ('admin-model-fixture', 'PRIVATE_SESSION_ID', 'SECRET_NOT_FOR_REPLY'):
+            self.assertNotIn(private, answer)
+        private = self.message(77, '当前模型', sender='admin', group='')
+        await asyncio.wait_for(self.submit(private), 0.5)
+        self.assertIn('管理员执行范围', self.reply(private))
+        self.assertIn('admin-model-fixture', self.reply(private))
+        self.assertIn('尚无执行端确认记录', self.reply(private))
+        self.assertEqual(self.calls, [])
+
+    async def test_old_execution_ack_is_not_presented_as_current_configuration(self):
+        directory, _ = self.profiles()
+        (directory/'applied-public.json').write_text(json.dumps(dict(profileVersion=4, harnessId='codex',
+            providerId='old-provider', modelId='old-model')), encoding='utf-8')
+        before = {p.name:p.read_bytes() for p in directory.iterdir()}
+        event = self.message(78, '你是哪个模型？')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        answer = self.reply(event)
+        self.assertIn('新轮次配置 v5', answer)
+        self.assertIn('最近一次执行端确认 v4', answer)
+        self.assertIn('当前配置尚无匹配的执行确认', answer)
+        self.assertNotIn('最近确认与当前配置一致', answer)
+        self.assertEqual(before, {p.name:p.read_bytes() for p in directory.iterdir()})
+
+    async def test_broken_model_metadata_produces_unknown_without_model_fallback(self):
+        directory, _ = self.profiles()
+        (directory/'runtime-profiles.json').write_text('SECRET_CORRUPT_CONFIG', encoding='utf-8')
+        event = self.message(79, '当前模型')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn('模型配置暂不可读', self.reply(event))
+        self.assertNotIn('SECRET_CORRUPT_CONFIG', self.reply(event))
+        self.profiles()
+        (directory/'applied-public.json').write_text('[]', encoding='utf-8')
+        event = self.message(80, '当前模型')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn('最近一次执行确认暂不可读', self.reply(event))
+        self.assertIn('public-model-fixture', self.reply(event))
+        self.assertEqual(self.calls, [])
+
+    async def test_desktop_mode_does_not_claim_server_model_is_desktop_model(self):
+        self.profiles()
+        event = self.message(81, '当前模型', sender='admin', group='')
+        self.plugin.store.ensure_chat(event.unified_msg_origin, 'private', 'admin')
+        self.plugin.store.set_mode(event.unified_msg_origin, 'pc_admin')
+        await asyncio.wait_for(self.submit(event), 0.5)
+        self.assertIn('尚无可核实的桌面模型配置', self.reply(event))
+        self.assertNotIn('admin-model-fixture', self.reply(event))
+
+    async def test_combined_model_question_and_work_request_is_not_truncated(self):
+        event = self.message(82, '你是什么模型，顺便帮我计算 17×23')
         request = self.submit(event)
         await asyncio.wait_for(self.entered.wait(), 1)
         self.assertEqual(len(self.calls), 1)
