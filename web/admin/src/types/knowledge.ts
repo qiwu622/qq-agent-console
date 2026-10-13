@@ -33,3 +33,18 @@ export interface KnowledgeList {
   limit: number;
   hasMore: boolean;
 }
+
+export type KnowledgeWrite =
+  | { operation: 'create'; patch: Omit<KnowledgeEntry, 'id' | 'version' | 'updatedAt'> }
+  | { operation: 'update'; id: string; expectedVersion: number; patch: Partial<KnowledgeEntry> }
+  | { operation: 'delete'; id: string; expectedVersion: number };
+
+export interface KnowledgeSaveReceipt {
+  requestId: string;
+  operation: KnowledgeWrite['operation'];
+  id: string;
+  version: number;
+  deleted: boolean;
+  entry: KnowledgeEntry | null;
+  currentVersion: number | null;
+}

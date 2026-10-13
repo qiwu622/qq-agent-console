@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../context/AppContext';
-import { KnowledgeEntry, KnowledgeKind, KnowledgeScope, KnowledgeSource } from '../types/knowledge';
+import { KnowledgeEntry, KnowledgeKind, KnowledgeScope, KnowledgeSource, KnowledgeSaveReceipt } from '../types/knowledge';
+import { useKnowledgeSave } from '../hooks/useKnowledgeSave';
 import {
   Search,
   Plus,
@@ -18,6 +19,7 @@ import { EmptyState } from '../components/EmptyState';
 
 export const KnowledgeView: React.FC = () => {
   const { transport, addToast, bootstrap, mode } = useApp();
+  const knowledgeSave = useKnowledgeSave(transport, mode, bootstrap?.instance.id || '');
   const canManageKnowledge = bootstrap?.capabilities.canManageKnowledge ?? false;
 
   const [entries, setEntries] = useState<KnowledgeEntry[]>([]);
@@ -95,7 +97,7 @@ export const KnowledgeView: React.FC = () => {
   reloadRef.current = loadKnowledge;
 
   const openCreateModal = () => {
-    if (mutationRef.current) return;
+    if (mutationRef.current || knowledgeSave.pending) return;
     setEditingEntry(null);
     setConflictError(null);
     setConflictSimulate(false);
@@ -112,7 +114,7 @@ export const KnowledgeView: React.FC = () => {
   };
 
   const openEditModal = (entry: KnowledgeEntry) => {
-    if (mutationRef.current) return;
+    if (mutationRef.current || knowledgeSave.pending) return;
     setEditingEntry(entry);
     setConflictError(null);
     setConflictSimulate(false);
@@ -128,8 +130,26 @@ export const KnowledgeView: React.FC = () => {
     setShowEditModal(true);
   };
 
+  const finishKnowledgeSave = async (result: KnowledgeSaveReceipt | null) => {
+    setShowEditModal(false);
+    setDeletingEntry(null);
+    setDeleteConfirmationText('');
+    if (!result) return;
+    const changedLater = result.currentVersion !== (result.deleted ? null : result.version);
+    addToast({ type: changedLater ? 'info' : 'success', message: changedLater
+      ? '原资料操作已确认；此后记录有变更，请以刷新后的列表为准'
+      : result.deleted ? '资料删除已确认，版本历史仍然保留' : `资料保存已确认（v${result.version}）` });
+    await reloadRef.current();
+  };
+
+  const recoverKnowledge = async (action: 'read' | 'retry') => {
+    if (mutationRef.current || knowledgeSave.busy || (action === 'retry' && !canManageKnowledge)) return;
+    const result = await knowledgeSave.recover(action);
+    if (result) await finishKnowledgeSave(result);
+  };
+
   const handleSaveEntry = async () => {
-    if (mutationRef.current) return;
+    if (mutationRef.current || knowledgeSave.pending) return;
     if (!canManageKnowledge) {
       addToast({ type: 'error', message: '当前权限不足或未连接后端，无法修改知识资料' });
       return;
@@ -147,42 +167,18 @@ export const KnowledgeView: React.FC = () => {
     mutationRef.current = true;
     setMutation('save');
     try {
+      const patch = { title: entryForm.title, kind: entryForm.kind, scope: entryForm.scope,
+        source: entryForm.source, owner: entryForm.owner, content: entryForm.content, tags: tagsArray };
       if (editingEntry) {
         // If conflict simulator is checked, deliberately submit expectedVersion - 1
         const versionToSend = conflictSimulate
           ? editingEntry.version - 1
           : editingEntry.version;
 
-        await transport.updateKnowledge(editingEntry.id, versionToSend, {
-          title: entryForm.title,
-          kind: entryForm.kind,
-          scope: entryForm.scope,
-          source: entryForm.source,
-          owner: entryForm.owner,
-          content: entryForm.content,
-          tags: tagsArray,
-        });
-
-        addToast({
-          type: 'success',
-          message: `知识条目已保存并升级为新版本 (v${editingEntry.version + 1})`,
-        });
-        setShowEditModal(false);
-        await reloadRef.current();
+        await finishKnowledgeSave(await knowledgeSave.save({ operation: 'update', id: editingEntry.id,
+          expectedVersion: versionToSend, patch }, entryForm.title));
       } else {
-        await transport.createKnowledge({
-          title: entryForm.title,
-          kind: entryForm.kind,
-          scope: entryForm.scope,
-          source: entryForm.source,
-          owner: entryForm.owner,
-          content: entryForm.content,
-          tags: tagsArray,
-        });
-
-        addToast({ type: 'success', message: '新记忆资料条目已登记入库' });
-        setShowEditModal(false);
-        await reloadRef.current();
+        await finishKnowledgeSave(await knowledgeSave.save({ operation: 'create', patch }, entryForm.title));
       }
     } catch (err: any) {
       if (err.code === 'VERSION_CONFLICT') {
@@ -199,7 +195,7 @@ export const KnowledgeView: React.FC = () => {
   };
 
   const handleDeleteEntry = async () => {
-    if (!deletingEntry || mutationRef.current || deleteConfirmationText !== deletingEntry.id) return;
+    if (!deletingEntry || mutationRef.current || knowledgeSave.pending || deleteConfirmationText !== deletingEntry.id) return;
     if (!canManageKnowledge) {
       addToast({ type: 'error', message: '无删除知识条目权限' });
       return;
@@ -208,14 +204,8 @@ export const KnowledgeView: React.FC = () => {
     mutationRef.current = true;
     setMutation('delete');
     try {
-      await transport.deleteKnowledge(deletingEntry.id, deletingEntry.version);
-      addToast({
-        type: 'success',
-        message: `已从记忆资料库安全移除条目 [${deletingEntry.title}]`,
-      });
-      setDeletingEntry(null);
-      setDeleteConfirmationText('');
-      await reloadRef.current();
+      await finishKnowledgeSave(await knowledgeSave.save({ operation: 'delete', id: deletingEntry.id,
+        expectedVersion: deletingEntry.version }, deletingEntry.title));
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -288,7 +278,7 @@ export const KnowledgeView: React.FC = () => {
           <Button
             size="sm"
             variant="primary"
-            disabled={!canManageKnowledge}
+            disabled={!canManageKnowledge || !!mutation || !!knowledgeSave.pending}
             disabledReason="无资料库管理权限或后端未连接"
             onClick={openCreateModal}
           >
@@ -297,6 +287,17 @@ export const KnowledgeView: React.FC = () => {
           </Button>
         </div>
       </div>
+
+      {knowledgeSave.pending && <div data-testid="knowledge-save-recovery" role="status" className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-console-200 space-y-2 break-words">
+        <p className="font-semibold">待核对资料操作：{knowledgeSave.pending.label}</p>
+        <p>{knowledgeSave.busy ? '正在核对资料操作，请稍候…' : knowledgeSave.error}</p>
+        <p className="text-console-400">刷新后仅保留操作编号，不保存资料正文，也不会自动重发。结束本地核对不会撤销已经提交的操作。</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={knowledgeSave.busy || !!mutation} onClick={() => void recoverKnowledge('read')}>核对资料操作结果</Button>
+          <Button size="sm" variant="outline" disabled={!canManageKnowledge || knowledgeSave.busy || !!mutation || !knowledgeSave.canRetry} onClick={() => void recoverKnowledge('retry')}>重试原资料操作</Button>
+          <Button size="sm" variant="ghost" disabled={knowledgeSave.busy || !!mutation} onClick={() => { knowledgeSave.dismiss(); void loadKnowledge(); }}>结束本地核对</Button>
+        </div>
+      </div>}
 
       {/* Filter Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 bg-console-900 p-3 rounded-lg border border-console-800">
@@ -426,7 +427,7 @@ export const KnowledgeView: React.FC = () => {
 
                     <div className="flex items-center gap-1">
                       <button
-                        disabled={!canManageKnowledge}
+                        disabled={!canManageKnowledge || !!mutation || !!knowledgeSave.pending}
                         onClick={() => openEditModal(item)}
                         aria-label={`编辑条目 ${item.title}`}
                         className="p-1 text-console-400 hover:text-content-strong rounded hover:bg-console-750 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -435,7 +436,7 @@ export const KnowledgeView: React.FC = () => {
                         <Edit2 className="w-3.5 h-3.5" />
                       </button>
                       <button
-                        disabled={!canManageKnowledge}
+                        disabled={!canManageKnowledge || !!mutation || !!knowledgeSave.pending}
                         onClick={() => {
                           setDeletingEntry(item);
                           setDeleteConfirmationText('');
@@ -545,7 +546,7 @@ export const KnowledgeView: React.FC = () => {
                         <td className="px-4 py-3.5 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-1">
                             <button
-                              disabled={!canManageKnowledge}
+                              disabled={!canManageKnowledge || !!mutation || !!knowledgeSave.pending}
                               onClick={() => openEditModal(item)}
                               aria-label={`编辑条目 ${item.title}`}
                               className="p-1.5 text-console-400 hover:text-content-strong rounded hover:bg-console-750 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -554,7 +555,7 @@ export const KnowledgeView: React.FC = () => {
                               <Edit2 className="w-4 h-4" />
                             </button>
                             <button
-                              disabled={!canManageKnowledge}
+                              disabled={!canManageKnowledge || !!mutation || !!knowledgeSave.pending}
                               onClick={() => {
                                 setDeletingEntry(item);
                                 setDeleteConfirmationText('');

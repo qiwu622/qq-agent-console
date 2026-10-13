@@ -71,6 +71,32 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
   return state;
 }
 
+function knowledgeReceipt(request) {
+  const body = request.postDataJSON();
+  const operation = { POST: 'create', PUT: 'update', DELETE: 'delete' }[request.method()];
+  const id = operation === 'create' ? 'qa-saved-knowledge' : new URL(request.url()).pathname.split('/').pop();
+  const version = operation === 'create' ? 1 : body.expectedVersion + (operation === 'delete' ? 0 : 1);
+  const entry = operation === 'delete' ? null : { ...clone(F.MOCK_KNOWLEDGE[0]), ...body, id, version };
+  if (entry) { delete entry.requestId; delete entry.expectedVersion; }
+  return { requestId: body.requestId, operation, id, version, deleted: operation === 'delete', entry, currentVersion: entry ? version : null };
+}
+
+async function startKnowledgeWrite(page, operation) {
+  await page.goto(base + '/?tab=knowledge');
+  const entry = F.MOCK_KNOWLEDGE[0];
+  if (operation === 'delete') {
+    await page.locator('table').getByRole('button', { name: '删除条目 ' + entry.title, exact: true }).click();
+    await page.locator('#delete-confirm-input').fill(entry.id);
+    await page.getByRole('button', { name: '彻底执行删除', exact: true }).click();
+  } else {
+    if (operation === 'create') await page.getByRole('button', { name: '新增资料条目', exact: true }).click();
+    else await page.locator('table').getByRole('button', { name: '编辑条目 ' + entry.title, exact: true }).click();
+    await page.locator('#knowledge-title').fill('Knowledge recovery fixture');
+    await page.locator('#knowledge-content').fill('PRIVATE_QA_KNOWLEDGE_BODY');
+    await page.getByRole('button', { name: '保存资料版本', exact: true }).click();
+  }
+}
+
 async function startProfileSaveFlow(page, state, flow) {
   await page.goto(base + '/?tab=models');
   if (flow === 'binding') {
@@ -95,6 +121,102 @@ async function startProfileSaveFlow(page, state, flow) {
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  for (const operation of ['create', 'update', 'delete']) await run(`knowledge-recovery-lost-${operation}`, async page => {
+    await liveApi(page); let writes = 0, reads = 0, receipt;
+    await page.route(/\/admin\/api\/v1\/knowledge(?:\/[^/?]+)?$/, route => {
+      if (route.request().method() === 'GET') return route.fallback();
+      writes++; receipt = knowledgeReceipt(route.request()); return route.abort('connectionfailed');
+    });
+    await page.route('**/admin/api/v1/knowledge-saves/*', route => {
+      reads++; assert.equal(new URL(route.request().url()).pathname.split('/').pop(), receipt.requestId);
+      return route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) });
+    });
+    await startKnowledgeWrite(page, operation);
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(writes, 1); assert.equal(reads, 1);
+    assert.equal(await page.getByTestId('knowledge-save-recovery').count(), 0);
+    await page.getByText(operation === 'delete' ? '资料删除已确认，版本历史仍然保留' : `资料保存已确认（v${receipt.version}）`, { exact: true }).waitFor();
+  });
+  await run('knowledge-recovery-refresh-is-read-only-without-body-storage', async page => {
+    await liveApi(page); let writes = 0, reads = 0, visible = false, receipt;
+    await page.route('**/admin/api/v1/knowledge', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      writes++; receipt = knowledgeReceipt(route.request()); return route.abort();
+    });
+    await page.route('**/admin/api/v1/knowledge-saves/*', route => {
+      reads++;
+      return route.fulfill({ status: visible ? 200 : 404, contentType: 'application/json', body: JSON.stringify(visible ? receipt : { error: { code: 'SAVE_UNKNOWN', message: 'Unconfirmed' } }) });
+    });
+    await startKnowledgeWrite(page, 'create');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByTestId('knowledge-save-recovery').getByText(/资料操作结果尚未确认/).waitFor();
+    assert(await page.getByRole('button', { name: '新增资料条目', exact: true }).isDisabled());
+    const persisted = await page.evaluate(() => Object.entries(sessionStorage).filter(([key]) => key.startsWith('qq-knowledge-save:')));
+    assert.equal(persisted.length, 1); assert(!persisted[0][1].includes('PRIVATE_QA_KNOWLEDGE_BODY'));
+    await page.reload();
+    await page.getByTestId('knowledge-save-recovery').waitFor();
+    await page.getByText(/已显示 3 条/).waitFor();
+    assert.equal(writes, 1); assert.equal(reads, 1);
+    assert(await page.getByRole('button', { name: '重试原资料操作', exact: true }).isDisabled());
+    await page.setViewportSize({ width: 390, height: 740 });
+    await page.screenshot({ path: path.join(output, 'knowledge-save-recovery-day.png'), fullPage: true });
+    visible = true; receipt.currentVersion = 3;
+    await page.getByRole('button', { name: '核对资料操作结果', exact: true }).click();
+    await page.getByText('原资料操作已确认；此后记录有变更，请以刷新后的列表为准', { exact: true }).waitFor();
+    assert.equal(writes, 1); assert.equal(reads, 2);
+    assert.equal(await page.getByTestId('knowledge-save-recovery').count(), 0);
+  });
+  await run('knowledge-recovery-retry-preserves-id-and-draft', async page => {
+    await liveApi(page); const bodies = []; let receipt;
+    await page.route('**/admin/api/v1/knowledge', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      bodies.push(route.request().postDataJSON()); receipt = knowledgeReceipt(route.request());
+      return bodies.length === 1 ? route.abort() : route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) });
+    });
+    await page.route('**/admin/api/v1/knowledge-saves/*', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Unconfirmed' } }) }));
+    await startKnowledgeWrite(page, 'create');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: '重试原资料操作', exact: true }).click();
+    await page.getByText('资料保存已确认（v1）', { exact: true }).waitFor();
+    assert.equal(bodies.length, 2); assert.deepEqual(bodies[0], bodies[1]);
+    assert.equal(await page.getByTestId('knowledge-save-recovery').count(), 0);
+  });
+  await run('knowledge-recovery-validation-rejection-unlocks-draft', async page => {
+    await liveApi(page); const bodies = [];
+    await page.route('**/admin/api/v1/knowledge', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({ status: bodies.length === 1 ? 422 : 200, contentType: 'application/json', body: JSON.stringify(bodies.length === 1 ? { error: { code: 'INVALID_FIELD', message: 'QA_TITLE_REJECTED' } } : knowledgeReceipt(route.request())) });
+    });
+    await page.route('**/admin/api/v1/knowledge-saves/*', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'SAVE_UNKNOWN', message: 'Unconfirmed' } }) }));
+    await startKnowledgeWrite(page, 'create');
+    await page.getByText('QA_TITLE_REJECTED', { exact: true }).waitFor();
+    assert.equal(await page.getByTestId('knowledge-save-recovery').count(), 0);
+    await page.locator('#knowledge-title').fill('Corrected title');
+    await page.getByRole('button', { name: '保存资料版本', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(bodies.length, 2); assert.notEqual(bodies[0].requestId, bodies[1].requestId);
+  });
+  await run('knowledge-recovery-mismatched-receipt-never-confirms', async page => {
+    await liveApi(page); let writes = 0, receipt;
+    await page.route('**/admin/api/v1/knowledge', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      writes++; receipt = knowledgeReceipt(route.request()); receipt.requestId = 'different-request'; return route.abort();
+    });
+    await page.route('**/admin/api/v1/knowledge-saves/*', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify(receipt) }));
+    await startKnowledgeWrite(page, 'create');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.getByTestId('knowledge-save-recovery').getByText(/资料操作结果尚未确认/).waitFor();
+    await page.getByRole('button', { name: '重试原资料操作', exact: true }).click();
+    await page.getByTestId('knowledge-save-recovery').getByText(/资料操作结果尚未确认/).waitFor();
+    assert.equal(writes, 1);
+    await page.setViewportSize({ width: 390, height: 740 });
+    await page.getByRole('button', { name: '切换到夜间模式', exact: true }).click();
+    await page.getByRole('button', { name: '切换到日间模式', exact: true }).waitFor();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('header')).backgroundColor === 'rgb(11, 17, 30)');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-testid="knowledge-container"] [class*="md:hidden"] > div')).backgroundColor === 'rgb(11, 17, 30)');
+    await page.screenshot({ path: path.join(output, 'knowledge-save-recovery-night.png'), fullPage: true });
+  });
   await run('workspace-knowledge-typing-coalesces-reads', async page => {
     const state = await liveApi(page);
     await page.goto(base + '/?tab=knowledge');
@@ -120,7 +242,7 @@ async function startProfileSaveFlow(page, state, flow) {
     assert.equal(deletes.length, 1);
     assert.equal(deletes[0].request().method(), 'DELETE');
     await page.keyboard.press('Escape'); assert(await page.getByRole('dialog').isVisible());
-    await deletes[0].fulfill({ contentType: 'application/json', body: JSON.stringify({ id: entry.id, success: true }) });
+    await deletes[0].fulfill({ contentType: 'application/json', body: JSON.stringify(knowledgeReceipt(deletes[0].request())) });
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
   });
   await run('workspace-knowledge-counts-and-mobile-themes', async page => {
@@ -233,7 +355,7 @@ async function startProfileSaveFlow(page, state, flow) {
     assert.equal(requests.length, 1, 'double click must produce one write');
     await page.keyboard.press('Escape');
     assert(await dialog.isVisible(), 'in-flight write keeps its own dialog');
-    await requests[0].fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_KNOWLEDGE[0], title: 'Single write' }) });
+    await requests[0].fulfill({ contentType: 'application/json', body: JSON.stringify(knowledgeReceipt(requests[0].request())) });
     await dialog.waitFor({ state: 'hidden' });
   });
   await run('workspace-conversation-switch-failure-does-not-show-other-chat', async page => {

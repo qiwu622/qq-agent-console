@@ -16,7 +16,7 @@ import {
   ProviderDiscoverPayload,
   ProviderDiscoverResult,
 } from '../types/model';
-import { KnowledgeEntry, KnowledgeList } from '../types/knowledge';
+import { KnowledgeEntry, KnowledgeList, KnowledgeWrite, KnowledgeSaveReceipt } from '../types/knowledge';
 import { SystemInfo, SystemDiagnosticEvent, AuditLog, QQLoginState } from '../types/system';
 import {
   MOCK_BOOTSTRAP,
@@ -92,6 +92,8 @@ export interface Transport {
   ): Promise<{ compatible: boolean; warnings: string[]; fieldErrors: Record<string, string> }>;
   getBehaviorPolicy(): Promise<BehaviorPolicy>;
   getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeList>;
+  mutateKnowledge(requestId: string, draft: KnowledgeWrite): Promise<KnowledgeSaveReceipt>;
+  getKnowledgeSave(requestId: string): Promise<KnowledgeSaveReceipt>;
   createKnowledge(entry: Omit<KnowledgeEntry, 'id' | 'version' | 'updatedAt'>): Promise<KnowledgeEntry>;
   updateKnowledge(
     id: string,
@@ -132,6 +134,34 @@ export class MockTransport implements Transport {
   private providers: Provider[] = JSON.parse(JSON.stringify(MOCK_PROVIDERS));
   private profiles: ModelProfile[] = JSON.parse(JSON.stringify(MOCK_PROFILES));
   private knowledge: KnowledgeEntry[] = JSON.parse(JSON.stringify(MOCK_KNOWLEDGE));
+  private knowledgeSaves = new Map<string, { identity: string; result: Promise<KnowledgeSaveReceipt> }>();
+
+  async getKnowledgeSave(requestId: string): Promise<KnowledgeSaveReceipt> {
+    const saved = this.knowledgeSaves.get(requestId);
+    if (!saved) throw { status: 404, code: 'SAVE_UNKNOWN', message: '尚未查到资料操作凭据' };
+    const receipt = await saved.result;
+    return { ...receipt, currentVersion: this.knowledge.find(item => item.id === receipt.id)?.version ?? null };
+  }
+
+  async mutateKnowledge(requestId: string, draft: KnowledgeWrite): Promise<KnowledgeSaveReceipt> {
+    const identity = JSON.stringify(draft);
+    const previous = this.knowledgeSaves.get(requestId);
+    if (previous) {
+      if (identity !== previous.identity) throw { status: 409, code: 'IDEMPOTENCY_CONFLICT', message: '同一操作编号不能用于不同资料请求' };
+      return this.getKnowledgeSave(requestId);
+    }
+    const result = (async () => {
+      const entry = draft.operation === 'create' ? await this.createKnowledge(draft.patch)
+        : draft.operation === 'update' ? await this.updateKnowledge(draft.id, draft.expectedVersion, draft.patch) : null;
+      if (draft.operation === 'delete') await this.deleteKnowledge(draft.id, draft.expectedVersion);
+      return { requestId, operation: draft.operation, id: entry?.id ?? (draft as Extract<KnowledgeWrite, { operation: 'delete' }>).id,
+        version: entry?.version ?? (draft as Extract<KnowledgeWrite, { operation: 'delete' }>).expectedVersion,
+        deleted: draft.operation === 'delete', entry: entry ? JSON.parse(JSON.stringify(entry)) : null,
+        currentVersion: entry?.version ?? null };
+    })();
+    this.knowledgeSaves.set(requestId, { identity, result });
+    try { return await result; } catch (error) { this.knowledgeSaves.delete(requestId); throw error; }
+  }
   private conversations: Conversation[] = JSON.parse(JSON.stringify(MOCK_CONVERSATIONS));
   private deviceState: DeviceState = JSON.parse(JSON.stringify(MOCK_DEVICE_STATE));
   private operations: Map<string, Operation> = new Map();
@@ -1021,6 +1051,19 @@ export class HttpTransport implements Transport {
 
   async getBehaviorPolicy(): Promise<BehaviorPolicy> {
     return this.request<BehaviorPolicy>('/behavior/policy');
+  }
+
+  async getKnowledgeSave(requestId: string): Promise<KnowledgeSaveReceipt> {
+    return this.request<KnowledgeSaveReceipt>(`/knowledge-saves/${encodeURIComponent(requestId)}`);
+  }
+
+  async mutateKnowledge(requestId: string, draft: KnowledgeWrite): Promise<KnowledgeSaveReceipt> {
+    const path = draft.operation === 'create' ? '/knowledge' : `/knowledge/${encodeURIComponent(draft.id)}`;
+    const body = draft.operation === 'create' ? { ...draft.patch, requestId }
+      : { ...(draft.operation === 'update' ? draft.patch : {}), expectedVersion: draft.expectedVersion, requestId };
+    return this.request<KnowledgeSaveReceipt>(path, {
+      method: { create: 'POST', update: 'PUT', delete: 'DELETE' }[draft.operation], body: JSON.stringify(body),
+    }, 30000);
   }
 
   async getKnowledgeList(query?: string, scope?: string, kind?: string): Promise<KnowledgeList> {

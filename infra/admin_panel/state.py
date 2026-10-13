@@ -114,6 +114,18 @@ class PanelState:
             raise ValueError('Unsupported save receipt kind')
         return 'profile_save_receipts' if kind == 'profile' else 'save_receipts'
 
+    def knowledge_receipt(self, db, request_id, fingerprint=None, required=True):
+        self.validate_save_id(request_id)
+        present = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='panel_knowledge_receipts'").fetchone()
+        row = db.execute('SELECT identity,body FROM panel_knowledge_receipts WHERE request_id=?', (request_id,)).fetchone() if present else None
+        if row is None:
+            if required:
+                raise ApiFailure(404, 'SAVE_UNKNOWN', '尚未查到资料操作凭据；不能据此断定操作失败')
+            return None
+        if fingerprint is not None and not hmac.compare_digest(row['identity'], fingerprint):
+            raise ApiFailure(409, 'IDEMPOTENCY_CONFLICT', '相同资料操作编号不能用于不同请求')
+        return json.loads(row['body'])
+
     def saved_request(self, request_id, fingerprint=None, required=True, *, kind='provider'):
         self.validate_save_id(request_id)
         table = self.receipt_table(kind)

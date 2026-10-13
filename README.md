@@ -34,7 +34,7 @@ The interface defaults to **light mode**, with an optional **cyberpunk dark mode
 | Conversations | Group and private conversation records linked to tasks |
 | Devices & Nodes | Execution nodes and their reported connectivity |
 | Models & Harness | Provider connections, model discovery, capability checks, and versioned administrator/public profiles |
-| Memory & Docs | Saved information with scope and editing controls |
+| Memory & Docs | Scoped information, versioned editing, and create/update/delete receipt recovery after disconnects |
 | System & Audit | QQ login and QR recovery, component checks, diagnostics, and management audit records |
 
 QQ login, the OneBot message connection, and the desktop bridge are checked separately and carry their observation time. An unknown or offline connection is not shown as healthy merely because a process exists. When the configured QQ login integration requires authentication, administrators can view or refresh its QR code in the panel; an existing offline session is not automatically replaced with a new account.

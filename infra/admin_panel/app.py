@@ -508,14 +508,36 @@ class Panel:
         self.state.put('profile',pid,merged,expected=draft['expectedVersion'],receipt=receipt,route=route)
         return self.finish_profile_publication(request,pid,'profile.save')
 
+    def knowledge_save_response(self, receipt):
+        with self.state.bridge() as db:
+            current=db.execute('SELECT version FROM knowledge_entries WHERE id=?',(receipt['id'],)).fetchone()
+        return web.json_response({**receipt,'currentVersion':current['version'] if current else None})
+
+    async def knowledge_save(self, request):
+        with self.state.bridge() as db:
+            receipt=self.state.knowledge_receipt(db,request.match_info['id'])
+        return self.knowledge_save_response(receipt)
+
     async def knowledge(self, request):
         if request.method=='GET':
             page=self.ledger.knowledge_page(request.query)
             return web.json_response({**self.list_response(page['items']),**page})
         draft=await body(request)
         item_id=request.match_info.get('id')
+        receipt=None
+        if 'requestId' in draft:
+            request_id=draft['requestId']
+            digest=self.state.save_identity(request_id,dict(method=request.method,target=item_id,actor=request['session']['actor'],draft={k:v for k,v in draft.items() if k!='requestId'}))
+            receipt=(request_id,digest)
         with self.state.bridge(writable=True) as db:
             db.execute('BEGIN IMMEDIATE')
+            if receipt:
+                prior=self.state.knowledge_receipt(db,*receipt,required=False)
+                if prior is not None:
+                    return self.knowledge_save_response(prior)
+                # The receipt belongs in the same database/transaction as the
+                # knowledge entry and its version history, not in panel.db.
+                db.execute('CREATE TABLE IF NOT EXISTS panel_knowledge_receipts(request_id TEXT PRIMARY KEY,identity TEXT NOT NULL,body TEXT NOT NULL)')
             old=db.execute('SELECT * FROM knowledge_entries WHERE id=?',(item_id,)).fetchone() if item_id else None
             if item_id and not old:
                 raise ApiFailure(404,'KNOWLEDGE_NOT_FOUND','资料不存在')
@@ -550,9 +572,14 @@ class Panel:
                 else:
                     db.execute('INSERT INTO knowledge_entries VALUES(?,?,?,?,?,?,?,?,?)',(item_id,umo,title,'fact',encoded,'管理面板',request['session']['actor'],v,time.time()))
                 db.execute('INSERT INTO knowledge_versions VALUES(?,?,?,?,?)',(item_id,v,encoded,'管理面板',time.time()))
-                result=None
+                result=self.ledger.knowledge_item(db.execute('SELECT * FROM knowledge_entries WHERE id=?',(item_id,)).fetchone())
+            if receipt:
+                result=dict(requestId=request_id,operation={'POST':'create','PUT':'update','DELETE':'delete'}[request.method],id=item_id,
+                            version=old['version'] if request.method=='DELETE' else v,deleted=request.method=='DELETE',
+                            entry=None if request.method=='DELETE' else result)
+                db.execute('INSERT INTO panel_knowledge_receipts VALUES(?,?,?)',(request_id,digest,json.dumps(result,ensure_ascii=False)))
         self.audit(request,'knowledge.'+request.method.lower(),item_id)
-        return web.json_response(result or self.ledger.knowledge_entry(item_id))
+        return self.knowledge_save_response(result) if receipt else web.json_response(result)
 
     async def task_action(self, request):
         draft=await body(request)
@@ -683,6 +710,7 @@ def create_app(config):
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]
     routes += [('GET','/profile-saves/{id}',panel.profile_save)]
+    routes += [('GET','/knowledge-saves/{id}',panel.knowledge_save)]
     routes += [('POST','/profiles/{id}/publish',panel.publish_profile)]
     routes += [('GET','/model-validations/by-request/{id}',panel.model_validation_request)]
     for method,path,handler in routes:
