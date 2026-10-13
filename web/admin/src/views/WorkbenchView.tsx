@@ -183,10 +183,10 @@ export const WorkbenchView: React.FC = () => {
             onClick={() => handleFilterClick('active')}
             className="text-left bg-console-900 border border-console-800 hover:border-console-600 rounded-lg p-3 sm:p-3.5 cursor-pointer transition-colors"
           >
-            <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider">活跃任务</div>
+            <div className="text-[10px] sm:text-[11px] font-medium text-console-400 uppercase tracking-wider">未结束任务</div>
             <div className="text-xl sm:text-2xl font-semibold font-mono text-sky-400 mt-0.5 sm:mt-1">{data.counts.activeTasks}</div>
             <div className="text-[10px] sm:text-[11px] text-console-500 mt-1 flex items-center gap-1">
-              点击过滤 <ArrowRight className="w-3 h-3" />
+              包含执行、等待补充及受阻
             </div>
           </button>
 
@@ -251,23 +251,26 @@ export const WorkbenchView: React.FC = () => {
             <div className="flex items-center gap-2">
               <Activity className="w-4 h-4 text-sky-400" />
               <h3 className="text-sm font-semibold text-console-100 uppercase tracking-wider">
-                当前活跃任务
+                当前未结束任务
               </h3>
             </div>
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => setActiveTab('tasks')}
-              className="text-xs text-accent"
+              onClick={() => handleFilterClick('active')}
+              className="text-xs text-accent shrink-0"
             >
-              查看所有任务清单 <ArrowRight className="w-3.5 h-3.5 ml-1" />
+              查看全部未结束任务 <ArrowRight className="w-3.5 h-3.5 ml-1" />
             </Button>
           </div>
 
+          {data.counts.activeTasks > data.activeTasks.length && <p className="text-xs text-console-400" data-testid="workbench-task-sample">
+            共 {data.counts.activeTasks} 项未结束任务，当前显示 {data.activeTasks.length} 项
+          </p>}
           <div className="space-y-2">
             {data.activeTasks.length === 0 ? (
               <div className="p-6 text-center text-xs text-console-500 border border-console-800 rounded-lg">
-                当前无未结束的任务
+                {data.counts.activeTasks ? '当前列表未返回任务，请查看全部未结束任务。' : '当前无未结束的任务'}
               </div>
             ) : (
               data.activeTasks.map((task) => (

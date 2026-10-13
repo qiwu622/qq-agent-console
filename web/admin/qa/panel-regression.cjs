@@ -827,7 +827,7 @@ async function startProfileSaveFlow(page, state, flow) {
       const items = group === 'active' ? tasks.slice(0, 3) : group === 'action_required' ? tasks.slice(2) : tasks;
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ items, hasMore: false }) });
     });
-    for (const [label, group, count] of [['活跃任务', 'active', 3], ['待人工介入', 'action_required', 2]]) {
+    for (const [label, group, count] of [['未结束任务', 'active', 3], ['待人工介入', 'action_required', 2]]) {
       await page.goto(base + '/?tab=workbench');
       const read = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/tasks'));
       await page.getByText(label, { exact: true }).click();
@@ -846,6 +846,27 @@ async function startProfileSaveFlow(page, state, flow) {
       await page.getByText('共找到 4 条记录', { exact: true }).waitFor();
       assert.equal(new URL(page.url()).searchParams.get('taskGroup'), null);
     }
+    assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
+  });
+  await run('sixhour-workbench-unfinished-sample-is-explicit', async page => {
+    const state = await liveApi(page);
+    const tasks = ['running', 'waiting', 'blocked'].map((executionStatus, i) => ({ ...state.tasks[0], id: `unfinished-${i}`, executionStatus }));
+    await page.route('**/admin/api/v1/overview', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...F.MOCK_OVERVIEW, counts: { ...F.MOCK_OVERVIEW.counts, activeTasks: 34 }, activeTasks: tasks }) }));
+    await page.goto(base + '/?tab=workbench');
+    await page.getByText('未结束任务', { exact: true }).waitFor();
+    await page.getByText('包含执行、等待补充及受阻', { exact: true }).waitFor();
+    await page.getByText('共 34 项未结束任务，当前显示 3 项', { exact: true }).waitFor();
+    for (const theme of ['day', 'night']) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      if (await page.locator('html').getAttribute('data-theme') !== (theme === 'day' ? 'light' : 'dark')) await page.getByTestId('theme-toggle').click();
+      await page.waitForTimeout(250);
+      await page.getByTestId('workbench-task-sample').scrollIntoViewIfNeeded();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+      await page.screenshot({ path: path.join(output, `workbench-unfinished-mobile-${theme}.png`), fullPage: true });
+    }
+    const read = page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/tasks'));
+    await page.getByRole('button', { name: '查看全部未结束任务', exact: true }).click();
+    assert.equal(new URL((await read).url()).searchParams.get('taskGroup'), 'active');
     assert.equal(state.calls.filter(call => call.method !== 'GET').length, 0);
   });
   await run('fourhour-workbench-failed-delivery-is-explicit', async page => {

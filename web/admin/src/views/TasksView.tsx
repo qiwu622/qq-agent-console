@@ -431,7 +431,7 @@ export const TasksView: React.FC = () => {
       </p>}
 
       {taskFilter.taskGroup && taskFilter.taskGroup !== 'all' && <div className="flex flex-wrap items-center gap-3 text-xs text-console-300" data-testid="task-group-filter">
-        <span>{taskFilter.taskGroup === 'active' ? '活跃任务：包含待执行、运行、等待补充、受阻及待审批等未结束状态' : '待人工介入：包含受阻、失败、待审批，以及最终答复送达异常的任务'}</span>
+        <span>{taskFilter.taskGroup === 'active' ? '未结束任务：包含待执行、运行、等待补充、受阻及待审批等状态' : '待人工介入：包含受阻、失败、待审批，以及最终答复送达异常的任务'}</span>
         <Button size="sm" variant="ghost" aria-label="清除任务分组" onClick={() => setTaskFilter({ ...taskFilter, taskGroup: undefined })}>清除分组</Button>
       </div>}
 
