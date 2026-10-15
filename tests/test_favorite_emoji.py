@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import importlib.util
 import types
 import unittest
@@ -38,6 +39,7 @@ class FavoriteEmojiTests(unittest.IsolatedAsyncioTestCase):
         self.last_md5 = ""
         self.download_bytes = b"\x89PNG\r\n\x1a\n" + b"valid-image"
         self.detected_image = True
+        self.favorites = ['https://gxh.vip.qq.com/test/happy.gif', 'https://p.qpic.cn/test/cat.png']
         self.run = {
             "event": types.SimpleNamespace(bot=object()),
             "client": object(),
@@ -71,6 +73,8 @@ class FavoriteEmojiTests(unittest.IsolatedAsyncioTestCase):
             return {"result": 0}
         if action == "fetch_custom_face_detail":
             return [{"md5": self.last_md5.upper()}] if self.confirm and self.last_md5 else []
+        if action == 'fetch_custom_face':
+            return self.favorites
         raise AssertionError(action)
 
     def _service(self, resolver=None, **kwargs):
@@ -92,6 +96,47 @@ class FavoriteEmojiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.list_tools("qq:group:1")[0]["name"], TOOL_NAME)
         with self.assertRaises(RuntimeError):
             await service.call_tool("inactive", TOOL_NAME, {"path": "/workspace/a.png"})
+
+    async def test_read_preview_and_selection_never_send_or_collect(self):
+        service = self._service()
+        page = json.loads((await service.call_tool('qq:group:1', module.LIST_TOOL, {'limit': 1}))['text'])
+        self.assertEqual(page['total'], 2)
+        self.assertEqual(page['next_offset'], 1)
+        selected = page['items'][0]
+        preview = await service.call_tool('qq:group:1', module.PREVIEW_TOOL, {'emoji_id': selected['emoji_id']})
+        self.assertEqual(preview['image_urls'], [self.favorites[0]])
+        self.assertEqual(await service.emoji_url('qq:group:1', selected['emoji_id']), self.favorites[0])
+        self.assertTrue(all(name == 'fetch_custom_face' for name, _ in self.calls))
+        self.assertEqual(self.download_count, 0)
+
+    async def test_catalog_rejects_local_or_untrusted_urls_and_deduplicates(self):
+        self.favorites += [self.favorites[0], 'file:///etc/passwd', 'http://127.0.0.1/a.png',
+                           'https://qq.com.evil.test/a.png', 'https://user:password@qq.com/a.png', None]
+        entries = await self._service()._favorites('qq:group:1')
+        self.assertEqual(len(entries), 2)
+
+    async def test_removed_or_forged_emoji_and_expired_run_are_rejected(self):
+        service = self._service()
+        chosen = (await service._favorites('qq:group:1'))[0]['emoji_id']
+        self.favorites = []
+        for emoji in (chosen, 'not-a-real-id'):
+            with self.assertRaises(ValueError):
+                await service.emoji_url('qq:group:1', emoji)
+        with self.assertRaises(RuntimeError):
+            await service.call_tool('inactive', module.LIST_TOOL, {})
+
+    async def test_empty_unconfirmed_and_invalid_pages(self):
+        service = self._service()
+        self.favorites = []
+        result = json.loads((await service.call_tool('qq:group:1', module.LIST_TOOL, {}))['text'])
+        self.assertEqual(result['items'], [])
+        self.assertIsNone(result['next_offset'])
+        self.favorites = {'error': 'disconnected'}
+        with self.assertRaises(RuntimeError):
+            await service.call_tool('qq:group:1', module.LIST_TOOL, {})
+        for args in ({'limit': 1000}, {'offset': -1}, {'limit': True}):
+            with self.assertRaises(ValueError):
+                await service.call_tool('qq:group:1', module.LIST_TOOL, args)
 
     async def test_rejects_paths_outside_active_workspace(self):
         service = self._service()

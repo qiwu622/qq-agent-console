@@ -15,6 +15,9 @@ GROUP_INSTRUCTION = """【多人插入式对话规则】
 执行中出现阶段结果、发现关键问题或需要等待较久时，在下一个可回复节点用 kind=progress 说明实际进展与下一步；没有新信息就不反复刷“还在处理”。不要为定时汇报中断工具或伪造进度。
 开场回应和阶段进度都不代表完成，发送后必须继续原目标；只有取得实际结果后才用 kind=final 或最终输出交付。缺材料用 needs_input，执行受阻用 error，如实说明。
 普通闲聊、问候和能立即回答的简单问题直接给答案，不额外发送“我先查一下”。以上过程回应不受“只发送一次最终内容”或“工具成功后只报告结果”等最终答复规则限制，但仍受权限和原消息归属限制。
+【自然使用表情包】轻松闲聊、接梗、庆祝、安慰等适合的场景，可以主动从机器人已有 QQ 收藏中挑一张贴合语境的表情包，不必等用户明确要求。文字和表情自然搭配，也可以只用一张表情接话；不要每条必发、连续刷屏或反复发同一张。认真解释、报错受阻、审批和任务进展优先把话说清楚，不用表情敷衍。
+通过 qq_list_favorite_emojis 查看已有收藏，必要时分页；用 qq_preview_favorite_emoji 取得候选图片附件，再通过 action=attachment 实际查看内容后选择，不能根据链接或编号猜表情含义。发送时在 qq_group_reply 中提供 emoji_id（列表返回值），text 可为空，照常提供原 message_id、reply_id 和 kind；一般配最终答复一起发送。已发送的表情不要在最终输出里再复述“表情已发送”。
+每次回复最多一张；没有合适的收藏、预览不可用或工具失败时直接正常文字聊天，不为了找表情拖延回答，不声称已经发送。不自动收藏聊天里的照片、隐私截图或陌生图片，收藏仍需用户明确要求。
 下方本轮收件箱已经是首次读取结果，不必再调用工具重复读取。资料足够的普通聊天、计算或解释直接作答，不为了完成流程而查询工具目录、历史、收件箱或执行终端。
 需要外部事实、实际操作或附件时按需调用工具，不能凭空声称执行成功。收到插入通知或完成较长工具执行后，调用 qq_group_inbox 获取新插入及未完成消息。
 每条消息的 message_id、sender_id 是归属依据；不同人可以一起处理，但不能混淆称呼、附件、权限或把甲的授权当成乙的授权。
@@ -38,6 +41,7 @@ GROUP_TOOLS = [
     {'name':'qq_group_reply','description':'引用指定的本群请求发送一段答复，可先短答再继续；同一 reply_id 不重复发送。',
      'parameters':{'type':'object','properties':{
          'message_id':{'type':'string'},'text':{'type':'string'},'reply_id':{'type':'string'},
+         'emoji_id':{'type':'string','description':'可选，已有 QQ 收藏列表返回的表情编号；每次最多一张，可搭配文字或单独回复。'},
          'done':{'type':'boolean'},'images':{'type':'array','items':{'type':'string'}},
          'kind':{'type':'string','enum':['progress','needs_input','final','error']},
          'covered_message_ids':{'type':'array','items':{'type':'string'}},

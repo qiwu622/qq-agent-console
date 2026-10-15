@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import posixpath
 import shutil
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 
 TOOL_NAME = "qq_save_favorite_emoji"
+LIST_TOOL = "qq_list_favorite_emojis"
+PREVIEW_TOOL = "qq_preview_favorite_emoji"
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 
@@ -61,10 +65,27 @@ class QQFavoriteEmojiService:
                     "required": ["path"],
                     "additionalProperties": False,
                 },
-            }
+            },
+            {"name": LIST_TOOL, "description": "分页读取机器人 QQ 已有收藏表情，返回可用于预览和回复的 emoji_id；不收藏新图片。",
+             "parameters": {"type": "object", "properties": {
+                 "offset": {"type": "integer", "minimum": 0, "maximum": 999},
+                 "limit": {"type": "integer", "minimum": 1, "maximum": 12}}, "additionalProperties": False}},
+            {"name": PREVIEW_TOOL, "description": "预览一张已有收藏表情；返回图片附件，读取视觉内容后再判断是否适合当前对话。",
+             "parameters": {"type": "object", "properties": {"emoji_id": {"type": "string"}},
+                            "required": ["emoji_id"], "additionalProperties": False}},
         ]
 
     async def call_tool(self, umo: str, name: str, arguments: dict[str, Any]) -> dict:
+        if name == LIST_TOOL:
+            offset, limit = arguments.get('offset', 0), arguments.get('limit', 6)
+            if type(offset) is not int or type(limit) is not int or not 0 <= offset <= 999 or not 1 <= limit <= 12:
+                raise ValueError('表情列表分页参数无效')
+            entries = await self._favorites(umo)
+            return {'text': json.dumps({'total': len(entries), 'items': entries[offset:offset+limit],
+                    'next_offset': offset+limit if offset+limit < len(entries) else None}, ensure_ascii=False), 'image_urls': []}
+        if name == PREVIEW_TOOL:
+            url = await self.emoji_url(umo, str(arguments.get('emoji_id') or ''))
+            return {'text': '这是所选收藏表情的预览，请读取图片附件后判断语境；预览不会向 QQ 发送图片。', 'image_urls': [url]}
         if name != TOOL_NAME:
             raise KeyError(f"favorite emoji tool is unavailable: {name}")
         run = self.run_resolver(umo)
@@ -141,6 +162,37 @@ class QQFavoriteEmojiService:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+
+    async def _favorites(self, umo: str) -> list[dict]:
+        run = self.run_resolver(umo)
+        if run is None or getattr(run.get('event'), 'bot', None) is None:
+            raise RuntimeError('the QQ turn is no longer active')
+        caller = self.onebot_caller or self._load_onebot_caller()
+        payload = await caller(run['event'].bot, 'fetch_custom_face', count=1000)
+        if isinstance(payload, dict):
+            payload = payload.get('data')
+        if not isinstance(payload, list):
+            raise RuntimeError('QQ 收藏表情列表未能确认')
+        entries, seen = [], set()
+        for url in payload[:1000]:
+            if not isinstance(url, str) or url in seen:
+                continue
+            parsed = urlsplit(url)
+            host = (parsed.hostname or '').lower()
+            if (parsed.scheme not in ('http', 'https') or parsed.username or parsed.password
+                    or not any(host == suffix or host.endswith('.'+suffix) for suffix in ('qq.com', 'qpic.cn', 'gtimg.com'))):
+                continue
+            seen.add(url)
+            entries.append({'emoji_id': hashlib.sha256(url.encode()).hexdigest()[:24], 'url': url})
+        return entries
+
+    async def emoji_url(self, umo: str, emoji_id: str) -> str:
+        if len(emoji_id) != 24 or any(c not in '0123456789abcdef' for c in emoji_id):
+            raise ValueError('请使用收藏列表返回的 emoji_id')
+        for entry in await self._favorites(umo):
+            if entry['emoji_id'] == emoji_id:
+                return entry['url']
+        raise ValueError('该表情已不在当前 QQ 收藏中，请重新选择')
 
     @staticmethod
     def _validate_path(path: str, workspace: str) -> str:

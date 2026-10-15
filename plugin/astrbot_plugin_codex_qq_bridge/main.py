@@ -648,7 +648,10 @@ class CodexQQBridgePlugin(Star):
             values = args.get(field, [])
             if not isinstance(values,list) or len(values)>4 or any(not isinstance(x,str) for x in values):
                 raise ValueError('images/files 必须是最多四个工作区路径')
-        if not text.strip() and not args.get('images') and not args.get('files'):
+        emoji_id = args.get('emoji_id', '')
+        if not isinstance(emoji_id, str):
+            raise ValueError('emoji_id 必须是已有收藏表情编号')
+        if not text.strip() and not args.get('images') and not args.get('files') and not emoji_id:
             raise ValueError('不能发送空答复')
         identity = json.dumps(args, sort_keys=True, ensure_ascii=False)
         key = (item['message_id'], reply_id)
@@ -670,13 +673,17 @@ class CodexQQBridgePlugin(Star):
             if len(result.images) != len(args.get('images', [])) or len(result.files) != len(args.get('files', [])):
                 raise ValueError('附件路径必须在当前工作区内且不能重复')
             result.session_id, result.workspace, result.mode = run.get('session_id',''), workspace, run.get('mode','normal')
+            emoji_url = await self.favorite_emoji_service.emoji_url(umo, emoji_id) if emoji_id else None
             if not state.reserve_reply(umo,item['task_id'],item['message_id'],reply_id,identity,kind):
                 return {'text':'该回复已有送达记录；未重复发送。','image_urls':[]}
             inbox.replies[key] = {'body':identity, 'state':'sending'}
             def record_receipt(receipt):
                 state.receipt(item['task_id'],'qq_transport',item['message_id']+':'+reply_id+':'+str(len(delivery.receipts)),json.dumps(receipt))
             delivery=ReceiptEvent(item['event'],record_receipt)
-            await self._send_result(delivery, result)
+            if text.strip() or args.get('images') or args.get('files'):
+                await self._send_result(delivery, result)
+            if emoji_url:
+                await delivery.send(self._reply_chain(item['event'], MessageChain([Comp.Image.fromURL(emoji_url)])))
             state.sent_reply(umo,item['task_id'],item['message_id'],reply_id,json.dumps(delivery.receipts))
             state.receipt(item['task_id'],'qq_sent',item['message_id']+':'+reply_id,kind)
             if kind=='final':state.update(item['task_id'],result=text,progress='结果已送达，等待执行轮次终止确认')
