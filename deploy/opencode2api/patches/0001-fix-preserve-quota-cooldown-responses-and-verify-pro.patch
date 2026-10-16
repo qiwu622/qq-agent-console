@@ -1,0 +1,318 @@
+From 349e6898bd061f5f8bbd339ac716c987f8a08e17 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 16 Oct 2026 21:08:25 +0800
+Subject: [PATCH] fix: preserve quota cooldown responses and verify proxy
+ failover
+
+---
+ internal/gateway/cooldown_test.go | 134 ++++++++++++++++++++++++++++++
+ internal/gateway/gateway.go       |  22 +++++
+ internal/gateway/pool.go          |  49 ++++++++---
+ internal/gateway/upstream.go      |   3 +
+ 4 files changed, 198 insertions(+), 10 deletions(-)
+ create mode 100644 internal/gateway/cooldown_test.go
+
+diff --git a/internal/gateway/cooldown_test.go b/internal/gateway/cooldown_test.go
+new file mode 100644
+index 0000000..1076b19
+--- /dev/null
++++ b/internal/gateway/cooldown_test.go
+@@ -0,0 +1,134 @@
++package gateway
++
++import (
++	"io"
++	"log/slog"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"opencode2api/internal/config"
++)
++
++type cooldownTransport func(*http.Request) (*http.Response, error)
++
++func (f cooldownTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func cooldownGateway(t *testing.T, proxies int) *Gateway {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "config.json")
++	if err := os.WriteFile(path, []byte(`{"listen":"127.0.0.1:8080","server_keys":["test-key"],"anonymous":true,"proxies":["direct"],"models":{"protocols":{"deepseek-v4.1-flash-free":"chat"}},"retry":{"max_attempts":1,"timeout_seconds":10}}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := config.Load(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	g, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	g.catalog.Replace([]string{"deepseek-v4.1-flash-free"}, nil)
++	for len(g.transports.items) < proxies {
++		p := &proxyTransport{index: len(g.transports.items), client: &http.Client{}}
++		p.healthy.Store(true)
++		g.transports.items = append(g.transports.items, p)
++	}
++	g.anonymous = newAnonymousPool(true, g.transports, time.Second)
++	return g
++}
++
++func cooldownCall(g *Gateway, path, body string) *httptest.ResponseRecorder {
++	r := httptest.NewRequest("POST", path, strings.NewReader(body))
++	r.Header.Set("Authorization", "Bearer test-key")
++	r.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	g.Handler().ServeHTTP(w, r)
++	return w
++}
++
++func TestAnonymousQuotaCooldownPreserves429AndRetryAfter(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{"/v1/chat/completions", `{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hello"}]}`},
++		{"/v1/responses", `{"model":"deepseek-v4.1-flash-free","input":"hello"}`},
++		{"/v1/messages", `{"model":"deepseek-v4.1-flash-free","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			g := cooldownGateway(t, 1)
++			var attempts atomic.Int32
++			g.transports.items[0].client.Transport = cooldownTransport(func(r *http.Request) (*http.Response, error) {
++				if r.URL.Host == "cloudflare.com" {
++					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
++				}
++				attempts.Add(1)
++				return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{"600"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`))}, nil
++			})
++			first := cooldownCall(g, tc.path, tc.body)
++			if first.Code != 429 {
++				t.Fatalf("first status=%d body=%s", first.Code, first.Body.String())
++			}
++			second := cooldownCall(g, tc.path, tc.body)
++			retry, _ := strconv.Atoi(second.Header().Get("Retry-After"))
++			if second.Code != 429 || retry < 590 || attempts.Load() != 1 {
++				t.Fatalf("cached status=%d retry=%d attempts=%d body=%s", second.Code, retry, attempts.Load(), second.Body.String())
++			}
++		})
++	}
++}
++
++func TestAnonymous429UsesNextExitBeforeReturning(t *testing.T) {
++	g := cooldownGateway(t, 2)
++	var first, second, total atomic.Int32
++	for i, p := range g.transports.items {
++		index := i
++		p.client.Transport = cooldownTransport(func(r *http.Request) (*http.Response, error) {
++			if r.URL.Host == "cloudflare.com" {
++				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
++			}
++			status, body := 429, `{"error":{"message":"limited"}}`
++			if index == 0 {
++				first.Add(1)
++			} else {
++				second.Add(1)
++			}
++			if total.Add(1) > 1 {
++				status = 200
++				body = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
++			}
++			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"text/event-stream"}, "Retry-After": []string{"600"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++		})
++	}
++	r := cooldownCall(g, "/v1/chat/completions", `{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hello"}]}`)
++	if r.Code != 200 || !strings.Contains(r.Body.String(), "OK") || first.Load() != 1 || second.Load() != 1 || total.Load() != 2 {
++		t.Fatalf("status=%d attempts=%d/%d body=%s", r.Code, first.Load(), second.Load(), r.Body.String())
++	}
++}
++
++func TestAnonymousTransientCooldownAndExpiry(t *testing.T) {
++	g := cooldownGateway(t, 1)
++	var attempts atomic.Int32
++	g.transports.items[0].client.Transport = cooldownTransport(func(r *http.Request) (*http.Response, error) {
++		if r.URL.Host == "cloudflare.com" {
++			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
++		}
++		attempts.Add(1)
++		return &http.Response{StatusCode: 503, Header: http.Header{"Retry-After": []string{"600"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"busy"}}`))}, nil
++	})
++	const body = `{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hello"}]}`
++	first := cooldownCall(g, "/v1/chat/completions", body)
++	second := cooldownCall(g, "/v1/chat/completions", body)
++	if first.Code != 503 || second.Code != 503 || second.Header().Get("Retry-After") == "" || attempts.Load() != 1 {
++		t.Fatalf("first=%d cached=%d retry=%q attempts=%d", first.Code, second.Code, second.Header().Get("Retry-After"), attempts.Load())
++	}
++	g.anonymous.nodes[0].cooldownUntil.Store(time.Now().Add(-time.Second).UnixNano())
++	third := cooldownCall(g, "/v1/chat/completions", body)
++	if third.Code != 503 || attempts.Load() != 2 {
++		t.Fatalf("expired status=%d attempts=%d", third.Code, attempts.Load())
++	}
++}
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+index d77bd51..774db25 100644
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -11,6 +11,7 @@ import (
+ 	"io"
+ 	"log/slog"
+ 	"net/http"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+@@ -242,6 +243,9 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
+ 				return
+ 			}
+ 			g.logger.Warn("all upstream attempts failed", "component", "upstream", "event", "request_failed", "request_id", ids.Request, "tier", finalTier, "key_id", keyID, "channel", channel, "anonymous", anonymous, "error", err)
++			if writeCooldownError(w, external, err, ids.Request) {
++				return
++			}
+ 			// An exhausted request budget is a timeout, not a bad gateway: the
+ 			// distinction matters to clients that retry on 502.
+ 			if errors.Is(err, context.DeadlineExceeded) {
+@@ -411,6 +415,9 @@ func (g *Gateway) forwardSystemOne(w http.ResponseWriter, r *http.Request, body
+ 			return
+ 		}
+ 		g.logger.Warn("all upstream attempts failed", "component", "upstream", "event", "request_failed", "request_id", ids.Request, "tier", finalTier, "key_id", keyID, "channel", channel, "anonymous", anonymous, "error", err)
++		if writeCooldownError(w, wire.SystemOne, err, ids.Request) {
++			return
++		}
+ 		if errors.Is(err, context.DeadlineExceeded) {
+ 			wire.WriteError(w, wire.SystemOne, http.StatusGatewayTimeout, "upstream request timed out", "upstream_timeout", ids.Request)
+ 			return
+@@ -499,6 +506,21 @@ func (g *Gateway) prepareRouteBodies(from wire.Protocol, route models.Route, inp
+ 	return bodies, nil
+ }
+ 
++func writeCooldownError(w http.ResponseWriter, protocol wire.Protocol, err error, requestID string) bool {
++	var waiting *cooldownError
++	if !errors.As(err, &waiting) {
++		return false
++	}
++	seconds := max(1, int(time.Until(waiting.until).Seconds()+0.999))
++	w.Header().Set("Retry-After", strconv.Itoa(seconds))
++	message, kind := "upstream exits temporarily unavailable; retry after cooldown", "upstream_unavailable"
++	if waiting.status == http.StatusTooManyRequests {
++		message, kind = "all available upstream exits are rate limited; retry after cooldown", "rate_limit_error"
++	}
++	wire.WriteError(w, protocol, waiting.status, message, kind, requestID)
++	return true
++}
++
+ func copyErrorResponse(w http.ResponseWriter, protocol wire.Protocol, resp *http.Response, requestID string) {
+ 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+ 	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+diff --git a/internal/gateway/pool.go b/internal/gateway/pool.go
+index fdcb092..61a8c91 100644
+--- a/internal/gateway/pool.go
++++ b/internal/gateway/pool.go
+@@ -46,6 +46,7 @@ type anonymousNode struct {
+ 	proxy         *proxyTransport
+ 	failures      atomic.Uint32
+ 	cooldownUntil atomic.Int64
++	lastStatus    atomic.Int32
+ }
+ 
+ type anonymousCursor struct {
+@@ -110,6 +111,7 @@ func (p *anonymousPool) MarkSuccess(node *anonymousNode) {
+ 	}
+ 	node.failures.Store(0)
+ 	node.cooldownUntil.Store(0)
++	node.lastStatus.Store(0)
+ }
+ 
+ // RestoreProxy clears cooldowns for anonymous nodes bound to a recovered
+@@ -130,20 +132,12 @@ func (p *anonymousPool) RestoreProxy(proxy *proxyTransport) int {
+ 		}
+ 		node.failures.Store(0)
+ 		node.cooldownUntil.Store(0)
++		node.lastStatus.Store(0)
+ 		cleared++
+ 	}
+ 	return cleared
+ }
+ 
+-// maxAnonymousRetryAfterMultiplier bounds an upstream Retry-After on the
+-// anonymous lane to the same 8x ceiling as its exponential backoff. The lane
+-// is rate limited per exit IP and, unlike key lanes, has no earliest-expiry
+-// fallback: a quota response asking for hours would keep the exit skipped long
+-// after a network change gave it a fresh allowance. Key lanes keep honoring
+-// Retry-After in full, since their cursor already falls back to the node that
+-// recovers first.
+-const maxAnonymousRetryAfterMultiplier = 8
+-
+ func (p *anonymousPool) MarkFailure(node *anonymousNode, resp *http.Response, err error) {
+ 	if node == nil {
+ 		return
+@@ -153,14 +147,49 @@ func (p *anonymousPool) MarkFailure(node *anonymousNode, resp *http.Response, er
+ 	}
+ 	failures := node.failures.Add(1)
+ 	delay := p.cooldown * time.Duration(1<<min(failures-1, 3))
++	node.lastStatus.Store(0)
+ 	if resp != nil {
++		node.lastStatus.Store(int32(resp.StatusCode))
+ 		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > delay {
+-			delay = min(retryAfter, p.cooldown*maxAnonymousRetryAfterMultiplier)
++			delay = retryAfter
+ 		}
+ 	}
+ 	node.cooldownUntil.Store(time.Now().Add(delay).UnixNano())
+ }
+ 
++// cooldownError reports when a connected exit can next accept a request.
++// Quota cooldown is not a broken gateway; retain its status and wait time.
++type cooldownError struct {
++	status int
++	until  time.Time
++}
++
++func (e *cooldownError) Error() string { return "upstream exits are cooling down" }
++
++func (p *anonymousPool) waiting(now time.Time) error {
++	var earliest *anonymousNode
++	for _, node := range p.nodes {
++		if !node.proxy.healthy.Load() {
++			continue
++		}
++		until := node.cooldownUntil.Load()
++		if until <= now.UnixNano() {
++			return nil
++		}
++		if earliest == nil || until < earliest.cooldownUntil.Load() {
++			earliest = node
++		}
++	}
++	if earliest == nil {
++		return nil
++	}
++	status := http.StatusServiceUnavailable
++	if earliest.lastStatus.Load() == http.StatusTooManyRequests {
++		status = http.StatusTooManyRequests
++	}
++	return &cooldownError{status: status, until: time.Unix(0, earliest.cooldownUntil.Load())}
++}
++
+ func (p *transportPool) hasHealthy() bool {
+ 	for _, proxy := range p.items {
+ 		if proxy.healthy.Load() {
+diff --git a/internal/gateway/upstream.go b/internal/gateway/upstream.go
+index 86116af..ab60443 100644
+--- a/internal/gateway/upstream.go
++++ b/internal/gateway/upstream.go
+@@ -334,6 +334,9 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
+ 		return lastResponse, nil, attempts
+ 	}
+ 	if lastErr == nil {
++		if waiting := g.anonymous.waiting(time.Now()); waiting != nil {
++			return nil, waiting, attempts
++		}
+ 		lastErr = errors.New("no healthy anonymous proxies available")
+ 	}
+ 	return nil, lastErr, attempts
+-- 
+2.50.1.windows.1
+
