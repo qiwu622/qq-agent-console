@@ -1,0 +1,12 @@
+--- a/app/express_race.py
++++ b/app/express_race.py
+@@ -252,7 +252,8 @@
+     factories = [lambda proxy=proxy: genai.Client(vertexai=True, api_key=key_record['key'],
+                  http_options=get_http_options(proxy_url=proxy, single_attempt=True)) for proxy in proxies]
+     class Client:
+-        prefer_true_streaming = True
++        # Honor the console buffered-output setting for complete-response races.
++        prefer_true_streaming = False
+         def __init__(self): self.aio = SimpleNamespace(models=RaceModels(factories, metadata_client=base_client))
+         def __getattr__(self, name): return getattr(base_client, name)
+     return Client()
