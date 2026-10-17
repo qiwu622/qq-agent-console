@@ -1,0 +1,127 @@
+From e80a4d32658438003bc21de39ffc159caa22f4e8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Sat, 17 Oct 2026 19:37:46 +0800
+Subject: [PATCH 2/2] fix: reserve rotating exits for each actual failover
+ attempt
+
+---
+ internal/gateway/pool.go             | 31 +++++++++++++++++---
+ internal/gateway/round_robin_test.go | 42 ++++++++++++++++++++++++++++
+ 2 files changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/internal/gateway/pool.go b/internal/gateway/pool.go
+index 61a8c91..35bce04 100644
+--- a/internal/gateway/pool.go
++++ b/internal/gateway/pool.go
+@@ -39,6 +39,7 @@ type transportPool struct {
+ type anonymousPool struct {
+ 	nodes    []*anonymousNode
+ 	next     atomic.Uint64
++	selectMu sync.Mutex
+ 	cooldown time.Duration
+ }
+ 
+@@ -50,9 +51,10 @@ type anonymousNode struct {
+ }
+ 
+ type anonymousCursor struct {
+-	pool   *anonymousPool
+-	start  int
+-	offset int
++	pool    *anonymousPool
++	start   int
++	offset  int
++	visited []bool
+ }
+ 
+ func newAnonymousPool(enabled bool, transports *transportPool, cooldown time.Duration) *anonymousPool {
+@@ -80,7 +82,7 @@ func (p *anonymousPool) CursorFor(affinity string) anonymousCursor {
+ 	}
+ 	start := 0
+ 	if affinity == "" {
+-		start = int((p.next.Add(1) - 1) % uint64(len(p.nodes)))
++		return anonymousCursor{pool: p, visited: make([]bool, len(p.nodes))}
+ 	} else {
+ 		hash := fnv.New64a()
+ 		_, _ = hash.Write([]byte(affinity))
+@@ -94,6 +96,27 @@ func (c *anonymousCursor) Next() *anonymousNode {
+ 	if c.pool == nil || len(c.pool.nodes) == 0 {
+ 		return nil
+ 	}
++	if c.visited != nil {
++		// Reserve each actual attempt, including failover, so the next request
++		// starts after the exit last selected. Never hold this lock during I/O.
++		c.pool.selectMu.Lock()
++		defer c.pool.selectMu.Unlock()
++		now := time.Now().UnixNano()
++		start := int(c.pool.next.Load() % uint64(len(c.pool.nodes)))
++		for offset := 0; offset < len(c.pool.nodes); offset++ {
++			index := (start + offset) % len(c.pool.nodes)
++			if c.visited[index] {
++				continue
++			}
++			c.visited[index] = true
++			node := c.pool.nodes[index]
++			if node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now {
++				c.pool.next.Store(uint64(index + 1))
++				return node
++			}
++		}
++		return nil
++	}
+ 	now := time.Now().UnixNano()
+ 	for c.offset < len(c.pool.nodes) {
+ 		node := c.pool.nodes[(c.start+c.offset)%len(c.pool.nodes)]
+diff --git a/internal/gateway/round_robin_test.go b/internal/gateway/round_robin_test.go
+index be0fa6d..0be8efb 100644
+--- a/internal/gateway/round_robin_test.go
++++ b/internal/gateway/round_robin_test.go
+@@ -75,3 +75,45 @@ func TestAnonymousFailoverRespectsAttemptBudget(t *testing.T) {
+ 		t.Fatalf("status=%d attempts=%d", r.Code, attempts.Load())
+ 	}
+ }
++
++func TestAnonymousRotationAdvancesPastActualFailover(t *testing.T) {
++	g := cooldownGateway(t, 3)
++	first := g.anonymous.CursorFor("")
++	blocked := first.Next()
++	if blocked != g.anonymous.nodes[0] {
++		t.Fatal("first exit was not reserved")
++	}
++	g.anonymous.MarkFailure(blocked, &http.Response{StatusCode: 403, Header: make(http.Header)}, nil)
++	if first.Next() != g.anonymous.nodes[1] {
++		t.Fatal("did not fail over to exit one")
++	}
++	next := g.anonymous.CursorFor("")
++	if next.Next() != g.anonymous.nodes[2] {
++		t.Fatal("next request repeated the previous request's successful exit")
++	}
++}
++
++func TestAnonymousConcurrentRotationReservesBalancedExits(t *testing.T) {
++	g := cooldownGateway(t, 3)
++	var counts [3]atomic.Int32
++	var group sync.WaitGroup
++	for i := 0; i < 30; i++ {
++		group.Add(1)
++		go func() {
++			defer group.Done()
++			cursor := g.anonymous.CursorFor("")
++			node := cursor.Next()
++			if node == nil {
++				t.Error("no eligible exit")
++				return
++			}
++			counts[node.proxy.index].Add(1)
++		}()
++	}
++	group.Wait()
++	for index := range counts {
++		if counts[index].Load() != 10 {
++			t.Fatalf("exit %d selected %d times", index, counts[index].Load())
++		}
++	}
++}
+-- 
+2.50.1.windows.1
+

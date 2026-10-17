@@ -1,0 +1,142 @@
+From b0fabbcee82533bda2feb1ded0972325ac0b67b7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Sat, 17 Oct 2026 19:34:05 +0800
+Subject: [PATCH 1/2] fix: rotate anonymous exits per request and bound
+ failover attempts
+
+---
+ README.md                            |  2 +-
+ internal/gateway/cooldown_test.go    |  1 +
+ internal/gateway/round_robin_test.go | 77 ++++++++++++++++++++++++++++
+ internal/gateway/upstream.go         |  6 ++-
+ 4 files changed, 83 insertions(+), 3 deletions(-)
+ create mode 100644 internal/gateway/round_robin_test.go
+
+diff --git a/README.md b/README.md
+index e09316a..23c7c27 100644
+--- a/README.md
++++ b/README.md
+@@ -241,7 +241,7 @@ Administration endpoints (login required; writes also require CSRF): `GET /api/m
+ 
+ Keys are initially spread across proxies. Real traffic can trigger proxy checks, key rebinding, and cooldowns. Unhealthy proxies are rechecked every 15 minutes against Cloudflare trace.
+ 
+-A stable session hash selects the preferred key or anonymous proxy. Send an explicit `x-session-id` to separate independent conversations. The gateway also accepts `x-opencode-session`, `x-session-affinity`, `conversation-id`, `conversation_id`, and `metadata.session_id`.
++A stable session hash selects the preferred authenticated key. Anonymous requests rotate their starting proxy on each request while retaining the original session headers. Healthy exits outside cooldown are tried at most once, up to `retry.max_attempts`. Send an explicit `x-session-id` to separate independent conversations. The gateway also accepts `x-opencode-session`, `x-session-affinity`, `conversation-id`, `conversation_id`, and `metadata.session_id`.
+ 
+ Without an explicit ID, the first user message is used as a seed. Conversations beginning with the same content can therefore share affinity. Changing pool membership can change the selected node.
+ 
+diff --git a/internal/gateway/cooldown_test.go b/internal/gateway/cooldown_test.go
+index 1076b19..ac59027 100644
+--- a/internal/gateway/cooldown_test.go
++++ b/internal/gateway/cooldown_test.go
+@@ -84,6 +84,7 @@ func TestAnonymousQuotaCooldownPreserves429AndRetryAfter(t *testing.T) {
+ 
+ func TestAnonymous429UsesNextExitBeforeReturning(t *testing.T) {
+ 	g := cooldownGateway(t, 2)
++	g.cfg.Retry.MaxAttempts = 2
+ 	var first, second, total atomic.Int32
+ 	for i, p := range g.transports.items {
+ 		index := i
+diff --git a/internal/gateway/round_robin_test.go b/internal/gateway/round_robin_test.go
+new file mode 100644
+index 0000000..be0fa6d
+--- /dev/null
++++ b/internal/gateway/round_robin_test.go
+@@ -0,0 +1,77 @@
++package gateway
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"reflect"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestAnonymousRequestsRotateWithSameConversation(t *testing.T) {
++	g := cooldownGateway(t, 3)
++	var lock sync.Mutex
++	var used []int
++	for index, proxy := range g.transports.items {
++		i := index
++		proxy.client.Transport = cooldownTransport(func(r *http.Request) (*http.Response, error) {
++			if r.URL.Host == "cloudflare.com" {
++				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
++			}
++			lock.Lock()
++			used = append(used, i)
++			lock.Unlock()
++			body := "data: {\"choices\":[{\"delta\":{\"content\":\"391\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++		})
++	}
++	call := func() {
++		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hello"}]}`))
++		r.Header.Set("Authorization", "Bearer test-key")
++		r.Header.Set("Content-Type", "application/json")
++		r.Header.Set("x-session-id", "same-conversation")
++		w := httptest.NewRecorder()
++		g.Handler().ServeHTTP(w, r)
++		if w.Code != 200 || !strings.Contains(w.Body.String(), "391") {
++			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
++		}
++	}
++	for i := 0; i < 6; i++ {
++		call()
++	}
++	if !reflect.DeepEqual(used, []int{0, 1, 2, 0, 1, 2}) {
++		t.Fatalf("same conversation must rotate exits, got %v", used)
++	}
++	g.anonymous.nodes[1].cooldownUntil.Store(time.Now().Add(time.Hour).UnixNano())
++	g.transports.items[2].healthy.Store(false)
++	used = nil
++	for i := 0; i < 3; i++ {
++		call()
++	}
++	if !reflect.DeepEqual(used, []int{0, 0, 0}) {
++		t.Fatalf("cooling or unhealthy exits were used: %v", used)
++	}
++}
++
++func TestAnonymousFailoverRespectsAttemptBudget(t *testing.T) {
++	g := cooldownGateway(t, 5)
++	g.cfg.Retry.MaxAttempts = 2
++	var attempts atomic.Int32
++	for _, proxy := range g.transports.items {
++		proxy.client.Transport = cooldownTransport(func(r *http.Request) (*http.Response, error) {
++			if r.URL.Host == "cloudflare.com" {
++				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
++			}
++			attempts.Add(1)
++			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`))}, nil
++		})
++	}
++	r := cooldownCall(g, "/v1/chat/completions", `{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"hello"}]}`)
++	if r.Code != 403 || attempts.Load() != 2 {
++		t.Fatalf("status=%d attempts=%d", r.Code, attempts.Load())
++	}
++}
+diff --git a/internal/gateway/upstream.go b/internal/gateway/upstream.go
+index ab60443..f8a9452 100644
+--- a/internal/gateway/upstream.go
++++ b/internal/gateway/upstream.go
+@@ -262,8 +262,10 @@ func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodie
+ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (*http.Response, error, int) {
+ 	var lastResponse *http.Response
+ 	var lastErr error
+-	cursor := g.anonymous.CursorFor(ids.Session)
+-	limit := g.anonymous.Len()
++	// Rotate network exits per request while preserving the logical session ID.
++	// Session affinity must not pin anonymous conversations to a blocked exit.
++	cursor := g.anonymous.CursorFor("")
++	limit := min(g.anonymous.Len(), g.cfg.Retry.MaxAttempts)
+ 	attempts := 0
+ 	body := bodies[config.TierZen]
+ 	if len(body) == 0 {
+-- 
+2.50.1.windows.1
+
