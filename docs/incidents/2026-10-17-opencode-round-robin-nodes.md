@@ -4,6 +4,8 @@
 
 2026-10-17 用户要求按不同节点轮询，并检查失效节点。本批实现匿名请求按实际尝试轮换出口，保持同一会话的逻辑身份不变；失败后下一个请求从上一次实际选中的出口之后继续。
 
+**最新状态（北京时间 20:00）：根据用户“轮询可以成功的 IP”的要求，生产活跃池已收窄为 `node-023`、`node-086`、`node-096`，其余 95 个已保存出口只作备用。切换后一次公网验收完整成功，详情见下方实际 IP 验证记录。**
+
 轮询已部署，但未宣称恢复稳定模型生成：隔离验收早期三次调用中两次完整返回 `391/stop`，后续最终候选两次及上线后一次模型验收仍返回 403，原始错误是 `OpenCode's free tier can only be used from within OpenCode`。不同出口确实被使用，当前证据不能将所有拒绝归因为 IP 封禁。
 
 ## 节点检查
@@ -35,8 +37,26 @@
 - Linux 标识：`roundrobin-e80a4d3`，二进制 SHA-256：`a9f84734c5f74692558a95ec6212fe8d139374d58ef6649879ac276c8a5332eb`。
 - 发布和完整源码：`/opt/opencode2api-isolated/releases/roundrobin-e80a4d3/`。上线后的公网模型验收返回 403/1.58 秒，未标记完成。
 
+## 实际 IP 验证与成功出口筛选
+
+随后通过 OpenCode 自己的 `/cdn-cgi/trace` 读取出口 IP，并利用 Go HTTP 连接追踪确认每次模型 POST 与对应测 IP 请求复用同一条连接。最终有效诊断使用六个不同目标侧公网 IP，每个只生成一次：
+
+- `node-023`、`node-086`、`node-096` 完整返回 `391`、`finish_reason=stop`，分别 1.90、1.49、2.73 秒。
+- `node-099`、`node-005`、`node-055` 返回免费入口的 403 限制。
+- 六次均确认同一条目标连接，避免把仅代理名称不同误认为公网出口不同。此结果证明不同出口存在不同的调用结果，不证明拒绝节点被永久封禁。
+- 本机完整报告为 `artifacts/opencode-node-audit-20261017/target-ip-model-validation.json`；服务器原始证据保存在 `/opt/opencode2api-isolated/private/target-ip-validation-v2-20261017/`。临时诊断程序已移除，没有发送 QQ 消息。
+- 最初诊断夹具缺少动态模型协议缓存，产生本地 400，未调用上游；补齐固定 Chat 协议声明后才产生上述六次有效模型调用，初始夹具结果不计入成功率。
+
+按用户指示，仅将生产配置 `proxies` 改为三个已成功验证的出口，通过认证管理 API 热加载并读取运行配置核对为三路；逻辑轮询和每次最多三次尝试保持不变，其余配置逐项一致。无服务重启。
+
+切换后只做一次公网 HTTPS 验收：HTTP 200、完整内容 `391`、`finish_reason=stop`，耗时 **3.23 秒**。未测试实际 QQ 送达，不将此结果解释为长期成功率保证。
+
+筛选前 98 路配置备份：`/opt/opencode2api-isolated/private/backups/successful-exits-20261017/config-before.json`；同目录保存切换与公网验收结果。当前选择记录在 `/opt/opencode2api-isolated/private/egress-pool/active-successful-exits.json`。这些私有配置含凭据，不提交 Git。
+
 ## 回滚
 
 备份 `/opt/opencode2api-isolated/private/backups/roundrobin-e80a4d3-20261017/` 包含二进制和部署前配置。恢复旧二进制和配置，再重启 OpenCode2API；随后可停用本批新增的 `opencode-egress` 容器。不要恢复任务数据库，也不要重放不确定操作。
+
+若仅撤销三路筛选，应恢复 `successful-exits-20261017/config-before.json` 并热加载，无需回滚二进制或恢复数据库；恢复后未验证或曾返回 403 的备用出口也会重新参与轮询。
 
 后续若继续定位模型拒绝，需要保留逐节点的上游许可结果，并区分网络失败、403 免费入口限制和 429 容量限制；不能凭首页 HTTP 200 宣称模型可用。
