@@ -1,0 +1,143 @@
+{
+  "checked_at_utc": "2026-10-17T13:44:23Z",
+  "QQSends": 0,
+  "active_ports": [
+    18056,
+    18072,
+    18088
+  ],
+  "retry": {
+    "max_attempts": 3,
+    "timeout_seconds": 600
+  },
+  "performance": {
+    "max_idle_conns": 32,
+    "max_idle_conns_per_host": 8,
+    "max_conns_per_host": 8,
+    "idle_conn_timeout_seconds": 120,
+    "connect_timeout_seconds": 5,
+    "failure_cooldown_seconds": 15,
+    "attempt_timeout_seconds": 100,
+    "first_event_timeout_seconds": 90
+  },
+  "current-target-ips": [
+    {
+      "node": "node-023",
+      "port": 18056,
+      "previous_exit_hash": "85f463f6caaf086c",
+      "status": 200,
+      "current_exit_hash": "85f463f6caaf086c",
+      "same_as_original_audit": true
+    },
+    {
+      "node": "node-086",
+      "port": 18072,
+      "previous_exit_hash": "469aace21599ac8f",
+      "status": 200,
+      "current_exit_hash": "469aace21599ac8f",
+      "same_as_original_audit": true
+    },
+    {
+      "node": "node-096",
+      "port": 18088,
+      "previous_exit_hash": "b11aa2ae546391a5",
+      "status": 200,
+      "current_exit_hash": "b11aa2ae546391a5",
+      "same_as_original_audit": true
+    }
+  ],
+  "backup-exit-models": {
+    "QQSends": 0,
+    "complete_outputs": 0,
+    "distinct_target_ips": 3,
+    "model_calls": 3,
+    "production_modified": false,
+    "rows": [
+      {
+        "complete": false,
+        "error": "OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.",
+        "exit_hash": "b1d034aae8a47759",
+        "model_http": 403,
+        "route_index": 4,
+        "same_target_connection": true,
+        "seconds": 0.32269236,
+        "trace_http": 200,
+        "port": 18004,
+        "node": "node-111"
+      },
+      {
+        "complete": false,
+        "error": "OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.",
+        "exit_hash": "e4aaee3fcb41dc71",
+        "model_http": 403,
+        "route_index": 12,
+        "same_target_connection": true,
+        "seconds": 0.301443359,
+        "trace_http": 200,
+        "port": 18012,
+        "node": "node-014"
+      },
+      {
+        "complete": false,
+        "error": "OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.",
+        "exit_hash": "c22e9115fdd01ecf",
+        "model_http": 403,
+        "route_index": 20,
+        "same_target_connection": true,
+        "seconds": 0.372929705,
+        "trace_http": 200,
+        "port": 18020,
+        "node": "node-008"
+      }
+    ],
+    "same_connection_proofs": 3
+  },
+  "current-session-model": {
+    "QQSends": 0,
+    "complete_outputs": 0,
+    "distinct_target_ips": 1,
+    "model_calls": 1,
+    "production_modified": false,
+    "rows": [
+      {
+        "complete": false,
+        "error": "OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.",
+        "exit_hash": "469aace21599ac8f",
+        "model_http": 403,
+        "route_index": 72,
+        "same_target_connection": true,
+        "seconds": 0.678012886,
+        "trace_http": 200,
+        "port": 18072,
+        "node": "node-086"
+      }
+    ],
+    "same_connection_proofs": 1
+  },
+  "legacy-before": {
+    "test": "isolated_legacy_compatibility",
+    "QQSends": 0,
+    "production_modified": false,
+    "route_port": 18072,
+    "status": 403,
+    "error": "{\"type\":\"error\",\"error\":{\"type\":\"FreeTierError\",\"message\":\"OpenCode's free tier can only be used from within OpenCode. Download it at https://opencode.ai and keep building.\"}}",
+    "seconds": 2.51
+  },
+  "timeout_cutover": {
+    "UTC": "2026-10-17T13:40:04Z",
+    "before_timeout": 120,
+    "after_timeout": 600,
+    "hot_reload": {
+      "applied": true,
+      "restart_required": false
+    },
+    "other_config_unchanged": true,
+    "QQSends": 0,
+    "source_sha256": "d9d0fd3d540f5089ba9b400578f7ad8ae5b6c7c9ef006fc29632999909e9d18b",
+    "current_sha256": "b354d4faf666277738d6192071abfd96f9e92eb5e544509e2c011303062efb29"
+  },
+  "public_models_http": 200,
+  "model_listed": true,
+  "service": "NRestarts=0\nActiveState=active",
+  "binary_sha256": "a9f84734c5f74692558a95ec6212fe8d139374d58ef6649879ac276c8a5332eb"
+}
