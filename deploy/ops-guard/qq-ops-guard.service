@@ -1,0 +1,28 @@
+[Unit]
+Description=Independent QQ ingress and standby assistant
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+User=qq-ops
+Group=qq-ops
+WorkingDirectory=/opt/qq-ops-guard/current
+Environment=PYTHONPATH=/opt/qq-ops-guard/current:/opt/qq-ops-guard/deps
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m infra.ops_guard.gateway
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/qq-ops-guard
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

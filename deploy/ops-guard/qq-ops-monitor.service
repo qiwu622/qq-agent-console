@@ -1,0 +1,13 @@
+[Unit]
+Description=Bounded server checks and cross-host incident reporting
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/qq-ops-guard/current
+Environment=PYTHONPATH=/opt/qq-ops-guard/current
+ExecStart=/usr/bin/python3 -m infra.ops_guard.monitor
+TimeoutStartSec=150
+UMask=0027
+MemoryMax=128M
+TasksMax=32
