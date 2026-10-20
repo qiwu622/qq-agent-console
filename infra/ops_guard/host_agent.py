@@ -23,6 +23,80 @@ def save(path, value):
     os.replace(tmp, path)
 
 
+def task_upstream_checks(db, now):
+    """Count recent transport failures, including requests blocked before completion."""
+    checks = []
+    for scope, mode in [('admin', 'server'), ('public', 'normal')]:
+        rows = db.execute(
+            "SELECT status,error FROM tracked_tasks WHERE mode=? AND updated_at>? "
+            "AND status IN ('failed','blocked','completed') ORDER BY updated_at DESC LIMIT 10",
+            (mode, now-300)).fetchall()
+        failures = 0
+        for status, error in rows:
+            if status == 'completed':
+                break
+            if re.search(r'(?i)(429|50[234]|timeout|timed.out|connection|网络|连接|上游|限流)', error or ''):
+                failures += 1
+        checks.append({'id': 'task_upstream_'+scope, 'ok': failures < 3, 'scopes': [scope],
+                       'detail': f'{scope} 最近五分钟连续上游失败 {failures} 次'})
+    return checks
+
+
+def session_admission_check(detail, now, scope):
+    """A live runner heartbeat does not resolve an abandoned approval."""
+    pending = (detail.get('agentState') or {}).get('requests') or {}
+    stale = 0
+    for request in pending.values():
+        if request.get('status') in ('approved', 'denied', 'cancelled', 'completed'):
+            continue
+        created = request.get('createdAt')
+        if not isinstance(created, (int, float)) or now-created/1000 >= 300:
+            stale += 1
+    return {'id': 'session_admission_'+scope, 'ok': stale == 0, 'scopes': [scope],
+            'detail': (f'{scope} 有 {stale} 条审批滞留或时间未知；主执行入口受阻'
+                       if stale else f'{scope} 未发现滞留审批')}
+
+
+def bridge_session_checks(db, config_path, opener, now):
+    """Read only currently bound sessions; never approve, abort or replay a task."""
+    checks = []
+    for scope, column, endpoint_key, token_key in [
+        ('admin', 'admin_session_id', 'hapi_endpoint', 'access_token'),
+        ('public', 'public_session_id', 'public_hapi_endpoint', 'public_access_token'),
+    ]:
+        try:
+            config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+            # Column identifiers are fixed above, never supplied by a caller.
+            sessions = db.execute(
+                f'SELECT DISTINCT {column} FROM chats WHERE {column} IS NOT NULL '
+                f"AND {column} != '' LIMIT 9").fetchall()
+            if len(sessions) > 8:
+                raise ValueError('Session probe bound exceeded')
+            check = session_admission_check({}, now, scope)
+            if sessions:
+                endpoint = config[endpoint_key].rstrip('/')
+                request = urllib.request.Request(endpoint+'/api/auth',
+                    data=json.dumps({'accessToken': config[token_key]}).encode(),
+                    headers={'Content-Type': 'application/json'})
+                with opener.open(request, timeout=4) as response:
+                    token = json.load(response)['token']
+                for (sid,) in sessions:
+                    from urllib.parse import quote
+                    request = urllib.request.Request(endpoint+'/api/sessions/'+quote(sid, safe=''),
+                        headers={'Authorization': 'Bearer '+token})
+                    with opener.open(request, timeout=4) as response:
+                        detail = json.load(response)['session']
+                    check = session_admission_check(detail, now, scope)
+                    if not check['ok']:
+                        break
+            checks.append(check)
+        except Exception:
+            # Do not disclose credentials, tool arguments or response bodies in notices.
+            checks.append({'id': 'session_admission_'+scope, 'ok': False, 'scopes': [scope],
+                           'detail': f'{scope} 执行会话状态检查失败'})
+    return checks
+
+
 def sample(config):
     import fcntl
     path = Path(config['state'])
@@ -72,18 +146,9 @@ def sample(config):
             try:
                 db = sqlite3.connect(Path(config['task_db']).as_uri()+'?mode=ro', uri=True, timeout=2)
                 try:
-                    for scope, mode in [('admin', 'server'), ('public', 'normal')]:
-                        rows = db.execute("SELECT status,error FROM tracked_tasks WHERE mode=? AND updated_at>? "
-                                          "AND status IN ('failed','completed') ORDER BY updated_at DESC LIMIT 10",
-                                          (mode, now-300)).fetchall()
-                        failures = 0
-                        for status, error in rows:
-                            if status == 'completed':
-                                break
-                            if re.search(r'(?i)(429|50[234]|timeout|timed.out|connection|网络|连接|上游|限流)', error or ''):
-                                failures += 1
-                        out['checks'].append({'id': 'task_upstream_'+scope, 'ok': failures < 3, 'scopes':[scope],
-                            'detail': f'{scope} 最近五分钟连续上游失败 {failures} 次'})
+                    out['checks'].extend(task_upstream_checks(db, now))
+                    if config.get('bridge_config'):
+                        out['checks'].extend(bridge_session_checks(db, config['bridge_config'], opener, now))
                 finally:
                     db.close()
             except (OSError, sqlite3.Error):
