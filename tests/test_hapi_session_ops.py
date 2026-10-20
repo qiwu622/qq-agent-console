@@ -53,6 +53,10 @@ class FakeClient:
         self.calls.append((path, json))
         return self.responses.pop(0)
 
+    async def get(self,path,params=None):
+        self.calls.append((path,params))
+        return self.responses.pop(0)
+
 
 class HapiSessionOpsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -89,6 +93,24 @@ class HapiSessionOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ok)
         self.assertIn("500", description)
         self.assertEqual(len(client.calls), 1)
+
+    async def test_codex_steer_uses_stored_message_id_and_explicit_rpc(self):
+        client=FakeClient([FakeResponse(200,data={'messages':[{'id':'stored-id','localId':'local'}]}),
+                           FakeResponse(200,data={'status':'steered'})])
+        self.assertEqual(await module.steer_queued_message(client,'s','local'),'steered')
+        self.assertEqual(client.calls[-1],('/api/sessions/s/messages/stored-id/steer',{}))
+
+    async def test_steer_http_200_failure_is_not_acceptance(self):
+        for body,expected in [({'status':'failed','error':'Steer state is indeterminate'},'indeterminate'),
+                              ({'status':'failed','error':'No active steerable turn'},'not_ready')]:
+            client=FakeClient([FakeResponse(200,data={'messages':[{'id':'id','localId':'local'}]}),
+                               FakeResponse(200,data=body)])
+            self.assertEqual(await module.steer_queued_message(client,'s','local'),expected)
+
+    async def test_steer_does_not_repost_message_when_absent(self):
+        client=FakeClient([FakeResponse(200,data={'messages':[]})])
+        self.assertEqual(await module.steer_queued_message(client,'s','local'),'not_ready')
+        self.assertEqual(len(client.calls),1)
 
     async def test_spawn_session_passes_optional_codex_model(self):
         client = FakeClient([

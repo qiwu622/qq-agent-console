@@ -71,6 +71,59 @@ async def delivery_state(client, sid, local_id):
     return 'unknown'
 
 
+async def steer_queued_message(client, sid, local_id):
+    """Codex requires the explicit steer RPC, not just deliveryMode on enqueue.
+
+    Only a confirmed queued message may be submitted. The runner binds
+    turn/steer to its active expectedTurnId. Unknown outcomes are never retried.
+    """
+    from urllib.parse import quote
+    try:
+        messages = await fetch_messages(client, sid, limit=100)
+    except Exception:
+        return 'not_ready'  # Read failed; no steer was dispatched.
+    message = next((m for m in messages if m.get('localId') == local_id), None)
+    if not message:
+        return 'not_ready'
+    try:
+        response = await client.post(
+            f'/api/sessions/{quote(sid, safe="")}/messages/{quote(str(message["id"]), safe="")}/steer', json={})
+    except Exception:
+        return 'indeterminate'
+    try:
+        if not response.ok:
+            return 'indeterminate'
+        data = await response.json()
+    except Exception:
+        return 'indeterminate'
+    finally:
+        response.release()
+    if data.get('status') in ('steered', 'invoked'):
+        return data['status']
+    # These rejections are explicitly before dispatch, safe to check again.
+    if data.get('error') in ('Message not in queue', 'No active steerable turn', 'Active turn changed'):
+        return 'not_ready'
+    return 'indeterminate'
+
+
+async def cancel_queued_insertion(client, sid, local_id):
+    """Cancel only this queued notification; never abort the user's turn."""
+    from urllib.parse import quote
+    try:
+        messages=await fetch_messages(client,sid,limit=100)
+        message=next((m for m in messages if m.get('localId')==local_id),None)
+        if not message:
+            return 'indeterminate'
+        response=await client.delete(f'/api/sessions/{quote(sid,safe="")}/messages/{quote(str(message["id"]),safe="")}')
+        try:
+            if not response.ok:return 'indeterminate'
+            result=await response.json()
+        finally:response.release()
+        return result.get('status') if result.get('status') in ('cancelled','invoked') else 'indeterminate'
+    except Exception:
+        return 'indeterminate'
+
+
 async def set_permission_mode(client: AsyncHapiClient, sid: str, mode: str) -> tuple[bool, str]:
     """设置权限模式"""
     resp = await client.post(f"/api/sessions/{sid}/permission-mode", json={"mode": mode})

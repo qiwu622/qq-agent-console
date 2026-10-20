@@ -10,6 +10,56 @@ class ContinuationStateTests(unittest.TestCase):
     setUp = durable.DurableStateTests.setUp
     message = durable.DurableStateTests.message
 
+    def test_quoted_error_continue_keeps_original_goal(self):
+        original = self.state.admit(self.message('first', text='排查 AIS 渠道 502'))['task_id']
+        self.state.update(original, status='blocked', error='旧会话等待审批')
+        row = self.message('next', text='[引用消息(企鹅娘: 任务尚未完成：429。可以引用这条消息继续。 MSG_ID:123456)] 继续')
+        self.assertEqual(self.state.admit(row)['task_id'], original)
+        self.assertEqual(len(self.state.list()), 1)
+        self.assertEqual(self.state.get(original)['title'], '排查 AIS 渠道 502')
+
+    def test_rate_limited_continue_does_not_create_task_or_extend_cooldown(self):
+        original = self.state.admit(self.message('first', text='检查服务器'))['task_id']
+        self.state.update(original, status='blocked', error='429 Too Many Requests')
+        updated=self.state.get(original)['updated_at']
+        for n in range(3):
+            row=self.message('continue-'+str(n),text='继续')
+            with self.assertRaisesRegex(ValueError,'限流'):
+                self.state.admit(row)
+            self.assertIsNone(self.state.item(row))
+            self.assertEqual(self.state.get(original)['updated_at'],updated)
+        self.now[0]+=61
+        self.assertEqual(self.state.admit(self.message('later',text='继续'))['task_id'],original)
+
+    def test_bot_reply_reference_is_resolved_only_for_original_owner(self):
+        import json
+        first=self.state.admit(self.message('first',text='分析报错'))['task_id']
+        self.state.admit(self.message('another',text='新任务：整理文档'))
+        self.state.reserve_reply('g',first,'first','blocked', 'body','error')
+        self.state.sent_reply('g',first,'first','blocked',json.dumps([{'message_id':9001}]))
+        self.assertEqual(self.state.resolve_reply_task('g','u','9001'),first)
+        self.assertIsNone(self.state.resolve_reply_task('g','other','9001'))
+        self.assertIsNone(self.state.resolve_reply_task('other','u','9001'))
+        row=self.message('continue',text='[引用消息(机器人: 429 MSG_ID:9001)] 继续')
+        self.assertEqual(self.state.admit(row,task_id=self.state.resolve_reply_task('g','u','9001'))['task_id'],first)
+
+    def test_chat_intent_does_not_resume_or_cancel_work(self):
+        original=self.state.admit(self.message('first',text='修复服务器'))['task_id']
+        self.state.mark(self.store.message_detail('g','first')['id'],'running')
+        row=self.message('chat',text='好无聊')
+        chat=self.state.admit(row)['task_id']
+        self.assertNotEqual(chat,original)
+        self.assertEqual(self.state.get(original)['status'],'running')
+        self.assertEqual(self.state.conversation_intent('好无聊'),'chat')
+        self.assertEqual(self.state.conversation_intent('无聊，你继续修服务器'),'request')
+
+    def test_chat_after_attachment_burst_is_not_mistaken_for_caption(self):
+        row=self.store.add_message(umo='g',message_id='image',sender_id='u',sender_name='u',sent_at=1000,
+            text='分析图片',attachments=[{'type':'image','url':'https://example.invalid/a.png'}])
+        original=self.state.admit(row)['task_id']
+        chat=self.state.admit(self.message('chat',text='好无聊'))['task_id']
+        self.assertNotEqual(original,chat)
+
     def test_bare_continue_without_goal_does_not_create_empty_task(self):
         for number, text in enumerate(('继续', '继续吧。', '请继续', '接着做', '继续执行！')):
             row = self.message(str(number), text=text)

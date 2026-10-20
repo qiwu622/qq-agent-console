@@ -19,6 +19,16 @@ NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)
 BARE_CONTINUE = re.compile(r'^(?:请)?(?:继续(?:吧|执行|处理|做)?|接着(?:做|处理|执行)?)[\s。.!！?？]*$')
 
 
+def message_body(text):
+    """Strip only AstrBot's leading quote wrapper; keep the original in storage."""
+    return re.sub(r'^\s*\[引用消息\(.*?MSG_ID:\s*[^\]]+\)\]\s*', '', text, count=1, flags=re.S).strip()
+
+
+def conversation_intent(text):
+    body = message_body(text).strip(' 。！!？?～~')
+    return 'chat' if re.fullmatch(r'(?:好?无聊(?:啊|呀|了)?|唉+|哎+|哈哈+|你好(?:啊|呀)?|嗨|哈喽|早(?:上好)?|晚安|累了|好累|陪我聊(?:聊|会儿|一会)?|聊聊天|你在干嘛|你真的是笨蛋ai[唉啊呀]?)', body, re.I) else 'request'
+
+
 def continuation_choices(candidates):
     lines = [f'你在当前窗口有 {len(candidates)} 个未完成任务，请选择这次补充的目标：']
     for task in candidates[:5]:
@@ -31,6 +41,34 @@ def continuation_choices(candidates):
 
 
 class ConversationState(TaskLedger):
+    message_body = staticmethod(message_body)
+    conversation_intent = staticmethod(conversation_intent)
+
+    def resolve_reply_task(self, umo, sender, reply_id):
+        """Resolve own original messages or confirmed bot replies, never another owner."""
+        with self.db() as db:
+            original = db.execute(
+                'SELECT i.task_id FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id '
+                'JOIN tracked_tasks t ON t.id=i.task_id WHERE m.umo=? AND m.sender_id=? AND m.message_id=? '
+                "AND t.status IN ('queued','running','waiting','blocked','recovering')",
+                (umo,sender,str(reply_id))).fetchone()
+            if original:
+                return original['task_id']
+            rows = db.execute(
+                'SELECT o.task_id,o.receipt FROM qq_reply_outbox o JOIN tracked_tasks t ON t.id=o.task_id '
+                "WHERE o.umo=? AND t.owner=? AND o.state='sent' "
+                "AND t.status IN ('queued','running','waiting','blocked','recovering') ORDER BY o.created_at DESC",
+                (umo,sender)).fetchall()
+        for row in rows:
+            try:
+                receipts = json.loads(row['receipt'])
+                if isinstance(receipts,dict):receipts=[receipts]
+                if any(isinstance(r,dict) and str(r.get('message_id',r.get('id',''))) == str(reply_id) for r in receipts):
+                    return row['task_id']
+            except (ValueError,TypeError):
+                pass
+        return None
+
     def __init__(self, path, clock=time.time):
         super().__init__(path, clock)
         with self.db() as db:
@@ -84,27 +122,33 @@ class ConversationState(TaskLedger):
             return previous
         with self.db() as db:
             msg = dict(db.execute('SELECT * FROM messages WHERE id=?', (row_id,)).fetchone())
+            body = message_body(msg['text'])
             has_files = bool(db.execute('SELECT 1 FROM attachments WHERE message_row_id=?', (row_id,)).fetchone())
             candidates = [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE umo=? AND owner=? AND external=0 AND status IN ('queued','running','waiting','blocked','recovering') ORDER BY updated_at DESC", (msg['umo'], msg['sender_id']))]
-            selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',msg['text'],re.I)
-            if NEW_TASK.search(msg['text']):task_id=None
+            selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',body,re.I)
+            if NEW_TASK.search(body):task_id=None
             elif selected:task_id=selected.group(1).lower()
             if task_id and not any(t['id'] == task_id for t in candidates):
                 raise ValueError('无法继续这个编号。只能继续当前窗口中自己的未完成任务；请发送“我的任务”核对。已结束的任务可用“新任务：具体要求”另开目标。')
-            if not task_id and not NEW_TASK.search(msg['text']):
-                continuation = bool(FOLLOWUP.search(msg['text']) or has_files)
+            if not task_id and not NEW_TASK.search(body):
+                continuation = bool(FOLLOWUP.search(body) or has_files)
                 if len(candidates) == 1:
                     last = candidates[0]
                     # A caption following an attachment burst belongs to that task.
                     files = db.execute('SELECT 1 FROM conversation_inbox i JOIN attachments a ON a.message_row_id=i.message_row_id WHERE i.task_id=? LIMIT 1', (last['id'],)).fetchone()
-                    if continuation or (files and self.clock()-last['updated_at'] <= 30):
+                    if continuation or (files and self.clock()-last['updated_at'] <= 30 and conversation_intent(body)!='chat'):
                         task_id = last['id']
                 elif len(candidates) > 1 and continuation:
                     raise ValueError(continuation_choices(candidates))
-            if not task_id and not has_files and BARE_CONTINUE.fullmatch(msg['text'].strip()):
+            if not task_id and not has_files and BARE_CONTINUE.fullmatch(body):
                 raise ValueError('当前窗口没有可继续的未完成任务。请直接描述要做的事，或发送“最近任务”查看记录后补充具体要求。')
+            target = next((t for t in candidates if t['id']==task_id),None)
+            if target and target['status']=='blocked' and BARE_CONTINUE.fullmatch(body):
+                remaining = 60 - (self.clock()-target['updated_at'])
+                if re.search(r'\b429\b|限流',target['error'] or '') and remaining > 0:
+                    raise ValueError(f'刚才的请求遇到上游限流，暂时不能继续。我保留了原来的目标和进度，请约 {max(1,int(remaining))} 秒后再试；重复发送“继续”不会新建任务或再次调用模型。')
         if task_id is None:
-            task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=msg['text'] or '处理附件', mode='normal')
+            task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=body or '处理附件', mode='normal')
             task_id = task['id']
         with self.db() as db:
             db.execute('INSERT OR IGNORE INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,msg['umo'],msg['sender_id'],task_id,self.clock()))
@@ -310,5 +354,5 @@ class ConversationState(TaskLedger):
         task=self.get(task_id)
         with self.db() as db:
             msgs=db.execute('SELECT m.message_id,m.text FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE i.task_id=? ORDER BY m.id',(task_id,)).fetchall()
-        return {'task_id':task_id,'status':task['status'],'requests':[dict(m) for m in msgs],
+        return {'task_id':task_id,'status':task['status'],'goal':task['title'],'requests':[dict(m) for m in msgs],
                 'receipts':[{**r,'detail':safe_text(r['detail'],1500)} for r in self.receipts(task_id)[-20:]],'error':task['error']}

@@ -7,6 +7,7 @@ import contextvars
 import importlib.util
 import json
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -54,7 +55,7 @@ for method in plugin_class.body:
     if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
         method.decorator_list = [d for d in method.decorator_list if isinstance(d, ast.Name)]
 namespace = dict(
-    asyncio=asyncio, contextvars=contextvars, time=time, uuid=uuid, json=json, re=re,
+    asyncio=asyncio, contextvars=contextvars, time=time, uuid=uuid, json=json, re=re, Path=Path, shutil=shutil,
     MessageChain=Chain, Comp=types.SimpleNamespace(At=At, Reply=Reply),
     file_ops=types.SimpleNamespace(extract_files_from_message=lambda e: []),
     session_ops=types.SimpleNamespace(), ADMIN_QQ_DEFAULT='admin',
@@ -110,6 +111,7 @@ class GroupConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         p = self.plugin = object.__new__(Plugin)
         p.config = {'server_admin_qq':'admin', 'queue_wait_timeout': 30, 'group_live_inbox':False}
         p.store = BridgeStore(str(Path(self.tmp.name) / 'bridge.db'))
+        p.ATTACHMENT_DIR = Path(self.tmp.name)/'persist'
         p._active_events, p._active_runs, p._locks, p._pending_interactions = {}, {}, {}, {}
         p._request_tasks = set()
         p._ingest_lock = asyncio.Lock()
