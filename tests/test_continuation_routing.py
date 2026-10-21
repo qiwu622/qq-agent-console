@@ -82,8 +82,10 @@ class ContinuationStateTests(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             self.state.admit(row)
         feedback = str(raised.exception)
-        for value in (first, second, '分析第一份试卷', '整理读书笔记', '继续任务', '补充内容'):
+        for value in ('分析第一份试卷', '整理读书笔记', '引用'):
             self.assertIn(value, feedback)
+        self.assertNotIn(first,feedback)
+        self.assertNotIn(second,feedback)
         for task in (private, other):
             self.assertNotIn(task['id'], feedback)
             self.assertNotIn(task['title'], feedback)
@@ -133,9 +135,9 @@ class ContinuationStateTests(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             self.state.admit(row)
         feedback = str(raised.exception)
-        self.assertIn('8 个未完成任务', feedback)
-        self.assertEqual(feedback.count('任务标题'), 5)
-        self.assertIn('我的任务', feedback)
+        self.assertNotIn('8 个未完成任务', feedback)
+        self.assertEqual(feedback.count('任务标题'), 2)
+        self.assertIn('引用', feedback)
 
 
 class ContinuationIngressTests(unittest.IsolatedAsyncioTestCase):

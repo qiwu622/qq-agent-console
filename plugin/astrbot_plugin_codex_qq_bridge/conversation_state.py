@@ -30,14 +30,8 @@ def conversation_intent(text):
 
 
 def continuation_choices(candidates):
-    lines = [f'你在当前窗口有 {len(candidates)} 个未完成任务，请选择这次补充的目标：']
-    for task in candidates[:5]:
-        title = re.sub(r'\s+', ' ', safe_text(task['title'], 65))
-        lines.append(f"{task['id']} · {LABELS.get(task['status'], '状态待核对')} · {title}")
-    if len(candidates) > 5:
-        lines.append('这里只列最近五项，发送“我的任务”可翻页查看全部。')
-    lines.append('请引用原任务消息重新发送补充，或发送“继续任务 编号 补充内容”；群聊请同时 @我。')
-    return '\n'.join(lines)
+    titles = [re.sub(r'\s+', ' ', safe_text(message_body(t.get('origin_text') or t['title']), 32)) for t in candidates[:2]]
+    return '你想接着聊“'+'”还是“'.join(titles)+'”？引用要继续的那条消息就行。'
 
 
 class ConversationState(TaskLedger):
@@ -95,11 +89,48 @@ class ConversationState(TaskLedger):
             CREATE TABLE IF NOT EXISTS task_view_tokens (
               token_hash TEXT PRIMARY KEY, umo TEXT, expires_at REAL NOT NULL);
             ''')
+            if 'superseded_by' not in {r[1] for r in db.execute('PRAGMA table_info(conversation_inbox)')}:
+                db.execute('ALTER TABLE conversation_inbox ADD COLUMN superseded_by INTEGER')
 
     def item(self, row_id):
         with self.db() as db:
             row = db.execute('SELECT * FROM conversation_inbox WHERE message_row_id=?', (row_id,)).fetchone()
         return dict(row) if row else None
+
+    def _conversation_tasks(self, db, umo=None, sender=None):
+        clauses=['t.external=0'];args=[]
+        if umo is not None:clauses.append('t.umo=?');args.append(umo)
+        if sender is not None:clauses.append('t.owner=?');args.append(sender)
+        return [dict(r) for r in db.execute('''SELECT t.*,
+          (SELECT m.text FROM conversation_inbox i JOIN messages m ON m.id=i.message_row_id
+           WHERE i.task_id=t.id ORDER BY m.id LIMIT 1) origin_text,
+          (SELECT max(i.message_row_id) FROM conversation_inbox i WHERE i.task_id=t.id) last_input,
+          (SELECT max(i.created_at) FROM conversation_inbox i WHERE i.task_id=t.id) last_input_at
+          FROM tracked_tasks t WHERE '''+' AND '.join(clauses)+' ORDER BY last_input DESC,t.created_at DESC',args)]
+
+    @staticmethod
+    def _human_goal(task):
+        text=task.get('origin_text') or task['title']
+        return not (text.startswith('[系统唤醒]') or BARE_CONTINUE.fullmatch(message_body(text))
+                    or conversation_intent(text)=='chat')
+
+    def archive_stale_conversations(self, umo=None, sender=None):
+        """Archive conversation candidates, not execution results; never replay or delete."""
+        now=self.clock();archived=[]
+        with self.db() as db:
+            for task in self._conversation_tasks(db,umo,sender):
+                if task['conversation_archived_at'] or task['status'] not in ('blocked','waiting'):
+                    continue
+                if task['lease_until']>now:continue
+                if db.execute("SELECT 1 FROM tracked_tasks WHERE parent_id=? AND status IN ('queued','running','delegated','recovering')",(task['id'],)).fetchone():continue
+                if db.execute("SELECT 1 FROM followup_watches WHERE task_id=? AND state='active' AND expires_at>?",(task['id'],now)).fetchone():continue
+                last_input=task.get('last_input_at') or task['created_at']
+                reason='历史系统或无独立目标的续接记录' if not self._human_goal(task) else ('超过一天未续接的历史记录' if now-max(last_input,task['activity_at'])>86400 else '')
+                if not reason:continue
+                db.execute('UPDATE tracked_tasks SET conversation_archived_at=?,conversation_archive_reason=? WHERE id=?',(now,reason,task['id']))
+                db.execute('INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?,?,?,?)',(task['id'],'conversation_archived',reason,now))
+                archived.append(task['id'])
+        return archived
 
     def issue_view(self,umo):
         import secrets
@@ -121,18 +152,29 @@ class ConversationState(TaskLedger):
         if previous:
             return previous
         with self.db() as db:
+            scope=db.execute('SELECT umo,sender_id FROM messages WHERE id=?',(row_id,)).fetchone()
+        self.archive_stale_conversations(scope['umo'],scope['sender_id'])
+        with self.db() as db:
             msg = dict(db.execute('SELECT * FROM messages WHERE id=?', (row_id,)).fetchone())
             body = message_body(msg['text'])
             has_files = bool(db.execute('SELECT 1 FROM attachments WHERE message_row_id=?', (row_id,)).fetchone())
-            candidates = [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE umo=? AND owner=? AND external=0 AND status IN ('queued','running','waiting','blocked','recovering') ORDER BY updated_at DESC", (msg['umo'], msg['sender_id']))]
+            all_tasks=self._conversation_tasks(db,msg['umo'],msg['sender_id'])
+            resumable=[t for t in all_tasks if t['status'] in ('queued','running','waiting','blocked','recovering')]
+            candidates=[t for t in resumable if not t['conversation_archived_at'] and self._human_goal(t)]
             selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',body,re.I)
             if NEW_TASK.search(body):task_id=None
             elif selected:task_id=selected.group(1).lower()
-            if task_id and not any(t['id'] == task_id for t in candidates):
+            if task_id and not any(t['id'] == task_id for t in resumable):
                 raise ValueError('无法继续这个编号。只能继续当前窗口中自己的未完成任务；请发送“我的任务”核对。已结束的任务可用“新任务：具体要求”另开目标。')
             if not task_id and not NEW_TASK.search(body):
                 continuation = bool(FOLLOWUP.search(body) or has_files)
-                if len(candidates) == 1:
+                recent=next((t for t in all_tasks if t['last_input'] and self._human_goal(t)),None)
+                bare=bool(BARE_CONTINUE.fullmatch(body))
+                if bare and recent and recent['status'] in ('completed','cancelled','failed','interrupted') and not has_files:
+                    raise ValueError('最近那件事已经结束，当前没有可继续的目标。你想在结果上继续做什么，直接告诉我就行。')
+                if bare and recent and any(t['id']==recent['id'] for t in candidates):
+                    task_id=recent['id']
+                elif len(candidates) == 1:
                     last = candidates[0]
                     # A caption following an attachment burst belongs to that task.
                     files = db.execute('SELECT 1 FROM conversation_inbox i JOIN attachments a ON a.message_row_id=i.message_row_id WHERE i.task_id=? LIMIT 1', (last['id'],)).fetchone()
@@ -142,7 +184,7 @@ class ConversationState(TaskLedger):
                     raise ValueError(continuation_choices(candidates))
             if not task_id and not has_files and BARE_CONTINUE.fullmatch(body):
                 raise ValueError('当前窗口没有可继续的未完成任务。请直接描述要做的事，或发送“最近任务”查看记录后补充具体要求。')
-            target = next((t for t in candidates if t['id']==task_id),None)
+            target = next((t for t in resumable if t['id']==task_id),None)
             if target and target['status']=='blocked' and BARE_CONTINUE.fullmatch(body):
                 remaining = 60 - (self.clock()-target['updated_at'])
                 if re.search(r'\b429\b|限流',target['error'] or '') and remaining > 0:
@@ -152,7 +194,8 @@ class ConversationState(TaskLedger):
             task_id = task['id']
         with self.db() as db:
             db.execute('INSERT OR IGNORE INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,msg['umo'],msg['sender_id'],task_id,self.clock()))
-            db.execute("UPDATE tracked_tasks SET status='queued',updated_at=? WHERE id=?", (self.clock(),task_id))
+            db.execute("UPDATE conversation_inbox SET superseded_by=? WHERE task_id=? AND message_row_id<? AND superseded_by IS NULL AND state IN ('blocked','waiting')",(row_id,task_id,row_id))
+            db.execute("UPDATE tracked_tasks SET status='queued',updated_at=?,conversation_archived_at=0,conversation_archive_reason='' WHERE id=?", (self.clock(),task_id))
         self.event(task_id,'received',f"message_id={msg['message_id']}")
         return self.item(row_id)
 
@@ -168,7 +211,7 @@ class ConversationState(TaskLedger):
         if not item: return
         with self.db() as db:
             db.execute('UPDATE conversation_inbox SET state=?,error=? WHERE message_row_id=?', (state,error[:500],row_id))
-            states = {r[0] for r in db.execute('SELECT state FROM conversation_inbox WHERE task_id=?', (item['task_id'],))}
+            states = {r[0] for r in db.execute('SELECT state FROM conversation_inbox WHERE task_id=? AND superseded_by IS NULL', (item['task_id'],))}
         task_state = next((s for s in ('running','queued','blocked','waiting','failed','cancelled') if s in states), 'completed')
         children=self.children(item['task_id'])
         if task_state=='completed' and children:
@@ -176,7 +219,8 @@ class ConversationState(TaskLedger):
             if failed:
                 task_state='blocked';error='；'.join(c['error'] or c['status'] for c in failed)
             elif any(c['status']!='completed' for c in children):task_state='waiting'
-        self.update(item['task_id'], status=task_state, activity=True, error=error)
+        changes={'progress':'已完成，结果已核对'} if task_state=='completed' else {}
+        self.update(item['task_id'], status=task_state, activity=True, error=error,**changes)
         if task_state in ('completed','cancelled','failed'):
             self.stop_watch(item['umo'],item['task_id'])
 

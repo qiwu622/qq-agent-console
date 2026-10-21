@@ -84,8 +84,10 @@ def _delivery(db, task_id):
 
 def _task_lines(db, row, now, detail=False):
     lines = [f"{row['id']} · {LABELS.get(row['status'], '状态待核对')} · {safe_text(row['title'], 80)}"]
+    if row['conversation_archived_at']:
+        lines.append('已转入历史记录；未自动重试或标为完成。')
     lines.append('记录更新：' + _age(row['updated_at'], now))
-    if row['progress']:
+    if row['progress'] and not (row['status']=='completed' and row['progress']=='结果已送达，等待执行轮次终止确认'):
         lines.append('进展：' + safe_text(row['progress'], 200 if detail else 100))
     if row['error']:
         lines.append('原因：' + safe_text(row['error'], 300 if detail else 140))
@@ -165,6 +167,8 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
         )
 
     scope = None if admin and action != 'mine' else umo
+    if hasattr(state,'archive_stale_conversations'):
+        state.archive_stale_conversations(scope,sender if action=='mine' else None)
     label = '我的任务（当前窗口）' if action == 'mine' else ('管理员全局任务' if scope is None else '当前窗口任务')
     clauses, args = [], []
     if scope:
@@ -182,12 +186,14 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             return _task_lines(db, row, now, detail=True) if row else '在可访问的窗口中没有找到该任务，请核对完整任务编号。'
         counts = {r['status']: r['n'] for r in db.execute('SELECT status,count(*) n FROM tracked_tasks' + where + ' GROUP BY status', args)}
         total = sum(counts.values())
-        active = sum(counts.get(key, 0) for key in ACTIVE)
+        active_where=where+(' AND ' if where else ' WHERE ')+"conversation_archived_at=0 AND status IN ('queued','running','waiting','blocked','delegated','recovering')"
+        active_counts={r['status']:r['n'] for r in db.execute('SELECT status,count(*) n FROM tracked_tasks'+active_where+' GROUP BY status',args)}
+        active=sum(active_counts.values())
         if action == 'recent':
             selected_where = where
             order = 'updated_at DESC,id DESC'
         else:
-            selected_where = where + (' AND ' if where else ' WHERE ') + "status IN ('queued','running','waiting','blocked','delegated','recovering')"
+            selected_where = active_where
             order = "CASE status WHEN 'running' THEN 0 WHEN 'delegated' THEN 1 WHEN 'recovering' THEN 2 WHEN 'queued' THEN 3 WHEN 'waiting' THEN 4 ELSE 5 END,updated_at DESC,id DESC"
         limit = 3 if action == 'status' else 6
         matching = total if action == 'recent' else active
@@ -202,7 +208,7 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
         if action == 'status':
             lines.insert(0, '机器人状态 · ' + {'server': '服务器模式', 'normal': '隔离模式', 'pc_admin': '电脑项目模式'}.get(mode, '模式待核对'))
         if active:
-            lines.append(' / '.join(f'{LABELS[key]} {counts[key]}' for key in ACTIVE if counts.get(key)))
+            lines.append(' / '.join(f'{LABELS[key]} {active_counts[key]}' for key in ACTIVE if active_counts.get(key)))
         if rows:
             lines.extend(_task_lines(db, row, now) for row in rows)
             if matching > limit and action == 'status':

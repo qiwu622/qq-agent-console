@@ -35,6 +35,21 @@ class ChatCommandTests(unittest.IsolatedAsyncioTestCase):
         self.tasks.append(self.plugin._managed_desktop_task)
         return store
 
+    async def test_archived_work_is_hidden_by_default_but_kept_in_history(self):
+        state = self.plugin._conversation_state()
+        task = self.task('过期的旧工作', status='blocked')
+        with state.db() as db:
+            db.execute('UPDATE tracked_tasks SET created_at=1,activity_at=1 WHERE id=?', (task['id'],))
+        current = self.message('archive-current', '我的任务')
+        await self.submit(current)
+        self.assertNotIn(task['id'], self.reply(current))
+        self.assertIn('没有未完成', self.reply(current))
+        history = self.message('archive-history', '最近任务')
+        await self.submit(history)
+        self.assertIn(task['id'], self.reply(history))
+        self.assertIn('已转入历史', self.reply(history))
+        self.assertEqual(state.get(task['id'])['status'], 'blocked')
+
     async def test_timetable_query_is_private_admin_only_and_never_runs_model(self):
         from unittest.mock import Mock
         self.plugin.timetable=Mock()

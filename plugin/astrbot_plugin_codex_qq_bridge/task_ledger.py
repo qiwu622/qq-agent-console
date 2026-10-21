@@ -56,6 +56,11 @@ class TaskLedger:
               entry_id TEXT NOT NULL, version INTEGER NOT NULL, value TEXT NOT NULL,
               source TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(entry_id,version));
             ''')
+            columns = {r[1] for r in db.execute('PRAGMA table_info(tracked_tasks)')}
+            if 'conversation_archived_at' not in columns:
+                db.execute('ALTER TABLE tracked_tasks ADD COLUMN conversation_archived_at REAL NOT NULL DEFAULT 0')
+            if 'conversation_archive_reason' not in columns:
+                db.execute("ALTER TABLE tracked_tasks ADD COLUMN conversation_archive_reason TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def db(self):
@@ -96,6 +101,7 @@ class TaskLedger:
             clauses.append('umo=?'); args.append(umo)
         if active:
             clauses.append("status IN ('queued','running','waiting','blocked','delegated','recovering')")
+            clauses.append('conversation_archived_at=0')
         if query:
             clauses.append('(title LIKE ? OR id=?)'); args.extend(['%' + query[:120] + '%', query])
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
@@ -209,7 +215,7 @@ class TaskLedger:
 
     def report_candidates(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE notify_umo<>'' AND (status IN ('queued','running','waiting','delegated','recovering') OR terminal_notified=0) ORDER BY created_at LIMIT 200")]
+            return [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE conversation_archived_at=0 AND notify_umo<>'' AND (status IN ('queued','running','waiting','delegated','recovering') OR terminal_notified=0) ORDER BY created_at LIMIT 200")]
 
     def put_knowledge(self, umo, owner, title, value, *, kind='fact', source='用户明确保存', expected_version=None):
         if kind not in {'fact','preference','project','document'}:
