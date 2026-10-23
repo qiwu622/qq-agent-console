@@ -110,7 +110,9 @@ class CodexProtocolError(BridgeError):
 
 
 MAX_NATIVE_FRAME_BYTES = 8 * 1024 * 1024
-APP_TOOLS_PIPE_RE = re.compile(r"\\\\\.\\pipe\\codex-browser-use-[0-9a-f-]{36}")
+# Recent desktop releases give app tools their own prefix. Legacy releases used
+# browser-use for both services; log discovery still requires the app-tools event.
+APP_TOOLS_PIPE_RE = re.compile(r"\\\\\.\\pipe\\codex-(?:app-tools|browser-use)-[0-9a-f-]{36}")
 
 
 def desktop_pipe_candidates() -> list[str]:

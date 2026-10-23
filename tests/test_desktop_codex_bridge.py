@@ -91,6 +91,25 @@ def make_service(threads=None):
 
 
 class DesktopCodexBridgeTests(unittest.TestCase):
+    def test_current_desktop_pipe_name_is_discovered_and_validated(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            logs = Path(temp_dir) / "Codex/Logs/2026/10/23"
+            logs.mkdir(parents=True)
+            pipe = r"\\.\pipe\codex-app-tools-38409252-3fad-41d5-bb87-4973eafc3849"
+            browser = r"\\.\pipe\codex-browser-use-486924d1-2a40-4f39-b2bb-7ae1e05af07d"
+            (logs / "codex-desktop-fixture-t0-i1.log").write_text(
+                f"dynamic_app_tools_listening pipePath={pipe}\n"
+                f"browser-use native pipe listening pipePath={browser}\n", encoding="utf-8")
+            with mock.patch.dict(MODULE.os.environ, {"LOCALAPPDATA": temp_dir, "CODEX_APP_TOOLS_PIPE_PATH": ""}):
+                self.assertEqual(MODULE.desktop_pipe_candidates(), [pipe])
+            self.assertIsNotNone(MODULE.APP_TOOLS_PIPE_RE.fullmatch(pipe))
+
+    def test_current_inherited_app_pipe_is_supported(self):
+        pipe = r"\\.\pipe\codex-app-tools-38409252-3fad-41d5-bb87-4973eafc3849"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(MODULE.os.environ, {"LOCALAPPDATA": temp_dir, "CODEX_APP_TOOLS_PIPE_PATH": pipe}):
+                self.assertEqual(MODULE.desktop_pipe_candidates(), [pipe])
+
     def test_native_transport_includes_current_app_caller_metadata(self):
         def current_app(_argv, **options):
             request = json.loads(options['input'])['request']
