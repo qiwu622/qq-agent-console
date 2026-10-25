@@ -52,8 +52,11 @@ def session_admission_check(detail, now, scope):
         created = request.get('createdAt')
         if not isinstance(created, (int, float)) or now-created/1000 >= 300:
             stale += 1
-    return {'id': 'session_admission_'+scope, 'ok': stale == 0, 'scopes': [scope],
-            'detail': (f'{scope} 有 {stale} 条审批滞留或时间未知；主执行入口受阻'
+    # Approval is per conversation. Keep the incident visible, but let the
+    # bridge enforce that conversation's admission rather than disabling every
+    # chat in the same scope (which also prevents safe stale-binding recovery).
+    return {'id': 'session_admission_'+scope, 'ok': stale == 0, 'scopes': [],
+            'detail': (f'{scope} 有 {stale} 条审批滞留或时间未知；由桥接按会话隔离处理'
                        if stale else f'{scope} 未发现滞留审批')}
 
 

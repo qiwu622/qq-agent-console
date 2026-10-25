@@ -258,6 +258,7 @@ class CodexBridgeRuntime:
             sid = await self._ensure_session(client, chat, mode, workspace, project, task)
             variable = getattr(self, '_panel_profile', None)
             identity_context = ""
+            confirmed = None
             if variable and variable.get():
                 confirmed = await self._confirm_session_profile(client, sid, mode)
                 acknowledge_profile(self.store.path, mode, variable.get(), sid, session_detail=confirmed)
@@ -265,7 +266,7 @@ class CodexBridgeRuntime:
                 identity_context = self._confirmed_identity_context(variable.get(), confirmed, mode)
             self.store.audit('runtime_stage','session_ready',umo=chat['umo'])
             if '@@QQ_CONTEXT_ENDPOINT@@' in prompt:
-                detail = await session_ops.fetch_session_detail(client,sid)
+                detail = confirmed if confirmed is not None else await session_ops.fetch_session_detail(client,sid)
                 host = str((detail.get('metadata') or {}).get('host') or '')
                 pc_names = {str(self.config.get('pc_machine_name','qq-pc')),str(self.config.get('pc_admin_machine_name','pc-admin'))}
                 endpoint = self.config.get('context_pc_endpoint','http://127.0.0.1:36190') if host in pc_names or mode=='pc_admin' else self.config.get('context_server_endpoint','unix:///run/qq-context/context.sock')
@@ -439,9 +440,13 @@ class CodexBridgeRuntime:
                 machine_matches = await self._session_matches_relay_machine(client, detail, mode)
             except Exception as exc:
                 raise SessionTransitionBlocked('无法确认旧模型会话状态，新配置尚未接管；旧任务和请求保留') from exc
-            if detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
+            retire = getattr(self.store, 'retire_offline_session', None)
+            if retire and retire(chat.get('umo', ''), mode, sid, detail):
+                chat[key] = None
+                sid = None
+            elif detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
                 raise SessionTransitionBlocked('旧模型会话仍在执行、等待审批或状态未知，新配置等待该轮结束；未重放请求')
-            if str(detail.get('model') or '') != route_id or not machine_matches:
+            if sid and (str(detail.get('model') or '') != route_id or not machine_matches):
                 self.store.audit('profile_session_detached', f'mode={mode} sid={sid}', umo=chat['umo'])
                 self.store.set_session(chat['umo'], mode, None)
                 chat[key] = None
@@ -471,7 +476,8 @@ class CodexBridgeRuntime:
                     else:
                         self.store.set_session(chat["umo"], mode, resumed_sid)
                         chat[key] = resumed_sid
-                    await self._apply_session_defaults(client, resumed_sid)
+                    if not route_id or not self._session_uses_defaults(resumed):
+                        await self._apply_session_defaults(client, resumed_sid)
                     return resumed_sid
             except SessionTransitionBlocked:
                 raise
@@ -880,7 +886,11 @@ class CodexBridgeRuntime:
                 )
             except (ValueError, AttributeError, TypeError):
                 pass
-            temporary = bool(re.search(r"\b(?:429|502|503|504)\b", message))
+            # A terminal 429 already exhausted the executor's retries. Re-sending
+            # after another 30/60 seconds ties up the only scope slot and repeats
+            # an expensive request without evidence that the quota has recovered.
+            rate_limited = bool(re.search(r'\b429\b|frequency.limit|rate.limit|too many requests', message, re.I))
+            temporary = bool(re.search(r"\b(?:502|503|504)\b", message)) and not rate_limited
             permanent = bool(re.search(r"insufficient.?quota|quota.{0,30}(?:exceed|exhaust|not enough)|no available channel|no access to model", message, re.I))
             raise CodexTurnError(
                 message, incompatible_history=incompatible and allow_retry and not CodexBridgeRuntime._has_execution(messages),

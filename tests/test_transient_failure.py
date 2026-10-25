@@ -47,7 +47,7 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
             })])
         return caught.exception
 
-    async def test_pre_execution_rate_limit_retries_same_session_after_backoff(self):
+    async def test_pre_execution_rate_limit_does_not_repeat_exhausted_request(self):
         runtime = object.__new__(CodexBridgeRuntime)
         runtime.config = {}
         runtime._request_gate = asyncio.Semaphore(1)
@@ -65,15 +65,15 @@ class TransientFailureTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(runtime_mod.session_ops, "fetch_messages", AsyncMock(return_value=[]), create=True), \
              patch.object(runtime_mod.session_ops, "send_message", send, create=True), \
              patch.object(runtime_mod.asyncio, "sleep", AsyncMock()) as sleep:
-            result = await runtime.run(chat={"umo": "test"}, mode="server", prompt="hello", upload_sources=[])
-        self.assertEqual(result.text, "OK")
-        self.assertEqual(send.await_count, 2)
-        self.assertEqual(send.await_args_list[0].args[1], send.await_args_list[1].args[1])
-        self.assertGreaterEqual(sleep.await_args.args[0], 30)
+            with self.assertRaisesRegex(runtime_mod.CodexTurnError, '429'):
+                await runtime.run(chat={"umo": "test"}, mode="server", prompt="hello", upload_sources=[])
+        send.assert_awaited_once()
+        sleep.assert_not_awaited()
         retries = [call.kwargs for call in runtime._observe.await_args_list if call.kwargs.get('phase') == 'retrying']
-        self.assertEqual(len(retries), 1)
-        self.assertEqual(retries[0]['retryAttempt'], 1)
-        self.assertIsInstance(retries[0]['nextRetryAt'], float)
+        self.assertEqual(retries, [])
+
+    def test_frequency_limit_without_http_status_is_not_retried(self):
+        self.assertFalse(self.failure('usage exceeds frequency limit').retryable)
 
     async def test_no_replay_after_tool_execution_or_partial_reply(self):
         for kind in ("tool-call", "tool-call-result", "message"):

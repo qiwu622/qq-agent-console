@@ -167,6 +167,42 @@ class BridgeStore:
             row = db.execute("SELECT * FROM admin_bindings WHERE umo=?", (umo,)).fetchone()
         return dict(row) if row else {"umo": umo, "project_id": None, "task_id": None}
 
+    def retire_offline_session(self, umo, mode, sid, detail, *, now=None):
+        """Detach an abandoned binding, without approving/aborting/replaying it.
+
+        Offline alone is insufficient: no known task may be executable or have
+        a live lease. Old waiting/blocked tasks keep their records and session
+        references, but do not own the next chat. Missing evidence fails closed.
+        """
+        now = time.time() if now is None else now
+        column = {'server': 'admin_session_id', 'normal': 'public_session_id'}.get(mode)
+        if not column or not sid or detail.get('active') is not False or detail.get('thinking') is not False:
+            return False
+        pending = (detail.get('agentState') or {}).get('requests') or {}
+        unresolved = [r for r in pending.values()
+                      if r.get('status') not in ('approved', 'denied', 'cancelled', 'completed')]
+        if not unresolved or any(not isinstance(r.get('createdAt'), (int, float))
+                                 or not 0 < r['createdAt'] / 1000 <= now - 300 for r in unresolved):
+            return False
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                rows = db.execute('SELECT status,updated_at,lease_until FROM tracked_tasks WHERE session_id=?',
+                                  (sid,)).fetchall()
+            except sqlite3.OperationalError:
+                return False
+            if not rows or any(r['status'] not in ('waiting', 'blocked', 'completed', 'failed', 'cancelled', 'interrupted')
+                               or r['updated_at'] is None or r['updated_at'] > now - 300
+                               or r['lease_until'] is None or r['lease_until'] > now for r in rows):
+                return False
+            changed = db.execute(f'UPDATE chats SET {column}=NULL,updated_at=? WHERE umo=? AND {column}=?',
+                                 (int(now), umo, sid)).rowcount
+            if changed:
+                db.execute('INSERT INTO audit_log(sent_at,umo,sender_id,action,detail) VALUES(?,?,?,?,?)',
+                           (int(now), umo, '', 'offline_session_detached',
+                            f'mode={mode} sid={sid}; nonexecuting tasks and old approval retained; no replay'))
+            return bool(changed)
+
     def select_admin_project(self, umo: str, project_id: str) -> dict | None:
         now = time.time_ns()
         with self._connect() as db:

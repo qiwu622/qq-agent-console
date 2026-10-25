@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from infra.ops_guard.host_agent import task_upstream_checks, session_admission_check, bridge_session_checks
+from infra.ops_guard.monitor import build_snapshot
 
 
 class TaskHealthTests(unittest.TestCase):
@@ -46,6 +47,7 @@ class TaskHealthTests(unittest.TestCase):
         check = session_admission_check(d, 1000, 'admin')
         self.assertFalse(check['ok'])
         self.assertNotIn('secret', str(check))
+        self.assertEqual(check['scopes'], [])  # One chat cannot disable all admin chats.
 
     def test_new_approval_or_settled_request_does_not_trigger_failover(self):
         for request in [{'createdAt': 990000}, {'createdAt': 600000, 'status': 'approved'}]:
@@ -55,6 +57,15 @@ class TaskHealthTests(unittest.TestCase):
     def test_unknown_approval_age_is_not_reported_healthy(self):
         self.assertFalse(session_admission_check(
             {'agentState': {'requests': {'r': {}}}}, 1000, 'admin')['ok'])
+
+    def test_stale_approval_is_reported_without_routing_other_chats_to_standby(self):
+        state = {}
+        check = session_admission_check({'agentState': {'requests': {'r': {}}}}, 1000, 'admin')
+        host = {'name': 'test', 'reachable': True, 'checks': [check]}
+        for at in range(3):
+            snapshot = build_snapshot(state, [host], at)
+        self.assertEqual(snapshot['primary_down'], {'admin': False, 'public': False})
+        self.assertEqual(len(snapshot['incidents']), 1)
 
     def test_idle_or_archived_session_recovers(self):
         self.assertTrue(session_admission_check(

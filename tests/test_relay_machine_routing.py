@@ -155,6 +155,29 @@ class RelayMachineRouting(unittest.IsolatedAsyncioTestCase):
         value._apply_session_defaults.assert_not_called()
         spawn.assert_not_called()
 
+    async def test_resume_with_confirmed_defaults_skips_two_setting_writes(self):
+        value = runtime()
+        value._apply_session_defaults = AsyncMock()
+        inactive = session(); inactive['active'] = False
+        chat = {'umo': 'chat', 'public_session_id': 'old-relay'}
+        with patch.object(runtime_mod.session_ops, 'fetch_machines', AsyncMock(return_value=MACHINES), create=True), \
+             patch.object(runtime_mod.session_ops, 'fetch_session_detail', AsyncMock(side_effect=[inactive, session()]), create=True), \
+             patch.object(runtime_mod.session_ops, 'resume_session', AsyncMock(return_value=(True, 'ok', 'resumed')), create=True):
+            self.assertEqual(await value._ensure_session(None, chat, 'normal', '/workspace'), 'resumed')
+        value._apply_session_defaults.assert_not_awaited()
+
+    async def test_resume_with_changed_effort_still_applies_settings(self):
+        value = runtime()
+        value._apply_session_defaults = AsyncMock()
+        inactive = session(); inactive['active'] = False
+        resumed = session(); resumed['modelReasoningEffort'] = 'high'
+        chat = {'umo': 'chat', 'public_session_id': 'old-relay'}
+        with patch.object(runtime_mod.session_ops, 'fetch_machines', AsyncMock(return_value=MACHINES), create=True), \
+             patch.object(runtime_mod.session_ops, 'fetch_session_detail', AsyncMock(side_effect=[inactive, resumed]), create=True), \
+             patch.object(runtime_mod.session_ops, 'resume_session', AsyncMock(return_value=(True, 'ok', 'resumed')), create=True):
+            self.assertEqual(await value._ensure_session(None, chat, 'normal', '/workspace'), 'resumed')
+        value._apply_session_defaults.assert_awaited_once_with(None, 'resumed')
+
     async def test_relay_spawn_uses_server_tool_endpoint_in_real_run(self):
         for server_endpoint in ('unix:///run/qq-context/context.sock', 'http://172.21.0.1:6192'):
             value = runtime()
@@ -168,7 +191,7 @@ class RelayMachineRouting(unittest.IsolatedAsyncioTestCase):
             with self.subTest(endpoint=server_endpoint), \
                  patch.object(runtime_mod, 'acknowledge_profile', Mock()), \
                  patch.object(runtime_mod.session_ops, 'fetch_machines', AsyncMock(return_value=MACHINES), create=True), \
-                 patch.object(runtime_mod.session_ops, 'fetch_session_detail', AsyncMock(return_value=session()), create=True), \
+                 patch.object(runtime_mod.session_ops, 'fetch_session_detail', AsyncMock(return_value=session()), create=True) as detail_calls, \
                  patch.object(runtime_mod.session_ops, 'spawn_session', AsyncMock(return_value=(True, 'ok', 'relay')), create=True) as spawn, \
                  patch.object(runtime_mod.session_ops, 'rename_session', AsyncMock(), create=True), \
                  patch.object(runtime_mod.session_ops, 'fetch_messages', AsyncMock(return_value=[]), create=True), \
@@ -181,6 +204,8 @@ class RelayMachineRouting(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('@@QQ_CONTEXT_ENDPOINT@@', send.call_args.args[2])
             self.assertNotIn('127.0.0.1:36190', send.call_args.args[2])
             self.assertEqual(value.config['pc_machine_name'], 'qq-pc')
+            # Endpoint selection reuses this turn's confirmed identity snapshot.
+            self.assertEqual(detail_calls.await_count, 1)
 
     async def test_matching_alias_on_wrong_machine_cannot_be_confirmed_or_submitted(self):
         for detail in (session('qq-pc', 'pc-id'), session('qq-public', 'pc-id'),
