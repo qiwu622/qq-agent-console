@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import math
 import logging
 import os
 import time
@@ -221,15 +222,22 @@ class Gateway:
         if event.get('post_type') == 'meta_event' and event.get('meta_event_type') == 'lifecycle':
             self.lifecycle = event
         key = message_key(event) if event.get('post_type') == 'message' else None
+        if key:
+            try:
+                sent = float(event.get('time', time.time()))
+                fresh = math.isfinite(sent) and abs(time.time() - sent) <= 180
+            except (ValueError, TypeError):
+                fresh = False
+            # Reconnect backlogs must not start old user work in either lane.
+            if not fresh:
+                if self.journal.claim(key, 'ingress'):
+                    self.journal.mark(key, 'expired_not_replayed')
+                return
         admin = (event.get('message_type') == 'private' and event.get('sub_type') in ('friend', None)
                  and str(event.get('user_id')) == str(self.c['admin_id']))
         command = admin and text_of(event) in ('运维状态', '/运维 状态', '/ops status', '服务器巡检', '运维分析')
         if key and (command or (not self.primary_ready(event) and addressed(event, self.c))):
             if not self.journal.claim(key, 'standby'):
-                return
-            # No automatic execution of delayed messages after a reconnect.
-            if abs(time.time() - float(event.get('time', time.time()))) > 180:
-                self.journal.mark(key, 'expired_not_replayed')
                 return
             window = (event.get('message_type'), str(event.get('group_id', '')), str(event.get('user_id')))
             rate = self.rate[window]

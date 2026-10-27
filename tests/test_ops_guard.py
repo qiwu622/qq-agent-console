@@ -100,6 +100,20 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await self.g.event(event());await self.g.event(event())
         ws.send_json.assert_awaited_once();self.g.answer.assert_not_awaited()
 
+    async def test_reconnect_does_not_forward_old_messages_even_when_primary_healthy(self):
+        ws=AsyncMock();ws.closed=False;self.g.primary=ws;self.g.answer=AsyncMock()
+        e=event();e['time']=time.time()-3600
+        await self.g.event(e);await self.g.event(e)
+        ws.send_json.assert_not_awaited();self.g.answer.assert_not_awaited()
+        self.assertEqual(self.g.journal.db.execute('SELECT state FROM messages').fetchone()[0], 'expired_not_replayed')
+
+    async def test_invalid_timestamp_cannot_bypass_reconnect_filter(self):
+        ws=AsyncMock();ws.closed=False;self.g.primary=ws
+        for i,timestamp in enumerate(('bad',float('nan'),float('inf'),None)):
+            e=event(100+i);e['time']=timestamp
+            await self.g.event(e)
+        ws.send_json.assert_not_awaited()
+
     async def test_primary_send_uncertain_never_falls_back(self):
         ws=AsyncMock();ws.closed=False;ws.send_json.side_effect=ConnectionError();self.g.primary=ws
         self.g.answer=AsyncMock()
