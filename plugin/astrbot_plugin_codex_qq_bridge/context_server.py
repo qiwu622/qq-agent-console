@@ -29,7 +29,7 @@ class ScopedContextServer:
         store: BridgeStore,
         host: str,
         port: int,
-        max_file_mb: int = 10,
+        max_file_mb: int = 100,
         tool_lister: Callable[[str], Awaitable[list[dict]]] | None = None,
         tool_caller: Callable[[str, str, dict], Awaitable[dict]] | None = None,
         health_reader: Callable[[str], Awaitable[dict]] | None = None,
@@ -38,7 +38,7 @@ class ScopedContextServer:
         self.store = store
         self.host = host
         self.port = int(port)
-        self.max_bytes = max(1, min(int(max_file_mb), 10)) * 1024 * 1024
+        self.max_bytes = max(1, min(int(max_file_mb), 100)) * 1024 * 1024
         self.tool_lister = tool_lister
         self.tool_caller = tool_caller
         self.health_reader = health_reader

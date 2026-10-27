@@ -15,7 +15,7 @@ import urllib.parse
 
 SOCKET=os.environ.get('QQ_CONTEXT_SOCKET','/run/qq-context/context.sock')
 ENDPOINT=os.environ.get('QQ_CONTEXT_ENDPOINT','')
-MAX_BYTES=10*1024*1024
+MAX_BYTES=100*1024*1024
 
 
 def request(token,path,payload=None):
@@ -42,7 +42,7 @@ def request(token,path,payload=None):
         raw=response.read(MAX_BYTES+1)
         if response.status>=400:
             raise RuntimeError(f'QQ context HTTP {response.status}: '+raw[:1500].decode('utf8','replace').replace(token,'[token]'))
-        if len(raw)>MAX_BYTES:raise ValueError('QQ attachment exceeds 10 MiB')
+        if len(raw)>MAX_BYTES:raise ValueError('QQ attachment exceeds 100 MiB')
         return raw,response.getheader('Content-Type','application/octet-stream').split(';')[0]
     finally:conn.close()
 

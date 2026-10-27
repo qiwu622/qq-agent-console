@@ -2,6 +2,7 @@
 import asyncio
 import json
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,42 @@ from astrbot_plugin_codex_qq_bridge.store import BridgeStore
 
 
 class AttachmentArchiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_100_mib_download_archive_and_cli_are_complete(self):
+        limit=100*1024*1024
+        with tempfile.TemporaryDirectory() as tmp:
+            store=BridgeStore(str(Path(tmp)/'bridge.db'));store.ensure_chat('a','private','a')
+            async def cdn(request):
+                response=web.StreamResponse(headers={'Content-Length':str(limit),'Content-Type':'application/octet-stream'})
+                await response.prepare(request)
+                for _ in range(100):await response.write(b'x'*1024*1024)
+                await response.write_eof();return response
+            app=web.Application();app.router.add_get('/file',cdn)
+            worker=ScopedContextServer(store,'127.0.0.1',0)
+            self.assertEqual(worker.max_bytes,limit)
+            async with TestClient(TestServer(app)) as remote:
+                store.add_message(umo='a',message_id='large',sender_id='a',sender_name='a',sent_at=1,text='large',
+                    attachments=[{'kind':'url','url':str(remote.make_url('/file')),'name':'large.bin'}])
+                aid=store.message_detail('a','large')['attachments'][0]['id']
+                async with aiohttp.ClientSession() as http:
+                    worker._http=http
+                    raw,_=await worker._cache_remote(store.attachment_source('a',aid))
+                self.assertEqual(len(raw),limit);del raw
+            path=Path(store.attachment_source('a',aid)['source']['path'])
+            self.assertEqual(path.stat().st_size,limit)
+            server=web.Application();server.router.add_get('/v1/attachments/{attachment_id}',worker.attachment)
+            async with TestClient(TestServer(server)) as client:
+                cli=Path(__file__).resolve().parents[1]/'infra/qq-context'
+                proc=await asyncio.create_subprocess_exec(sys.executable,str(cli),'--endpoint',str(client.make_url('')).rstrip('/'),
+                    '--token',store.issue_context_token('a'),'download',aid,'--output','result.bin',cwd=tmp,
+                    stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+                _,err=await proc.communicate()
+                self.assertEqual(proc.returncode,0,err.decode())
+            self.assertEqual((Path(tmp)/'result.bin').stat().st_size,limit)
+            with (Path(tmp)/'result.bin').open('rb') as f:
+                for _ in range(100):self.assertEqual(f.read(1024*1024),b'x'*1024*1024)
+            with path.open('ab') as f:f.write(b'x')
+            with self.assertRaises(web.HTTPRequestEntityTooLarge):worker._read_safe_path(str(path))
+
     async def test_expired_cdn_is_served_from_durable_scoped_copy_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=BridgeStore(str(Path(tmp)/'bridge.db'))

@@ -201,9 +201,9 @@
     "hint": "仅适用于 QQ 3498083910 的私聊电脑/服务器管理会话"
   },
   "max_file_mb": {
-    "description": "单个收发附件大小上限（最大 10 MiB）",
+    "description": "单个收发附件大小上限（最大 100 MiB）",
     "type": "int",
-    "default": 10
+    "default": 100
   },
   "private_live_inbox": {
     "description": "私聊使用持久收件箱接收连续图片、补充和继续，不因排队过期丢弃",

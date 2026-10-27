@@ -105,7 +105,7 @@ class CodexBridgeRuntime:
         self._http: aiohttp.ClientSession | None = None
         # Independent lanes prevent public work from starving administrator requests.
         self._request_gates = {'normal': asyncio.Semaphore(1), 'admin': asyncio.Semaphore(1)}
-        self.max_file_bytes = max(1, min(int(config.get("max_file_mb", 10)), 10)) * 1024 * 1024
+        self.max_file_bytes = max(1, min(int(config.get("max_file_mb", 100)), 100)) * 1024 * 1024
 
     async def start(self):
         await asyncio.gather(self.admin_client.init(), self.public_client.init())

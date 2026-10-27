@@ -161,7 +161,7 @@ class CodexQQBridgePlugin(Star):
             self.store,
             str(config.get("context_listen_host", "0.0.0.0")),
             int(config.get("context_listen_port", 6190)),
-            int(config.get("max_file_mb", 10)),
+            int(config.get("max_file_mb", 100)),
             tool_lister=self._list_qq_tools,
             tool_caller=self._call_qq_tool,
             health_reader=lambda platform_id: probe_transport(self.context, platform_id),
@@ -2346,8 +2346,8 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
                     if path.is_file() and root not in path.parents:
                         suffix = path.suffix if len(path.suffix) <= 12 else ""
                         target = root / f"{int(now)}-{uuid.uuid4().hex[:12]}{suffix}"
-                        if path.stat().st_size > 10*1024*1024 or shutil.disk_usage(root).free < 1024**3:
-                            item['_archive_error']='文件超过10MiB或可用磁盘不足1GiB，尚未持久保存'
+                        if path.stat().st_size > max(1,min(int(self.config.get("max_file_mb",100)),100))*1024*1024 or shutil.disk_usage(root).free < 1024**3:
+                            item['_archive_error']='文件超过当前大小上限或可用磁盘不足1GiB，尚未持久保存'
                             result.append(item)
                             continue
                         # copy2 preserves the source's old mtime and made the
