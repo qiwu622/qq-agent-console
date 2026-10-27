@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.ps1 text eol=crlf
+infra/qq-context text eol=lf
+infra/qq-context-mcp.py text eol=lf
