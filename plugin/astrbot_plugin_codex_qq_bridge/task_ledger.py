@@ -61,6 +61,8 @@ class TaskLedger:
                 db.execute('ALTER TABLE tracked_tasks ADD COLUMN conversation_archived_at REAL NOT NULL DEFAULT 0')
             if 'conversation_archive_reason' not in columns:
                 db.execute("ALTER TABLE tracked_tasks ADD COLUMN conversation_archive_reason TEXT NOT NULL DEFAULT ''")
+            if 'record_kind' not in columns:
+                db.execute("ALTER TABLE tracked_tasks ADD COLUMN record_kind TEXT NOT NULL DEFAULT 'task'")
 
     @contextmanager
     def db(self):
@@ -74,7 +76,7 @@ class TaskLedger:
             db.close()
 
     def create(self, *, umo, owner, title, mode, backend='hapi', parent_id=None,
-               related_id=None, notify_umo='', external=False, session_id='', turn_id='', workspace=''):
+               related_id=None, notify_umo='', external=False, session_id='', turn_id='', workspace='', record_kind='task'):
         now = self.clock()
         task_id = uuid.uuid4().hex[:12]
         with self.db() as db:
@@ -82,11 +84,11 @@ class TaskLedger:
                 raise ValueError('parent task must belong to this window')
             db.execute('''INSERT INTO tracked_tasks
               (id,umo,owner,title,parent_id,related_id,backend,mode,status,session_id,turn_id,workspace,
-               created_at,updated_at,activity_at,report_at,notify_umo,external)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+               created_at,updated_at,activity_at,report_at,notify_umo,external,record_kind)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
               (task_id, umo, str(owner), safe_text(title, 120) or '附件处理', parent_id, related_id,
                backend, mode, 'running' if external else 'queued', session_id, turn_id, workspace,
-               now, now, now, now, notify_umo, int(external)))
+               now, now, now, now, notify_umo, int(external),record_kind))
         return self.get(task_id, umo)
 
     def get(self, task_id, umo=None):
@@ -95,8 +97,8 @@ class TaskLedger:
                               (task_id, umo) if umo else (task_id,)).fetchall()
         return dict(rows[0]) if rows else None
 
-    def list(self, umo=None, *, active=False, limit=30, query=''):
-        clauses, args = [], []
+    def list(self, umo=None, *, active=False, limit=30, query='', include_conversations=False):
+        clauses, args = ([] if include_conversations else ["record_kind='task'"]), []
         if umo:
             clauses.append('umo=?'); args.append(umo)
         if active:
@@ -215,7 +217,7 @@ class TaskLedger:
 
     def report_candidates(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE conversation_archived_at=0 AND notify_umo<>'' AND (status IN ('queued','running','waiting','delegated','recovering') OR terminal_notified=0) ORDER BY created_at LIMIT 200")]
+            return [dict(r) for r in db.execute("SELECT * FROM tracked_tasks WHERE record_kind='task' AND conversation_archived_at=0 AND notify_umo<>'' AND (status IN ('queued','running','waiting','delegated','recovering') OR terminal_notified=0) ORDER BY created_at LIMIT 200")]
 
     def put_knowledge(self, umo, owner, title, value, *, kind='fact', source='用户明确保存', expected_version=None):
         if kind not in {'fact','preference','project','document'}:
@@ -237,6 +239,7 @@ class TaskLedger:
             db.execute('INSERT OR REPLACE INTO knowledge_entries VALUES(?,?,?,?,?,?,?,?,?)',
                        (item_id,umo,title,kind,encoded,safe_text(source,500),str(owner),version,now))
             db.execute('INSERT INTO knowledge_versions VALUES(?,?,?,?,?)', (item_id,version,encoded,safe_text(source,500),now))
+            self._invalidate_memory(db,umo)
         return {'id':item_id,'title':title,'version':version}
 
     def knowledge(self, umo, query='', limit=20):
@@ -253,4 +256,11 @@ class TaskLedger:
                 return False
             db.execute('DELETE FROM knowledge_versions WHERE entry_id=?', (item_id,))
             db.execute('DELETE FROM knowledge_entries WHERE id=?', (item_id,))
+            self._invalidate_memory(db,umo)
         return True
+
+    @staticmethod
+    def _invalidate_memory(db,umo):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_memory_generations'").fetchone():
+            db.execute('INSERT INTO conversation_memory_generations VALUES(?,1) '
+                       'ON CONFLICT(umo) DO UPDATE SET generation=generation+1',(umo,))

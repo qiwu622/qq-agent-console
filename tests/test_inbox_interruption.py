@@ -81,7 +81,7 @@ class InboxInterruptionTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin._group_reply(event.unified_msg_origin, inbox,
             {'message_id': '1', 'reply_id': 'ask', 'kind': 'needs_input', 'text': '请发图片。'})
         await self.interrupt(actor)
-        self.assertEqual(state.list(event.unified_msg_origin)[0]['status'], 'waiting')
+        self.assertEqual(state.list(event.unified_msg_origin, include_conversations=True)[0]['status'], 'waiting')
         self.assertEqual(len(event.sent), 1)
 
     async def test_delivered_final_without_terminal_stays_inspectable(self):
@@ -113,7 +113,7 @@ class InboxInterruptionTests(unittest.IsolatedAsyncioTestCase):
         state = self.plugin._conversation_state()
         await self.interrupt(actor)
         self.assertEqual(len(state.rows(event.unified_msg_origin)), 1)
-        self.assertEqual(state.list(event.unified_msg_origin)[0]['status'], 'queued')
+        self.assertEqual(state.list(event.unified_msg_origin, include_conversations=True)[0]['status'], 'queued')
         self.assertFalse(self.calls or event.sent)
 
     async def test_unhandled_dispatch_failure_retires_observed_work(self):
@@ -125,7 +125,7 @@ class InboxInterruptionTests(unittest.IsolatedAsyncioTestCase):
         event, actor, state = await self.start()
         self.release.set()
         await asyncio.wait_for(actor, 2)
-        task = state.list(event.unified_msg_origin)[0]
+        task = state.list(event.unified_msg_origin, include_conversations=True)[0]
         self.assertEqual(task['status'], 'blocked')
         self.assertIn('simulated local dispatch failure', task['error'])
         self.assertEqual(state.rows(event.unified_msg_origin), [])

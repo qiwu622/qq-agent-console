@@ -23,6 +23,12 @@ Send a request in QQ, add images or follow-up instructions while it runs, and in
 - **Explicit outcomes:** progress, requests for input, blocked tasks, and final results are distinct. Sending text or losing a connection does not by itself complete a task.
 - **Immediate task queries:** `/bot help`, `/bot mine`, and `/bot task <id>` read saved task state without waiting for the execution slot or consuming follow-up collection capacity. Task completion and the final QQ delivery receipt are shown separately. [Chat commands (Chinese)](docs/chat-commands.md)
 
+### Searchable memory and attachment retention
+
+Each group or private conversation has scoped memory: recent messages, older excerpts, relevant history, and explicitly saved facts. Agents can use `qq_memory_search` and `qq_memory_read` to follow sources, or exclude a user's own sources when explicitly asked to forget. Local extractive compression requires no additional model calls. Casual chat remains auditable without appearing as work in task lists. [Design and boundaries](docs/adr/0002-conversation-memory.md)
+
+QQ attachment links are archived in the background when possible. Saved copies remain readable with fresh session credentials after the original link expires, and receiving another file does not delete older copies. The per-file limit is 10MiB; archiving stops below 1GiB free disk space and records failures. Previously lost files are not automatically recovered.
+
 ### A console for operating the bot
 
 The interface defaults to **light mode**, with an optional **cyberpunk dark mode**. Content and navigation scroll independently while the header stays in place. Small-screen dialogs keep their controls reachable, and task filters survive navigation and refresh.

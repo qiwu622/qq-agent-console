@@ -58,7 +58,7 @@ class EmojiReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(image_chains), 1)
         if group:
             self.assertEqual(image_chains[0].chain[0].id, '1')
-        task = self.plugin._conversation_state().list(event.unified_msg_origin)[0]
+        task = self.plugin._conversation_state().list(event.unified_msg_origin, include_conversations=True)[0]
         self.assertEqual(task['status'], 'blocked' if lose_receipt else 'completed')
         if not lose_receipt:
             self.assertEqual(len(event.sent), 2 if text else 1)

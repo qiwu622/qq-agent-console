@@ -38,7 +38,7 @@ class ReceiptFlowTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.runtime.run = run
         await self.submit(event)
         state = self.plugin._conversation_state()
-        return state, state.list(event.unified_msg_origin)[0]
+        return state, state.list(event.unified_msg_origin, include_conversations=True)[0]
 
     async def test_malformed_ack_never_completes_or_causes_another_send(self):
         responses = (None, {}, {'id': 'not-a-message-id'}, {'message_id': ''},
@@ -97,7 +97,7 @@ class ReceiptFlowTests(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         await actor
         state = self.plugin._conversation_state()
-        tasks = {t['owner']: t for t in state.list(bad.unified_msg_origin)}
+        tasks = {t['owner']: t for t in state.list(bad.unified_msg_origin, include_conversations=True)}
         self.assertEqual(tasks[bad.sender]['status'], 'blocked')
         self.assertEqual(tasks[good.sender]['status'], 'completed')
         self.assertEqual([len(e.transport_calls) for e in (bad, good)], [1, 1])

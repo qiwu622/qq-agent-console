@@ -17,7 +17,7 @@ def build_prompt(store, *, mode='server', text='你是什么模型？'):
     chat = store.ensure_chat('identity:' + mode, 'private', 'synthetic-peer')
     store.add_message(umo=chat['umo'], message_id='m1', sender_id='synthetic-user', sender_name='synthetic',
                       sent_at=1, text=text, attachments=[])
-    chat['_group_inbox'] = SimpleNamespace(items={'m1': {'text': text}})
+    chat['_group_inbox'] = SimpleNamespace(items={'m1': {'text': text}}, pending=lambda:[{'text':text}])
     plugin = Plugin.__new__(Plugin)
     plugin.config, plugin.store = {}, store
     plugin._load_persona = lambda: ''

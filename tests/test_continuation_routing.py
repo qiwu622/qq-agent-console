@@ -120,7 +120,7 @@ class ContinuationStateTests(unittest.TestCase):
         self.assertEqual(len(self.state.required_attachments(self.state.item(row)['task_id'])), 1)
 
     def test_closed_task_is_not_reopened_by_bare_continue(self):
-        root = self.message('closed', text='已经结束的目标')
+        root = self.message('closed', text='检查服务器负载')
         task = self.state.admit(root)['task_id']
         self.state.mark(root, 'completed')
         row = self.message('continue', text='继续')

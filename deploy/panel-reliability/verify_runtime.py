@@ -71,6 +71,9 @@ def production_prompt_builder(path, config, store, instruction):
     exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])),
                  str(path), 'exec'), namespace)
     holder = types.SimpleNamespace(config=config, store=store)
+    from astrbot_plugin_codex_qq_bridge.conversation_state import ConversationState
+    conversation_state=ConversationState(store.path)
+    holder._conversation_state=lambda:conversation_state
     holder._load_persona = types.MethodType(namespace['_load_persona'], holder)
     return types.MethodType(namespace['_build_prompt'], holder)
 

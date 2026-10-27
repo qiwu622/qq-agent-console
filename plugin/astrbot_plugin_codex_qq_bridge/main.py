@@ -281,21 +281,28 @@ class CodexQQBridgePlugin(Star):
         mentioned = self._mentions_bot(event)
         dispatch = should_dispatch(scope, mentioned=mentioned, event=event)
         watch = self._conversation_state().active_watch(umo, sender_id) if scope == 'group' else None
+        live_inbox=getattr(self,'_group_inboxes',{}).get(umo)
+        live_followup=bool(scope=='group' and not watch and live_inbox and not live_inbox.closed and any(
+            x['sender_id']==sender_id and not x.get('proposed_final') and time.monotonic()-x['arrived']<300
+            for x in live_inbox.pending()))
         if watch:
             dispatch = True
+        if live_followup:dispatch=True
         if (dispatch and not clean_text.startswith(('/hapi', '/qts'))) or should_block_unmentioned_group(scope, mentioned, event, clean_text):
             event.stop_event()
         # WAL commits may stall on disk I/O. Preserve arrival order without blocking
         # heartbeats, model polling and QQ sockets on the event-loop thread.
         async with self._ingest_lock:
             recording = asyncio.create_task(asyncio.to_thread(
-                self._record_incoming, event, umo, scope, peer_id, sender_id, clean_text, sources, dispatch,
+                self._record_incoming, event, umo, scope, peer_id, sender_id, clean_text, sources, dispatch, live_followup,
             ))
             try:
                 chat, message_row_id, claimed, dispatch = await asyncio.shield(recording)
             except asyncio.CancelledError:
                 await recording  # Do not release the ordering lock while its write is still running.
                 raise
+        if sources and hasattr(self,'context_server'):
+            self.context_server.prefetch_message(umo,message_row_id)
         if not dispatch:
             if should_block_unmentioned_group(scope, mentioned, event, clean_text):
                 event.stop_event()
@@ -691,6 +698,9 @@ class CodexQQBridgePlugin(Star):
 
     async def _list_qq_tools(self, umo):
         tools = await self.qq_tool_bridge.list_tools(umo)
+        if self.config.get('conversation_memory_enabled',True):
+            from .task_tools import TASK_TOOLS
+            tools += [t for t in TASK_TOOLS if t['name'].startswith(('qq_memory_','qq_knowledge_'))]
         if umo not in self._group_inboxes:
             return tools
         tools = json.loads(json.dumps(tools))
@@ -1045,7 +1055,7 @@ class CodexQQBridgePlugin(Star):
                     status="running",
                     progress="任务已接收，准备连接电脑",
                 )
-            prompt = self._build_prompt(chat, sender_id, text, token, mode, project, task)
+            prompt = await asyncio.to_thread(self._build_prompt, chat, sender_id, text, token, mode, project, task)
             chat['_user_goal']=text
             chat['_context_token']=token
             result = await self.runtime.run(
@@ -1218,7 +1228,10 @@ class CodexQQBridgePlugin(Star):
                 return cached
             context_token = self._tool_event.set(event)
             try:
-                result = await self.qq_tool_bridge.call_tool(umo, name, arguments, event_override=event)
+                if name.startswith(('qq_memory_','qq_knowledge_')):
+                    result = await self._call_memory_tool(umo,name,arguments,event,origin['task_id'])
+                else:
+                    result = await self.qq_tool_bridge.call_tool(umo, name, arguments, event_override=event)
             finally:
                 self._tool_event.reset(context_token)
             result = await self._materialize_tool_images(umo,event,result)
@@ -1229,7 +1242,10 @@ class CodexQQBridgePlugin(Star):
             else:
                 self._conversation_state().tool_result(origin['task_id'],operation,result)
         else:
-            result = await self.qq_tool_bridge.call_tool(umo, name, arguments)
+            if name.startswith(('qq_memory_','qq_knowledge_')):
+                result = await self._call_memory_tool(umo,name,arguments,event)
+            else:
+                result = await self.qq_tool_bridge.call_tool(umo, name, arguments)
         sender_id = str(event.get_sender_id() or "") if event else ""
         self.store.audit(
             "qq_tool_called",
@@ -1291,6 +1307,14 @@ class CodexQQBridgePlugin(Star):
                     # retain a child and may never turn the parent into success.
                     state.update(child['id'],status='blocked',error=sanitise_error(exc,300))
         return result
+
+    async def _call_memory_tool(self, umo, name, arguments, event, task_id=''):
+        from .task_tools import TaskTools
+        if not self.config.get('conversation_memory_enabled',True):
+            raise RuntimeError('当前窗口未启用记忆库')
+        tools=TaskTools(self._conversation_state(),lambda scope:event if scope==umo else None,
+                        lambda scope:task_id,lambda event:False)
+        return await tools.call_tool(umo,name,arguments)
 
     @staticmethod
     def _desktop_monitor_is_live(task) -> bool:
@@ -1921,6 +1945,19 @@ class CodexQQBridgePlugin(Star):
         while len(history) > 16000 and len(compact) > 1:
             compact.pop(0)
             history = json.dumps(compact, ensure_ascii=False)
+        if self.config.get('conversation_memory_enabled', True):
+            # Run through the same scoped database as tasks, on the caller's
+            # ingress boundary; later messages enter through the insertion pump.
+            inbox=chat.get('_group_inbox')
+            query=' '.join(x['text'] for x in inbox.pending()) if inbox else text
+            memory=self._conversation_state().memory
+            chat['_memory_generation']=memory.generation(chat['umo'])
+            history=memory.context(chat['umo'],query,
+                max_row_id=chat.get('_message_row_id'),
+                budget=int(self.config.get('conversation_memory_budget',8000)))
+            chat['_memory_rebase']=memory.needs_rebase(chat['umo'],mode,
+                chat.get('admin_session_id' if mode=='server' else 'public_session_id'),
+                max_turns=max(4,min(int(self.config.get('conversation_memory_session_turns',12)),50)))
         endpoint = '@@QQ_CONTEXT_ENDPOINT@@'
         if mode == "server":
             isolation = (
@@ -2167,7 +2204,7 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
             or head.startswith(b"BM")
         )
 
-    def _record_incoming(self, event, umo, scope, peer_id, sender_id, text, sources, dispatch):
+    def _record_incoming(self, event, umo, scope, peer_id, sender_id, text, sources, dispatch, live_followup=False):
         chat = self.store.ensure_chat(umo, scope, peer_id)
         row_id = self._cache_message(event, umo, sender_id, text, self._persist_sources(sources))
         state = self._conversation_state()
@@ -2175,7 +2212,7 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
         direct = should_dispatch(scope, mentioned=self._mentions_bot(event), event=event)
         # Re-check after durable recording: a watch may start or expire while
         # ingestion waits for disk I/O. Only one path admits and counts a message.
-        dispatch = direct or bool(watch)
+        dispatch = direct or bool(watch) or live_followup
         if dispatch and self.store.request_claimed(row_id):
             return chat, row_id, False, dispatch
         live = self.config.get('group_live_inbox',True) if scope=='group' else self.config.get('private_live_inbox',True)
@@ -2299,10 +2336,6 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
         except OSError as exc:
             logger.warning("attachment persist dir unavailable: %s", exc)
             return sources
-        try:
-            retention_days = float(self.config.get("attachment_retention_days", 14) or 14)
-        except (TypeError, ValueError):
-            retention_days = 14.0
         now = time.time()
         result = []
         for source in sources:
@@ -2313,19 +2346,23 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
                     if path.is_file() and root not in path.parents:
                         suffix = path.suffix if len(path.suffix) <= 12 else ""
                         target = root / f"{int(now)}-{uuid.uuid4().hex[:12]}{suffix}"
-                        shutil.copy2(path, target)
+                        if path.stat().st_size > 10*1024*1024 or shutil.disk_usage(root).free < 1024**3:
+                            item['_archive_error']='文件超过10MiB或可用磁盘不足1GiB，尚未持久保存'
+                            result.append(item)
+                            continue
+                        # copy2 preserves the source's old mtime and made the
+                        # old age-based sweeper delete newly received files.
+                        shutil.copyfile(path, target)
                         item["path"] = str(target)
                         item["_original_path"] = str(path)
+                    elif not path.is_file():
+                        item['_archive_error']='收到消息时原附件路径已不存在，尚未持久保存'
             except OSError as exc:
+                item['_archive_error']='附件复制失败，尚未持久保存'
                 logger.warning("attachment persist copy failed: %s", exc)
             result.append(item)
-        try:
-            cutoff = now - max(1.0, retention_days) * 86400
-            for entry in root.iterdir():
-                if entry.is_file() and entry.stat().st_mtime < cutoff:
-                    entry.unlink()
-        except OSError:
-            pass
+        # Retention must account for task/memory references. Receiving another
+        # file is never permission to delete the user's original attachments.
         return result
 
     def _cache_message(self, event, umo: str, sender_id: str, text: str, sources: list[dict]):

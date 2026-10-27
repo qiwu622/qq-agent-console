@@ -16,6 +16,8 @@ from .chat_commands import LABELS, parse_chat_command
 
 FOLLOWUP = re.compile(r'^(?:请继续|继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|(?:对(?:的)?|是的)(?=$|[\s，,。.!！?？:：]))')
 NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)')
+CORRECTION = re.compile(r'^(?:先别|不要|不用|别|改成|更正|补充|刚才|那个|还是|我说的是|第[一二三四五六七八九十\d]+[张个份])')
+WORK_REQUEST = re.compile(r'检查|查看|排查|分析|整理|处理|答题|修复|部署|重启|关机|安装|上传|下载|生成|创建|修改|监控|提醒|定时|帮我查|搜索|查一下|任务|文件|图片|发图|写(?:一|个|份|代码)|发(?:送|给)|删除|取消|停止')
 BARE_CONTINUE = re.compile(r'^(?:请)?(?:继续(?:吧|执行|处理|做)?|接着(?:做|处理|执行)?)[\s。.!！?？]*$')
 
 
@@ -91,6 +93,10 @@ class ConversationState(TaskLedger):
             ''')
             if 'superseded_by' not in {r[1] for r in db.execute('PRAGMA table_info(conversation_inbox)')}:
                 db.execute('ALTER TABLE conversation_inbox ADD COLUMN superseded_by INTEGER')
+            if 'body' not in {r[1] for r in db.execute('PRAGMA table_info(qq_reply_outbox)')}:
+                db.execute("ALTER TABLE qq_reply_outbox ADD COLUMN body TEXT NOT NULL DEFAULT ''")
+        from .conversation_memory import ConversationMemory
+        self.memory = ConversationMemory(path)
 
     def item(self, row_id):
         with self.db() as db:
@@ -111,7 +117,7 @@ class ConversationState(TaskLedger):
     @staticmethod
     def _human_goal(task):
         text=task.get('origin_text') or task['title']
-        return not (text.startswith('[系统唤醒]') or BARE_CONTINUE.fullmatch(message_body(text))
+        return task.get('record_kind','task') == 'task' and not (text.startswith('[系统唤醒]') or BARE_CONTINUE.fullmatch(message_body(text))
                     or conversation_intent(text)=='chat')
 
     def archive_stale_conversations(self, umo=None, sender=None):
@@ -161,18 +167,25 @@ class ConversationState(TaskLedger):
             all_tasks=self._conversation_tasks(db,msg['umo'],msg['sender_id'])
             resumable=[t for t in all_tasks if t['status'] in ('queued','running','waiting','blocked','recovering')]
             candidates=[t for t in resumable if not t['conversation_archived_at'] and self._human_goal(t)]
+            last_turn=next((t for t in all_tasks if t['last_input']),None)
+            chat_continuation=bool(BARE_CONTINUE.fullmatch(body) and last_turn and
+                last_turn.get('record_kind')=='conversation' and not has_files and
+                not any(t['status'] in ('running','recovering') for t in candidates))
             selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',body,re.I)
             if NEW_TASK.search(body):task_id=None
             elif selected:task_id=selected.group(1).lower()
             if task_id and not any(t['id'] == task_id for t in resumable):
                 raise ValueError('无法继续这个编号。只能继续当前窗口中自己的未完成任务；请发送“我的任务”核对。已结束的任务可用“新任务：具体要求”另开目标。')
-            if not task_id and not NEW_TASK.search(body):
-                continuation = bool(FOLLOWUP.search(body) or has_files)
+            if not task_id and not NEW_TASK.search(body) and not chat_continuation:
+                continuation = bool(FOLLOWUP.search(body) or CORRECTION.search(body) or has_files)
                 recent=next((t for t in all_tasks if t['last_input'] and self._human_goal(t)),None)
                 bare=bool(BARE_CONTINUE.fullmatch(body))
-                if bare and recent and recent['status'] in ('completed','cancelled','failed','interrupted') and not has_files:
+                live=[t for t in candidates if t['status'] in ('running','recovering')]
+                if len(live)==1 and continuation:
+                    task_id=live[0]['id']
+                elif bare and recent and recent['status'] in ('completed','cancelled','failed','interrupted') and not has_files:
                     raise ValueError('最近那件事已经结束，当前没有可继续的目标。你想在结果上继续做什么，直接告诉我就行。')
-                if bare and recent and any(t['id']==recent['id'] for t in candidates):
+                elif bare and recent and any(t['id']==recent['id'] for t in candidates):
                     task_id=recent['id']
                 elif len(candidates) == 1:
                     last = candidates[0]
@@ -182,7 +195,7 @@ class ConversationState(TaskLedger):
                         task_id = last['id']
                 elif len(candidates) > 1 and continuation:
                     raise ValueError(continuation_choices(candidates))
-            if not task_id and not has_files and BARE_CONTINUE.fullmatch(body):
+            if not task_id and not has_files and BARE_CONTINUE.fullmatch(body) and not chat_continuation:
                 raise ValueError('当前窗口没有可继续的未完成任务。请直接描述要做的事，或发送“最近任务”查看记录后补充具体要求。')
             target = next((t for t in resumable if t['id']==task_id),None)
             if target and target['status']=='blocked' and BARE_CONTINUE.fullmatch(body):
@@ -190,12 +203,13 @@ class ConversationState(TaskLedger):
                 if re.search(r'\b429\b|限流',target['error'] or '') and remaining > 0:
                     raise ValueError(f'刚才的请求遇到上游限流，暂时不能继续。我保留了原来的目标和进度，请约 {max(1,int(remaining))} 秒后再试；重复发送“继续”不会新建任务或再次调用模型。')
         if task_id is None:
-            task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=body or '处理附件', mode='normal')
+            task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=body or '处理附件', mode='normal',
+                               record_kind='task' if has_files or WORK_REQUEST.search(body) else 'conversation')
             task_id = task['id']
         with self.db() as db:
             db.execute('INSERT OR IGNORE INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,msg['umo'],msg['sender_id'],task_id,self.clock()))
             db.execute("UPDATE conversation_inbox SET superseded_by=? WHERE task_id=? AND message_row_id<? AND superseded_by IS NULL AND state IN ('blocked','waiting')",(row_id,task_id,row_id))
-            db.execute("UPDATE tracked_tasks SET status='queued',updated_at=?,conversation_archived_at=0,conversation_archive_reason='' WHERE id=?", (self.clock(),task_id))
+            db.execute("UPDATE tracked_tasks SET status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END,updated_at=?,conversation_archived_at=0,conversation_archive_reason='' WHERE id=?", (self.clock(),task_id))
         self.event(task_id,'received',f"message_id={msg['message_id']}")
         return self.item(row_id)
 
@@ -255,6 +269,10 @@ class ConversationState(TaskLedger):
             db.execute('INSERT OR REPLACE INTO task_receipts VALUES(?,?,?,?,?)', (task_id,kind,str(reference),str(detail)[:2000],self.clock()))
 
     def begin_tool(self, task_id, name, arguments):
+        if not name.startswith(('qq_memory_', 'qq_knowledge_', 'qq_task_')) and name not in (
+                'qq_list_favorite_emojis','qq_preview_favorite_emoji'):
+            with self.db() as db:
+                db.execute("UPDATE tracked_tasks SET record_kind='task' WHERE id=?",(task_id,))
         key=hashlib.sha256(json.dumps([name,arguments],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         readonly = any(part in name for part in ('_list','_get','_search','_status','_read','_detail')) or name in ('get_message_detail','search_messages')
         if readonly: key=uuid.uuid4().hex
@@ -305,7 +323,11 @@ class ConversationState(TaskLedger):
                 return False
             uncertain=db.execute("SELECT 1 FROM qq_reply_outbox WHERE umo=? AND task_id=? AND state='sending'",(umo,task_id)).fetchone()
             if uncertain:raise RuntimeError('此任务存在未确认的 QQ 发送；更换 reply_id 也不能重发，请先核对回执')
-            db.execute('INSERT INTO qq_reply_outbox(umo,task_id,message_id,reply_id,identity,kind,state,created_at) VALUES(?,?,?,?,?,?,?,?)', (*key,digest,kind,'sending',self.clock()))
+            try:
+                body=safe_text(json.loads(identity).get('text',''),12000)
+            except (ValueError,TypeError,AttributeError):
+                body=''
+            db.execute('INSERT INTO qq_reply_outbox(umo,task_id,message_id,reply_id,identity,kind,state,created_at,body) VALUES(?,?,?,?,?,?,?,?,?)', (*key,digest,kind,'sending',self.clock(),body))
         return True
 
     def sent_reply(self, umo, task_id, message_id, reply_id, receipt=''):

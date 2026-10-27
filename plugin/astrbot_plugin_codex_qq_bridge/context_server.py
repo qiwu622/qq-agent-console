@@ -4,6 +4,10 @@ import json
 import hmac
 import mimetypes
 import os
+import asyncio
+import shutil
+import uuid
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -66,6 +70,9 @@ class ScopedContextServer:
         logger.info("Codex QQ scoped context service listening on %s:%s", self.host, self.port)
 
     async def stop(self):
+        jobs=list(getattr(self,'_prefetch_jobs',{}).values())
+        for task in jobs:task.cancel()
+        if jobs:await asyncio.gather(*jobs,return_exceptions=True)
         if self._http and not self._http.closed:
             await self._http.close()
         self._http = None
@@ -136,14 +143,73 @@ class ScopedContextServer:
         source = item["source"]
         kind = source.get("kind")
         if kind == "url":
-            raw, content_type = await self._fetch_url(str(source.get("url") or ""))
+            raw, content_type = await self._cache_remote(item)
         elif kind == "path":
             raw, content_type = self._read_safe_path(str(source.get("path") or ""))
+            content_type=item.get('mime_type') or content_type
         else:
             raise web.HTTPBadRequest(text="attachment source unavailable")
         filename = item.get("name") or "attachment"
         headers = {"Content-Disposition": f'attachment; filename="{self._ascii_name(filename)}"'}
         return web.Response(body=raw, content_type=content_type, headers=headers)
+
+    def prefetch_message(self, umo, row_id):
+        if not hasattr(self,'_prefetch_jobs'):self._prefetch_jobs={}
+        key=(umo,row_id)
+        if key in self._prefetch_jobs:return
+        if len(self._prefetch_jobs)>=64:
+            self.store.audit('attachment_archive_deferred','pending archive capacity reached',umo=umo)
+            return
+        async def run():
+            with self.store._connect() as db:
+                ids=[r[0] for r in db.execute('SELECT id FROM attachments WHERE umo=? AND message_row_id=?',(umo,row_id))]
+            for aid in ids:
+                item=self.store.attachment_source(umo,aid)
+                if not item or item['source'].get('kind')!='url':continue
+                host=(urlparse(str(item['source'].get('url') or '')).hostname or '').lower()
+                if not any(host==d or host.endswith('.'+d) for d in ('qq.com','qq.com.cn','qpic.cn','qlogo.cn','gtimg.cn','weiyun.com')):
+                    continue  # Only automatically fetch QQ attachment CDN sources.
+                try:
+                    await self._cache_remote(item)
+                except asyncio.CancelledError:raise
+                except Exception:
+                    self.store.audit('attachment_archive_failed','attachment_id='+aid+'; original source retained',umo=umo)
+        job=asyncio.create_task(run())
+        self._prefetch_jobs[key]=job
+        job.add_done_callback(lambda done:self._prefetch_jobs.pop(key,None))
+
+    async def _cache_remote(self, item):
+        if not hasattr(self,'_archive_gate'):self._archive_gate=asyncio.Semaphore(2)
+        async with self._archive_gate:
+            current=self.store.attachment_source(item['umo'],item['id'])
+            if current and current['source'].get('kind')=='path':
+                raw,mime=await asyncio.to_thread(self._read_safe_path,current['source']['path'])
+                return raw,current.get('mime_type') or mime
+            raw,mime=await self._fetch_url(str(item['source'].get('url') or ''))
+            root=Path(self.store.path).parent/'attachments'
+            suffix=Path(item.get('name') or '').suffix
+            if not re.fullmatch(r'\.[A-Za-z0-9]{1,11}',suffix):suffix=''
+            target=root/(item['id']+suffix)
+            def persist():
+                root.mkdir(parents=True,exist_ok=True)
+                if shutil.disk_usage(root).free < 1024**3:
+                    raise OSError('insufficient free disk for durable attachment')
+                tmp=root/(uuid.uuid4().hex+'.tmp')
+                try:
+                    tmp.write_bytes(raw);tmp.chmod(0o600);os.replace(tmp,target)
+                    source=dict(item['source'],kind='path',path=str(target),mimeType=mime,size=len(raw))
+                    source.pop('url',None)
+                    with self.store._connect() as db:
+                        db.execute('UPDATE attachments SET source_json=?,mime_type=?,size=? WHERE id=? AND umo=?',
+                                   (json.dumps(source,ensure_ascii=False),mime,len(raw),item['id'],item['umo']))
+                finally:
+                    if tmp.exists():tmp.unlink()
+            try:
+                await asyncio.to_thread(persist)
+            except OSError:
+                # This read can still succeed; do not claim durable storage.
+                self.store.audit('attachment_archive_failed','attachment_id='+item['id']+'; storage unavailable',umo=item['umo'])
+            return raw,mime
 
     async def tools(self, request: web.Request):
         umo = self._umo(request)

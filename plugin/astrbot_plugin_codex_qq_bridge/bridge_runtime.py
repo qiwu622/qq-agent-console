@@ -291,6 +291,17 @@ class CodexBridgeRuntime:
             if not ok:
                 raise RuntimeError(description)
             self.store.audit('runtime_stage','message_accepted request='+request_id,umo=chat['umo'])
+            if '_memory_generation' in chat:
+                from .conversation_memory import ConversationMemory
+                def record_memory_turn():
+                    ConversationMemory(self.store.path).record_turn(chat['umo'],mode,sid,chat['_memory_generation'])
+                try:
+                    await asyncio.to_thread(record_memory_turn)
+                except Exception:
+                    # The executor already accepted the request. An optional
+                    # context counter must not orphan or resubmit that turn.
+                    logger.warning('Conversation memory turn counter was not persisted')
+                chat['_memory_rebase']=False
             if observation is not None and not observation.get('requestAcceptedAt'):
                 await self._observe(requestAcceptedAt=time.time(), phase='waiting_model')
             else:
@@ -451,6 +462,20 @@ class CodexBridgeRuntime:
                 self.store.set_session(chat['umo'], mode, None)
                 chat[key] = None
                 sid = None
+        if sid and chat.get('_memory_rebase') and mode in ('server','normal'):
+            # Compact only an explicitly idle session, preserving its audit log.
+            # Never terminate/steer a busy session to make room for a summary.
+            if not route_id:
+                try:
+                    detail=await session_ops.fetch_session_detail(client,sid)
+                except Exception as exc:
+                    raise SessionTransitionBlocked('无法确认旧会话状态，记忆压缩等待核实；没有重发操作') from exc
+            if detail.get('thinking') is not False or (detail.get('agentState') or {}).get('requests'):
+                raise SessionTransitionBlocked('旧会话仍在工作或等待确认，暂未切换记忆上下文')
+            self.store.audit('memory_session_rebased',f'mode={mode} sid={sid}',umo=chat['umo'])
+            self.store.set_session(chat['umo'],mode,None)
+            chat[key]=None
+            sid=None
         if sid:
             try:
                 # Routed sessions were already checked above; retain that

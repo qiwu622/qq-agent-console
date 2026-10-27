@@ -26,6 +26,11 @@ def decode(value, fallback):
         return fallback
 
 
+def work_records(db, alias=''):
+    """Older deployments have no classification column; keep them readable."""
+    return (alias+"record_kind='task'") if 'record_kind' in {r[1] for r in db.execute('PRAGMA table_info(tracked_tasks)')} else '1=1'
+
+
 def version(row):
     return int(hashlib.sha256(json.dumps(dict(row), sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
 
@@ -149,7 +154,7 @@ class LedgerProjection:
         start = datetime.fromtimestamp(time.time() if at is None else at, zone).replace(hour=0, minute=0, second=0, microsecond=0)
         end = start + timedelta(days=1)
         with self.state.bridge() as db:
-            total = db.execute('SELECT COUNT(*) FROM tracked_tasks WHERE created_at>=? AND created_at<?',
+            total = db.execute('SELECT COUNT(*) FROM tracked_tasks WHERE '+work_records(db)+' AND created_at>=? AND created_at<?',
                                (start.timestamp(), end.timestamp())).fetchone()[0]
         return dict(total=total, timezone=timezone_name, date=start.date().isoformat())
 
@@ -163,7 +168,7 @@ class LedgerProjection:
             receipts.setdefault(r['task_id'], []).append(r)
         return [dict(id=r['id'],title=safe(r['title'],160),updatedAt=now_iso(r['updated_at']),
                      **task_states(r, receipts.get(r['id'], [])))
-                for r in db.execute("SELECT id,title,status,result!='' AS result,updated_at FROM tracked_tasks ORDER BY updated_at DESC,id DESC")]
+                for r in db.execute("SELECT id,title,status,result!='' AS result,updated_at FROM tracked_tasks WHERE "+work_records(db)+" ORDER BY updated_at DESC,id DESC")]
 
     def tasks(self, query=None, task_id=None, *, task_ids=None, limit=500):
         query = query or {}
@@ -174,6 +179,7 @@ class LedgerProjection:
             has_observations = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runtime_observations'").fetchone())
             sql = 'SELECT t.*,c.scope,c.peer_id FROM tracked_tasks t LEFT JOIN chats c ON c.umo=t.umo'
             conditions, parameters = [], []
+            if not task_id and task_ids is None:conditions.append(work_records(db,'t.'))
             if task_id:
                 conditions.append('t.id=?'); parameters.append(task_id)
             elif task_ids is not None:
@@ -268,7 +274,7 @@ class LedgerProjection:
                 if selected and cid!=selected:
                     continue
                 last=db.execute('SELECT * FROM messages WHERE umo=? ORDER BY id DESC LIMIT 1',(chat['umo'],)).fetchone()
-                task=db.execute("SELECT id FROM tracked_tasks WHERE umo=? AND status IN ('running','queued','waiting','blocked','recovering') ORDER BY updated_at DESC LIMIT 1",(chat['umo'],)).fetchone()
+                task=db.execute("SELECT id FROM tracked_tasks WHERE "+work_records(db)+" AND umo=? AND status IN ('running','queued','waiting','blocked','recovering') ORDER BY updated_at DESC LIMIT 1",(chat['umo'],)).fetchone()
                 watch=db.execute("SELECT * FROM followup_watches WHERE umo=? AND state='active' AND expires_at>? ORDER BY expires_at DESC LIMIT 1",(chat['umo'],time.time())).fetchone()
                 item=dict(id=cid,type='group' if chat['scope']=='group' else 'private',title=('群聊 ' if chat['scope']=='group' else '私聊 ')+chat['peer_id'],targetId=chat['peer_id'],lastSenderName=last['sender_name'] if last else '',lastMessageSnippet=safe(last['text'],120) if last else '',lastMessageTime=now_iso(last['sent_at'] if last else chat['updated_at']),unreadCount=0,activeTaskId=task['id'] if task else None,notificationSettings=dict(muteNotifications=False,pushUrgentOnly=True,bridgeBroadcast=False))
                 if watch:

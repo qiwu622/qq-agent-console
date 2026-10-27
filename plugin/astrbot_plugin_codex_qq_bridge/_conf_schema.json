@@ -210,6 +210,21 @@
     "type": "bool",
     "default": true
   },
+  "conversation_memory_enabled": {
+    "description": "持续聊天记忆库：分层摘录、中文检索、来源回读；原始消息和执行凭据保留",
+    "type": "bool",
+    "default": true
+  },
+  "conversation_memory_budget": {
+    "description": "每轮历史记忆字符预算（3000–16000），当前请求与执行凭据另外保留",
+    "type": "int",
+    "default": 8000
+  },
+  "conversation_memory_session_turns": {
+    "description": "空闲执行会话使用分层记忆重新建立上下文的轮次数（4–50），不打断进行中轮次",
+    "type": "int",
+    "default": 12
+  },
   "task_dashboard_url": {
     "description": "只读任务页面地址；发送任务面板时生成15分钟有效的只读链接",
     "type": "string",

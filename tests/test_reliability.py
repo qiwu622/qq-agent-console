@@ -50,7 +50,9 @@ class IncidentTests(base.GroupConcurrencyTests):
         self.submit(first)
         await asyncio.wait_for(self.entered.wait(),2)
         await self.plugin.bridge_all_messages(early)
-        self.assertEqual(len(self.plugin._group_inboxes[first.unified_msg_origin].items),1)
+        # An active conversation now admits same-owner supplements immediately;
+        # starting an explicit watch must not duplicate that earlier admission.
+        self.assertEqual(len(self.plugin._group_inboxes[first.unified_msg_origin].items),2)
         await self.plugin._call_qq_tool(first.unified_msg_origin,'qq_watch_followups',{'action':'start','message_id':'1'})
         await self.plugin.bridge_all_messages(late)
         await self.plugin.bridge_all_messages(stranger)

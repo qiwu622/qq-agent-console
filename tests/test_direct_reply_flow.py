@@ -33,7 +33,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(event.sent), 1)
         state = self.plugin._conversation_state()
-        task = state.list(event.unified_msg_origin)[0]
+        task = state.list(event.unified_msg_origin, include_conversations=True)[0]
         self.assertEqual(task['status'], 'completed')
         self.assertTrue(state.receipts(task['id'], 'terminal'))
         with state.db() as db:
@@ -52,7 +52,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(event.sent), 1)
             self.assertEqual(event.sent[0].chain[0].id, event.message_obj.message_id)
             self.assertEqual(event.sent[0].chain[-1].text, 'answer-'+event.sender)
-        self.assertTrue(all(t['status']=='completed' for t in self.plugin._conversation_state().list(first.unified_msg_origin)))
+        self.assertTrue(all(t['status']=='completed' for t in self.plugin._conversation_state().list(first.unified_msg_origin, include_conversations=True)))
 
     async def test_repeated_final_body_does_not_repeat_tool_delivered_reply(self):
         self.plugin.config['group_live_inbox'] = True
@@ -66,7 +66,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.submit(event)
         await self.drain()
         self.assertEqual(len(event.sent), 1)
-        self.assertEqual(self.plugin._conversation_state().list(event.unified_msg_origin)[0]['status'], 'completed')
+        self.assertEqual(self.plugin._conversation_state().list(event.unified_msg_origin, include_conversations=True)[0]['status'], 'completed')
 
     async def test_new_round_telemetry_does_not_overwrite_previous_recipient(self):
         await self.start_direct_runtime()
@@ -108,7 +108,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.submit(first);await self.entered.wait()
         await self.plugin.bridge_all_messages(second);await self.drain()
         state=self.plugin._conversation_state()
-        tasks={task['owner']:task for task in state.list(first.unified_msg_origin)}
+        tasks={task['owner']:task for task in state.list(first.unified_msg_origin, include_conversations=True)}
         self.assertEqual(set(tasks),{'alice','bob'})
         self.assertEqual(len(self.calls),1,'already generated results must not be regenerated')
         self.assertEqual(len(attempts),1,'uncertain delivery must not trigger another QQ send')
@@ -139,7 +139,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.submit(event);await self.drain()
         self.assertEqual(len(attempts),1)
         self.assertEqual(len(self.calls),1)
-        self.assertEqual(self.plugin._conversation_state().list(event.unified_msg_origin)[0]['status'],'blocked')
+        self.assertEqual(self.plugin._conversation_state().list(event.unified_msg_origin, include_conversations=True)[0]['status'],'blocked')
         self.assertEqual(self.plugin._active_events,{})
 
     async def test_pc_admin_delivery_failure_leaves_legacy_task_waiting(self):
@@ -170,7 +170,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         for event in events[1:]:await self.plugin.bridge_all_messages(event)
         await self.drain()
         state=self.plugin._conversation_state()
-        tasks={task['owner']:task for task in state.list(events[0].unified_msg_origin)}
+        tasks={task['owner']:task for task in state.list(events[0].unified_msg_origin, include_conversations=True)}
         self.assertEqual(len(self.calls),1)
         for event in (events[0],events[2]):
             with self.subTest(sender=event.sender):

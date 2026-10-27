@@ -55,6 +55,7 @@ for method in plugin_class.body:
     if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
         method.decorator_list = [d for d in method.decorator_list if isinstance(d, ast.Name)]
 namespace = dict(
+    __name__='astrbot_plugin_codex_qq_bridge.main', __package__='astrbot_plugin_codex_qq_bridge',
     asyncio=asyncio, contextvars=contextvars, time=time, uuid=uuid, json=json, re=re, Path=Path, shutil=shutil,
     MessageChain=Chain, Comp=types.SimpleNamespace(At=At, Reply=Reply),
     file_ops=types.SimpleNamespace(extract_files_from_message=lambda e: []),

@@ -170,7 +170,7 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
     if hasattr(state,'archive_stale_conversations'):
         state.archive_stale_conversations(scope,sender if action=='mine' else None)
     label = '我的任务（当前窗口）' if action == 'mine' else ('管理员全局任务' if scope is None else '当前窗口任务')
-    clauses, args = [], []
+    clauses, args = ([] if action == 'detail' else ["record_kind='task'"]), []
     if scope:
         clauses.append('umo=?'); args.append(scope)
     if action == 'mine':
