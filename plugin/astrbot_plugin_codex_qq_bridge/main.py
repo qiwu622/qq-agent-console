@@ -278,6 +278,11 @@ class CodexQQBridgePlugin(Star):
             hints = file_ops.extract_message_hints(event)
             if hints:
                 clean_text = "\n".join([part for part in (clean_text, *hints) if part]).strip()
+        if not clean_text and not sources:
+            # Opening/typing events may be wrapped as empty private messages.
+            # Do not persist, prompt for work, or fall through to another LLM.
+            event.stop_event()
+            return
         mentioned = self._mentions_bot(event)
         dispatch = should_dispatch(scope, mentioned=mentioned, event=event)
         watch = self._conversation_state().active_watch(umo, sender_id) if scope == 'group' else None
@@ -366,10 +371,6 @@ class CodexQQBridgePlugin(Star):
 
         if clean_text.startswith(("/hapi", "/qts")):
             return
-        if not clean_text and not sources:
-            await self._send_reply(event, '请把要处理的问题或图片一起发来。')
-            return
-
         event.stop_event()
         if not command and self._deployment_paused():
             self._conversation_state().admit(message_row_id)

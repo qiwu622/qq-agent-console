@@ -83,6 +83,31 @@ class PolicyTests(unittest.TestCase):
 
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_presence_and_empty_messages_do_not_reach_primary_or_standby(self):
+        self.g.answer=AsyncMock();self.g.deliver=AsyncMock()
+        for connected in [False,True]:
+            ws=AsyncMock();ws.closed=False;self.g.primary=ws if connected else None
+            for e in [event(text=''),event(text='   '),event(text='',group=456),
+                      {'post_type':'notice','notice_type':'input_status','user_id':123}]:
+                await self.g.event(e)
+            ws.send_json.assert_not_called()
+        self.assertFalse(self.g.work)
+        self.g.answer.assert_not_called();self.g.deliver.assert_not_called()
+        self.assertEqual(self.g.journal.db.execute('SELECT count(*) FROM messages').fetchone()[0],0)
+
+    async def test_muted_ops_notices_stay_local_and_do_not_replay(self):
+        self.g.rpc=AsyncMock()
+        self.g.snapshot=lambda:{'notifications':[{'id':'incident','text':'alert'}]}
+        key=self.g.journal.begin_diagnostic([])
+        self.g.journal.finish_diagnostic(key,'complete','diagnosis')
+        await self.g.publish_notifications()
+        self.g.rpc.assert_not_called()
+        self.assertEqual([r[0] for r in self.g.journal.db.execute('SELECT state FROM notices')],['suppressed','suppressed'])
+        self.g.c['qq_notifications_enabled']=True
+        self.g.napcat=AsyncMock();self.g.napcat.closed=False
+        await self.g.publish_notifications()
+        self.g.rpc.assert_not_called()
+
     async def asyncSetUp(self):
         self.tmp=tempfile.TemporaryDirectory();d=Path(self.tmp.name)
         self.config={'journal':str(d/'db'),'snapshot':str(d/'state'), 'self_id':999,

@@ -18,7 +18,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from .core import Journal, addressed, message_key, text_of
+from .core import Journal, addressed, message_key, text_of, passive_presence
 
 LOG = logging.getLogger('ops-guard')
 
@@ -219,6 +219,8 @@ class Gateway:
 
     async def event(self, event):
         self.events += 1
+        if passive_presence(event):
+            return
         if event.get('post_type') == 'meta_event' and event.get('meta_event_type') == 'lifecycle':
             self.lifecycle = event
         key = message_key(event) if event.get('post_type') == 'message' else None
@@ -332,23 +334,31 @@ class Gateway:
     async def notifications(self):
         while True:
             await asyncio.sleep(10)
-            if self.napcat is None or self.napcat.closed:
+            await self.publish_notifications()
+
+    async def publish_notifications(self):
+        inspections = [{'id':'cn-check:'+str(d['id']), 'text':
+            '【国内站运维检查】国际站调用异常，已尝试国内站 DeepSeek。\n'+str(d['result'])+
+            '\n检查建议不会作为 shell 命令执行；自动修复仍限于预先配置的失败服务。'}
+            for d in self.journal.diagnostics() if d['state'] != 'checking' and time.time()-d['at'] < 86400]
+        muted=not self.c.get('qq_notifications_enabled',False)
+        if not muted and (self.napcat is None or self.napcat.closed):
+            return
+        for item in self.snapshot().get('notifications', []) + inspections:
+            if not self.journal.notice(item['id']):
                 continue
-            inspections = [{'id':'cn-check:'+str(d['id']), 'text':
-                '【国内站运维检查】国际站调用异常，已尝试国内站 DeepSeek。\n'+str(d['result'])+
-                '\n检查建议不会作为 shell 命令执行；自动修复仍限于预先配置的失败服务。'}
-                for d in self.journal.diagnostics() if d['state'] != 'checking' and time.time()-d['at'] < 86400]
-            for item in self.snapshot().get('notifications', []) + inspections:
-                if not self.journal.notice(item['id']):
-                    continue
-                try:
-                    result = await self.rpc('send_private_msg', {'user_id': self.c['admin_id'], 'message':
-                        [{'type': 'text', 'data': {'text': item['text'][:2600]}}], 'auto_escape': True})
-                    ok = result.get('status') == 'ok' and result.get('retcode') == 0 and (result.get('data') or {}).get('message_id') is not None
-                    self.journal.notice_result(item['id'], 'delivered' if ok else 'rejected')
-                except Exception:
-                    self.journal.notice_result(item['id'], 'unknown')
-                    LOG.warning('Incident notice delivery uncertain; not retried')
+            if muted:
+                self.journal.notice_result(item['id'],'suppressed')
+                LOG.info('Automatic ops notice retained locally; QQ delivery disabled')
+                continue
+            try:
+                result = await self.rpc('send_private_msg', {'user_id': self.c['admin_id'], 'message':
+                    [{'type': 'text', 'data': {'text': item['text'][:2600]}}], 'auto_escape': True})
+                ok = result.get('status') == 'ok' and result.get('retcode') == 0 and (result.get('data') or {}).get('message_id') is not None
+                self.journal.notice_result(item['id'], 'delivered' if ok else 'rejected')
+            except Exception:
+                self.journal.notice_result(item['id'], 'unknown')
+                LOG.warning('Incident notice delivery uncertain; not retried')
 
     async def lifetime(self, app):
         self.http = aiohttp.ClientSession(trust_env=False)

@@ -99,6 +99,21 @@ def addressed(event, config):
         and str(p.get('data', {}).get('qq')) == str(event.get('self_id')) for p in parts)
 
 
+def passive_presence(event):
+    """No UI presence or empty message should reach either conversation lane."""
+    if event.get('post_type') == 'notice':
+        return event.get('notice_type') in ('input_status','friend_input_status','client_status') or (
+            event.get('notice_type') == 'notify' and event.get('sub_type') in ('input_status','typing','enter_chat','leave_chat'))
+    if event.get('post_type') != 'message':
+        return False  # Lifecycle/heartbeats and other QQ capabilities still work.
+    parts=event.get('message')
+    if isinstance(parts,str):return not parts.strip()
+    if not isinstance(parts,list):return False
+    if any(isinstance(p,dict) and p.get('type') not in ('text','at','reply') for p in parts):
+        return False  # Attachments, stickers and other content are real input.
+    return not text_of(event)
+
+
 def circuit(old, ok, now, fail_threshold=3, recover_threshold=3):
     out = dict(old)
     out['observed_at'] = now

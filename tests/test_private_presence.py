@@ -9,6 +9,21 @@ import test_group_concurrency as base
 
 
 class PresenceTests(base.GroupConcurrencyTests):
+    async def test_empty_private_message_never_prompts_for_tasks(self):
+        for mid,text in [(1,''),(2,'  \n '),(3,'[MSG_ID:empty]')]:
+            event=base.Event(mid,sender='admin',group='',text=text)
+            event.message_str=text
+            event.unified_msg_origin='qq:FriendMessage:admin'
+            event.get_session_id=lambda:'admin'
+            event.message_obj.raw_message={'post_type':'message','message_type':'private'}
+            event.message_obj.message=[]
+            await self.plugin.bridge_all_messages(event)
+            self.assertTrue(event.stopped)
+            self.assertFalse(event.sent)
+        self.assertEqual(self.calls,[])
+        with self.plugin.store._connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM messages').fetchone()[0],0)
+
     @staticmethod
     def notice(number,*,notice_type='input_status',sub_type='',group=''):
         event=base.Event(number,sender='admin',group=group)
