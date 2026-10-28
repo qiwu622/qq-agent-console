@@ -574,6 +574,12 @@ class Panel:
                     db.execute('INSERT INTO knowledge_entries VALUES(?,?,?,?,?,?,?,?,?)',(item_id,umo,title,'fact',encoded,'管理面板',request['session']['actor'],v,time.time()))
                 db.execute('INSERT INTO knowledge_versions VALUES(?,?,?,?,?)',(item_id,v,encoded,'管理面板',time.time()))
                 result=self.ledger.knowledge_item(db.execute('SELECT * FROM knowledge_entries WHERE id=?',(item_id,)).fetchone())
+            # Invalidate only this conversation in the same transaction as its
+            # fact and receipt. Replayed receipts above must not advance it again.
+            # Older bridge databases may not have conversation memory enabled.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_memory_generations'").fetchone():
+                db.execute('INSERT INTO conversation_memory_generations VALUES(?,1) ON CONFLICT(umo) DO UPDATE SET generation=generation+1',
+                           (old['umo'] if old else umo,))
             if receipt:
                 result=dict(requestId=request_id,operation={'POST':'create','PUT':'update','DELETE':'delete'}[request.method],id=item_id,
                             version=old['version'] if request.method=='DELETE' else v,deleted=request.method=='DELETE',
