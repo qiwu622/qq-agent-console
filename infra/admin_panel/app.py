@@ -588,6 +588,11 @@ class Panel:
         self.audit(request,'knowledge.'+request.method.lower(),item_id)
         return self.knowledge_save_response(result) if receipt else web.json_response(result)
 
+    async def resources(self, request):
+        from .resources import resource_page
+        page=await asyncio.to_thread(resource_page,self.state,self.config,dict(request.query))
+        return web.json_response(page,headers={'Cache-Control':'no-store'})
+
     async def task_action(self, request):
         draft=await body(request)
         task_id=request.match_info['id']
@@ -687,7 +692,7 @@ def create_app(config):
             # Never trust forwarded headers from arbitrary clients. nginx is loopback only.
             request['client_ip']=request.headers.get('X-Real-IP',request.remote or '') if request.remote in ('127.0.0.1','::1') else request.remote or ''
             if request.method not in ('GET','HEAD'):
-                if request.headers.get('Origin')!=config['origin']:
+                if request.headers.get('Origin') not in [config['origin'],*config.get('additionalOrigins',[])]:
                     raise ApiFailure(403,'ORIGIN_REJECTED','请求来源不匹配')
             if request.path!=PREFIX+'/auth/login':
                 session=panel.state.session(request.cookies.get(COOKIE))
@@ -718,6 +723,7 @@ def create_app(config):
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]
     routes += [('GET','/profile-saves/{id}',panel.profile_save)]
     routes += [('GET','/knowledge-saves/{id}',panel.knowledge_save)]
+    routes += [('GET','/resources',panel.resources)]
     routes += [('POST','/profiles/{id}/publish',panel.publish_profile)]
     routes += [('GET','/model-validations/by-request/{id}',panel.model_validation_request)]
     for method,path,handler in routes:

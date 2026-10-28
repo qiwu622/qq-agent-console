@@ -8,6 +8,7 @@ import asyncio
 import shutil
 import uuid
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -143,15 +144,39 @@ class ScopedContextServer:
         source = item["source"]
         kind = source.get("kind")
         if kind == "url":
-            raw, content_type = await self._cache_remote(item)
+            path, content_type = await self._cache_remote(item, return_path=True)
         elif kind == "path":
-            raw, content_type = self._read_safe_path(str(source.get("path") or ""))
-            content_type=item.get('mime_type') or content_type
+            path=await asyncio.to_thread(self._safe_path,str(source.get('path') or ''))
+            content_type=item.get('mime_type') or mimetypes.guess_type(item.get('name') or path.name)[0] or 'application/octet-stream'
         else:
             raise web.HTTPBadRequest(text="attachment source unavailable")
         filename = item.get("name") or "attachment"
+        if content_type=='application/octet-stream':content_type=mimetypes.guess_type(filename)[0] or content_type
+        if request.query.get('view')=='content' and not content_type.startswith('image/'):
+            try:
+                offset=int(request.query.get('offset','0'))
+                if not hasattr(self,'_reader_gate'):self._reader_gate=asyncio.Semaphore(2)
+                async with self._reader_gate:
+                    process=await asyncio.create_subprocess_exec(sys.executable,str(Path(__file__).with_name('document_reader.py')),str(path),content_type,filename,str(offset),
+                        stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+                    try:
+                        raw,_=await asyncio.wait_for(process.communicate(),25)
+                    finally:
+                        if process.returncode is None:process.kill();await process.wait()
+                page=json.loads(raw) if raw else {'error':'文件解析超过资源限制，未完整读取'}
+                if process.returncode or page.get('error'):raise ValueError(page.get('error') or '文件解析失败')
+            except (ValueError,UnicodeError,ImportError) as exc:
+                raise web.HTTPUnprocessableEntity(text=str(exc)) from exc
+            except asyncio.TimeoutError as exc:
+                raise web.HTTPUnprocessableEntity(text='文件解析超过 25 秒，原文件保留，未标记完整读取') from exc
+            state=ConversationState(self.store.path)
+            member=state.item(item['message_row_id'])
+            page['completeRead']=state.record_attachment_page(member['task_id'],item['id'],page) if member else False
+            return web.json_response(dict(attachmentId=item['id'],name=filename,**page),dumps=self._json_dumps)
         headers = {"Content-Disposition": f'attachment; filename="{self._ascii_name(filename)}"'}
-        return web.Response(body=raw, content_type=content_type, headers=headers)
+        response=web.FileResponse(path,headers=headers)
+        response.content_type=content_type
+        return response
 
     def prefetch_message(self, umo, row_id):
         if not hasattr(self,'_prefetch_jobs'):self._prefetch_jobs={}
@@ -170,7 +195,7 @@ class ScopedContextServer:
                 if not any(host==d or host.endswith('.'+d) for d in ('qq.com','qq.com.cn','qpic.cn','qlogo.cn','gtimg.cn','weiyun.com')):
                     continue  # Only automatically fetch QQ attachment CDN sources.
                 try:
-                    await self._cache_remote(item)
+                    await self._cache_remote(item,return_path=True)
                 except asyncio.CancelledError:raise
                 except Exception:
                     self.store.audit('attachment_archive_failed','attachment_id='+aid+'; original source retained',umo=umo)
@@ -178,38 +203,48 @@ class ScopedContextServer:
         self._prefetch_jobs[key]=job
         job.add_done_callback(lambda done:self._prefetch_jobs.pop(key,None))
 
-    async def _cache_remote(self, item):
+    async def _cache_remote(self, item, return_path=False):
         if not hasattr(self,'_archive_gate'):self._archive_gate=asyncio.Semaphore(2)
         async with self._archive_gate:
             current=self.store.attachment_source(item['umo'],item['id'])
             if current and current['source'].get('kind')=='path':
-                raw,mime=await asyncio.to_thread(self._read_safe_path,current['source']['path'])
-                return raw,current.get('mime_type') or mime
-            raw,mime=await self._fetch_url(str(item['source'].get('url') or ''))
+                path=await asyncio.to_thread(self._safe_path,current['source']['path'])
+                mime=current.get('mime_type') or mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+                return (path,mime) if return_path else (await asyncio.to_thread(path.read_bytes),mime)
             root=Path(self.store.path).parent/'attachments'
             suffix=Path(item.get('name') or '').suffix
             if not re.fullmatch(r'\.[A-Za-z0-9]{1,11}',suffix):suffix=''
             target=root/(item['id']+suffix)
-            def persist():
-                root.mkdir(parents=True,exist_ok=True)
-                if shutil.disk_usage(root).free < 1024**3:
-                    raise OSError('insufficient free disk for durable attachment')
-                tmp=root/(uuid.uuid4().hex+'.tmp')
-                try:
-                    tmp.write_bytes(raw);tmp.chmod(0o600);os.replace(tmp,target)
-                    source=dict(item['source'],kind='path',path=str(target),mimeType=mime,size=len(raw))
-                    source.pop('url',None)
-                    with self.store._connect() as db:
-                        db.execute('UPDATE attachments SET source_json=?,mime_type=?,size=? WHERE id=? AND umo=?',
-                                   (json.dumps(source,ensure_ascii=False),mime,len(raw),item['id'],item['umo']))
-                finally:
-                    if tmp.exists():tmp.unlink()
+            root.mkdir(parents=True,exist_ok=True)
+            if shutil.disk_usage(root).free < 1024**3+2*self.max_bytes:
+                raise web.HTTPInsufficientStorage(text='附件保存空间不足，原记录仍保留')
+            tmp=root/(uuid.uuid4().hex+'.tmp')
             try:
-                await asyncio.to_thread(persist)
-            except OSError:
-                # This read can still succeed; do not claim durable storage.
-                self.store.audit('attachment_archive_failed','attachment_id='+item['id']+'; storage unavailable',umo=item['umo'])
-            return raw,mime
+                if not self._http:raise web.HTTPServiceUnavailable(text='attachment downloader unavailable')
+                url=str(item['source'].get('url') or '')
+                if urlparse(url).scheme not in ('http','https'):raise web.HTTPBadRequest(text='invalid attachment URL')
+                async with self._http.get(url,allow_redirects=True) as response:
+                    if response.status!=200:raise web.HTTPBadGateway(text=f'attachment upstream HTTP {response.status}')
+                    if response.content_length and response.content_length>self.max_bytes:
+                        raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes,actual_size=response.content_length)
+                    mime=(response.headers.get('Content-Type') or 'application/octet-stream').split(';')[0]
+                    size=0
+                    with tmp.open('xb') as output:
+                        tmp.chmod(0o600)
+                        async for chunk in response.content.iter_chunked(256*1024):
+                            size+=len(chunk)
+                            if size>self.max_bytes:raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes,actual_size=size)
+                            await asyncio.to_thread(output.write,chunk)
+                    if response.content_length is not None and size!=response.content_length:raise web.HTTPBadGateway(text='attachment incomplete')
+                os.replace(tmp,target)
+                source=dict(item['source'],kind='path',path=str(target),mimeType=mime,size=size)
+                source.pop('url',None)
+                with self.store._connect() as db:
+                    db.execute('UPDATE attachments SET source_json=?,mime_type=?,size=? WHERE id=? AND umo=?',
+                               (json.dumps(source,ensure_ascii=False),mime,size,item['id'],item['umo']))
+                return (target,mime) if return_path else (await asyncio.to_thread(target.read_bytes),mime)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     async def tools(self, request: web.Request):
         umo = self._umo(request)
@@ -305,7 +340,7 @@ class ScopedContextServer:
             logger.warning("QQ attachment download failed: %s", exc)
             raise web.HTTPBadGateway(text="attachment download failed")
 
-    def _read_safe_path(self, raw_path: str) -> tuple[bytes, str]:
+    def _safe_path(self, raw_path: str) -> Path:
         path = Path(raw_path).resolve()
         allowed = (Path("/tmp").resolve(), Path("/AstrBot/data").resolve())
         if not any(path == root or root in path.parents for root in allowed):
@@ -314,12 +349,17 @@ class ScopedContextServer:
             size = path.stat().st_size
             if size > self.max_bytes:
                 raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes, actual_size=size)
-            raw = path.read_bytes()
         except web.HTTPException:
             raise
         except OSError:
             raise web.HTTPNotFound(text="local attachment expired")
-        return raw, mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return path
+
+    def _read_safe_path(self, raw_path: str) -> tuple[bytes, str]:
+        path=self._safe_path(raw_path)
+        with path.open('rb') as source:raw=source.read(self.max_bytes+1)
+        if len(raw)>self.max_bytes:raise web.HTTPRequestEntityTooLarge(max_size=self.max_bytes,actual_size=len(raw))
+        return raw,mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
 
     @staticmethod
     def _ascii_name(value: str) -> str:

@@ -16,6 +16,7 @@ import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { Modal } from '../components/Modal';
 import { EmptyState } from '../components/EmptyState';
+import { ResourceInspector } from '../components/ResourceInspector';
 
 export const KnowledgeView: React.FC = () => {
   const { transport, addToast, bootstrap, mode } = useApp();
@@ -253,6 +254,7 @@ export const KnowledgeView: React.FC = () => {
 
   return (
     <div className="space-y-4 pb-12" data-testid="knowledge-container">
+      <ResourceInspector />
       {/* Header & Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-console-800 pb-4">
         <div>

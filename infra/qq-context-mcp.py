@@ -52,7 +52,8 @@ SCHEMA={'type':'object','properties':{
     'action':{'type':'string','enum':['tools','call','message','recent','attachment']},
     'tool_name':{'type':'string'},'arguments':{'type':'object'},
     'message_id':{'type':'string'},'attachment_id':{'type':'string'},
-    'limit':{'type':'integer','minimum':1,'maximum':100}},
+    'limit':{'type':'integer','minimum':1,'maximum':100},
+    'offset':{'type':'integer','minimum':0,'description':'文件文本分页起点，续读使用上一页 nextOffset'}},
     'required':['token','action'],'additionalProperties':False}
 
 
@@ -67,14 +68,16 @@ def execute(args):
     if action=='tools':path='/v1/tools'
     elif action=='recent':path='/v1/recent?limit='+str(max(1,min(int(args.get('limit',30)),100)))
     elif action=='message':path='/v1/messages/'+quote(args['message_id'])
-    elif action=='attachment':path='/v1/attachments/'+quote(args['attachment_id'])
+    elif action=='attachment':path='/v1/attachments/'+quote(args['attachment_id'])+'?view=content&offset='+str(max(0,int(args.get('offset',0))))
     elif action=='call':
         path='/v1/tools/'+quote(args['tool_name']);payload={'arguments':args.get('arguments',{})}
     else:raise ValueError('unsupported action')
     raw,mime=request(token,path,payload)
     if action=='attachment':
         if not mime.startswith('image/'):
-            return {'content':[{'type':'text','text':raw.decode('utf8','replace')[:16000]}]}
+            if mime!='application/json':raise ValueError('附件服务未提供文本分页；不能将二进制或截断内容当成已读')
+            page=json.loads(raw)
+            return {'content':[{'type':'text','text':json.dumps(page,ensure_ascii=False)}]}
         if os.environ.get('QQ_CONTEXT_ALLOW_IMAGES','1')!='1':
             raise ValueError('当前执行模型未验证图片能力，图片未送入模型；任务需保留为受阻')
         request(token,'/v1/attachment-receipts',{'attachment_ids':[args['attachment_id']]})

@@ -66,6 +66,7 @@ async function liveApi(page, { viewer = false, actionResponse = 'pending', failV
     if (p.startsWith('/profiles/') && req.method() === 'PUT') { const i = state.profiles.findIndex(x => x.id === p.split('/')[2]); state.profiles[i] = { ...state.profiles[i], ...body, version: body.expectedVersion + 1, applicationStatus: 'future_only' }; return ok(state.profiles[i]); }
     if (p === '/behavior/policy') return ok(F.MOCK_BEHAVIOR_POLICY);
     if (p === '/knowledge') return ok({ items: F.MOCK_KNOWLEDGE });
+    if (p === '/resources') return ok({kind:'memory',items:[],total:0,offset:0,hasMore:false,scopes:[],summary:{memories:0,blocks:0,files:0,totalBytes:0,chatFailures:0,diskFreeBytes:5000000000,maxFileBytes:104857600,minFreeBytes:1073741824}});
     if (p === '/system') return ok(F.MOCK_SYSTEM_INFO);
     if (p === '/qq/login') return ok({ configured: true, isLogin: true, isOffline: false, accountMatches: true, expectedAccount: 'QA account', observedAt: new Date().toISOString() });
     if (p === '/system/diagnostics') return ok({ items: F.MOCK_SYSTEM_DIAGNOSTICS });
@@ -125,6 +126,36 @@ async function startProfileSaveFlow(page, state, flow) {
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('resource-inventory-scopes-pages-errors-and-mobile-themes', async page => {
+    await liveApi(page); let failed = false;
+    await page.route('**/admin/api/v1/resources?*', route => {
+      if (failed) return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{message:'QA resource unavailable'}})});
+      const q = new URL(route.request().url()).searchParams; const kind=q.get('kind'), scope=q.get('umo') || 'a', offset=Number(q.get('offset'));
+      return route.fulfill({contentType:'application/json',body:JSON.stringify({kind,offset,total:51,hasMore:offset===0,scopes:[{id:'a',title:'私聊 A'},{id:'b',title:'群聊 B'}],
+        items:[{id:'item',umo:scope,title:`${kind}-${scope}-${offset}`,content:'可核对的内容',status:kind==='attachments'?'已保存':'可检索',time:new Date().toISOString(),downloadPath:kind==='attachments'?'/admin/api/v1/attachments/item':null}],
+        summary:{memories:51,blocks:4,files:1,totalBytes:104857600,chatFailures:2,diskFreeBytes:5000000000,maxFileBytes:104857600,minFreeBytes:1073741824}})});
+    });
+    await page.goto(base+'/?mode=live&tab=knowledge');
+    const panel=page.getByTestId('resource-inspector');
+    await panel.getByText('memory-a-0',{exact:true}).waitFor();
+    await panel.getByRole('button',{name:'下一页',exact:true}).click();
+    await panel.getByText('memory-a-50',{exact:true}).waitFor();
+    await panel.getByLabel('资源所属窗口').selectOption('b');
+    await panel.getByText('memory-b-0',{exact:true}).waitFor();
+    assert.equal(await panel.getByText('memory-a-50',{exact:true}).count(),0);
+    await panel.getByRole('tab',{name:'附件管理',exact:true}).click();
+    await panel.getByText('attachments-b-0',{exact:true}).waitFor();
+    assert.equal(await panel.getByRole('link',{name:'下载原文件'}).getAttribute('href'),'/admin/api/v1/attachments/item');
+    await page.setViewportSize({width:390,height:844});
+    for(const theme of ['light','dark']) {
+      if(await page.locator('html').getAttribute('data-theme')!==theme)await page.getByTestId('theme-toggle').click();
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+      await page.screenshot({path:path.join(output,`resources-mobile-${theme}.png`),fullPage:true});
+    }
+    failed=true;await panel.getByRole('button',{name:'刷新资源',exact:true}).click();
+    await panel.getByRole('alert').waitFor();assert.equal(await panel.getByText('attachments-b-0',{exact:true}).count(),0);
+    failed=false;await panel.getByRole('button',{name:'刷新资源',exact:true}).click();await panel.getByText('attachments-b-0',{exact:true}).waitFor();
+  });
   for (const operation of ['create', 'update', 'delete']) await run(`knowledge-recovery-lost-${operation}`, async page => {
     await liveApi(page); let writes = 0, reads = 0, receipt;
     await page.route(/\/admin\/api\/v1\/knowledge(?:\/[^/?]+)?$/, route => {

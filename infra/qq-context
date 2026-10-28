@@ -9,6 +9,7 @@ import http.client
 import socket
 import base64
 import os
+import tempfile
 import pathlib
 import sys
 import urllib.parse
@@ -122,11 +123,21 @@ def main() -> int:
     target = safe_output_path(args.output)
     target.parent.mkdir(parents=True, exist_ok=True)
     attachment_id = urllib.parse.quote(args.attachment_id, safe="")
-    with request(args, f"/v1/attachments/{attachment_id}") as response:
-        data = response.read(100 * 1024 * 1024 + 1)
-    if len(data) > 100 * 1024 * 1024:
-        raise ValueError("attachment exceeds 100 MiB")
-    target.write_bytes(data)
+    fd,temporary=tempfile.mkstemp(prefix='.qq-download-',dir=target.parent)
+    try:
+        size=0
+        with os.fdopen(fd,'wb') as output,request(args,f'/v1/attachments/{attachment_id}') as response:
+            while True:
+                chunk=response.read(256*1024)
+                if not chunk:break
+                size+=len(chunk)
+                if size>100*1024*1024:raise ValueError('attachment exceeds 100 MiB')
+                output.write(chunk)
+            expected=response.getheader('Content-Length')
+            if expected is not None and size!=int(expected):raise ValueError('attachment download incomplete')
+        os.replace(temporary,target)
+    finally:
+        pathlib.Path(temporary).unlink(missing_ok=True)
     print(str(target))
     return 0
 

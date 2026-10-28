@@ -305,6 +305,25 @@ class ConversationState(TaskLedger):
         covered={r['reference'] for r in receipts if r['kind'] in ('attachment_native','attachment_read')}
         return [aid for aid in self.required_attachments(task_id) if aid not in covered]
 
+    def record_attachment_page(self, task_id, aid, page):
+        """Only contiguous pages from zero through EOF constitute a full read."""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            ref=aid+':'+page['revision']+':'+str(page['offset'])
+            db.execute('INSERT OR REPLACE INTO task_receipts VALUES(?,?,?,?,?)',
+                       (task_id,'attachment_page',ref,json.dumps({k:page[k] for k in ('offset','end','hasMore','revision') }),self.clock()))
+            rows=[json.loads(r[0]) for r in db.execute("SELECT detail FROM task_receipts WHERE task_id=? AND kind='attachment_page' AND reference LIKE ?",
+                                                      (task_id,aid+':'+page['revision']+':%'))]
+            end=0;complete=False
+            for row in sorted(rows,key=lambda x:x['offset']):
+                if row['offset']>end:break
+                end=max(end,row['end'])
+                if not row['hasMore']:complete=True
+            db.execute("DELETE FROM task_receipts WHERE task_id=? AND kind='attachment_read' AND reference=?",(task_id,aid))
+            if complete:
+                db.execute('INSERT INTO task_receipts VALUES(?,?,?,?,?)',(task_id,'attachment_read',aid,json.dumps(dict(revision=page['revision'],characters=end)),self.clock()))
+        return complete
+
     def uncertain_operations(self,task_id):
         receipts=self.receipts(task_id)
         finished={r['reference'] for r in receipts if r['kind']=='tool_result'}

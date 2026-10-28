@@ -17,6 +17,7 @@ import {
   ProviderDiscoverResult,
 } from '../types/model';
 import { KnowledgeEntry, KnowledgeList, KnowledgeWrite, KnowledgeSaveReceipt } from '../types/knowledge';
+import { ResourcePage, ResourceKind } from '../types/resource';
 import { SystemInfo, SystemDiagnosticEvent, AuditLog, QQLoginState } from '../types/system';
 import {
   MOCK_BOOTSTRAP,
@@ -43,6 +44,7 @@ function taskInGroup(task: Task, group: TaskFilter['taskGroup']): boolean {
 }
 
 export interface Transport {
+  getResources(kind: ResourceKind, umo: string, query: string, offset: number): Promise<ResourcePage>;
   getBootstrap(): Promise<Bootstrap>;
   getOverview(): Promise<OverviewData>;
   getTasks(filter?: TaskFilter): Promise<Task[]>;
@@ -112,6 +114,9 @@ export interface Transport {
  * Mock Transport - Operates completely in-memory with persistent synthetic data for demo sessions
  */
 export class MockTransport implements Transport {
+  async getResources(kind: ResourceKind, _umo: string, _query: string, offset: number): Promise<ResourcePage> {
+    return { kind, items: [], total: 0, offset, hasMore: false, scopes: [], summary: {memories:0,blocks:0,files:0,totalBytes:0,chatFailures:0,diskFreeBytes:null,maxFileBytes:104857600,minFreeBytes:1073741824} };
+  }
   private profileSaves = new Map<string, { identity: string; profile: ModelProfile }>();
   async getProfileSave(requestId: string): Promise<ModelProfile> {
     const saved = this.profileSaves.get(requestId);
@@ -772,6 +777,9 @@ export class MockTransport implements Transport {
  * Invariant: Failure NEVER falls back to demo fixtures or fakes success!
  */
 export class HttpTransport implements Transport {
+  async getResources(kind: ResourceKind, umo: string, query: string, offset: number): Promise<ResourcePage> {
+    return this.request('/resources?' + new URLSearchParams({kind,umo,query,offset:String(offset)}));
+  }
   private baseUrl = '/admin/api/v1';
   private csrfToken: string | null = null;
 

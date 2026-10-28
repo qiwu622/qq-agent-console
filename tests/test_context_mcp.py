@@ -9,6 +9,14 @@ spec=importlib.util.spec_from_file_location('qq_context_mcp',Path(__file__).reso
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ContextMcpTests(unittest.TestCase):
+    def test_document_page_preserves_tail_cursor_without_claiming_native_read(self):
+        page={'text':'尾页内容','hasMore':True,'nextOffset':32000,'completeRead':False}
+        with patch.object(m,'request',return_value=(json.dumps(page).encode(),'application/json')) as request:
+            response=m.execute({'token':'scoped','action':'attachment','attachment_id':'file','offset':16000})
+        self.assertIn('offset=16000',request.call_args.args[1])
+        request.assert_called_once()
+        self.assertEqual(json.loads(response['content'][0]['text']),page)
+
     def test_pc_forward_cannot_redirect_scoped_token_to_another_host(self):
         with patch.object(m,'ENDPOINT','http://example.com:6190'):
             with self.assertRaisesRegex(ValueError,'local SSH forward'):m.request('private','/v1/tools')

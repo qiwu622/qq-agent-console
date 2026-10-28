@@ -254,6 +254,7 @@ class CodexBridgeRuntime:
         history_resets = 0
         transient_retries = 0
         corrected = False
+        finalized_parts = []
         while True:
             sid = await self._ensure_session(client, chat, mode, workspace, project, task)
             variable = getattr(self, '_panel_profile', None)
@@ -275,7 +276,8 @@ class CodexBridgeRuntime:
             before = await session_ops.fetch_messages(client, sid, limit=10)
             self.store.audit('runtime_stage','history_read',umo=chat['umo'])
             baseline = max((int(item.get("seq", 0)) for item in before), default=0)
-            attachments = await self._upload_sources(client, sid, upload_sources)
+            if not corrected:
+                attachments = await self._upload_sources(client, sid, upload_sources)
             self.store.audit('runtime_stage',f'attachments_uploaded count={len(attachments)}',umo=chat['umo'])
             chat['_attachment_receipts'] = attachments
             await self._report_progress(mode, task, "任务已提交，Codex 正在处理")
@@ -313,8 +315,11 @@ class CodexBridgeRuntime:
                 final_text = await self._wait_for_final(client, sid, baseline, mode, task, correction_readonly=corrected)
                 inbox=chat.get('_group_inbox')
                 goals=[x['text'] for x in inbox.items.values()] if inbox else [chat.get('_user_goal',prompt)]
-                if unrelated_clock_reply(final_text,goals):
-                    if corrected:raise CodexTurnError('模型连续偏离任务，仅返回时间；已保留原目标和执行记录')
+                off_topic=unrelated_clock_reply(final_text,goals)
+                unanswered=self._unanswered_final(inbox,final_text)
+                empty=not final_text.strip() and not inbox
+                if off_topic or empty or (unanswered and not corrected):
+                    if corrected:raise CodexTurnError('模型连续偏离任务或未给出结果；已保留原目标和执行记录')
                     detail=await session_ops.fetch_session_detail(client,sid)
                     previous_mode=detail.get('permissionMode') or 'default'
                     ok,_=await session_ops.set_permission_mode(client,sid,'read-only')
@@ -322,11 +327,16 @@ class CodexBridgeRuntime:
                     if not hasattr(self,'_correction_modes'):self._correction_modes={}
                     self._correction_modes[chat['umo']]=(client,sid,previous_mode)
                     corrected=True
-                    prompt=('上一轮只返回时间，未完成原任务。现在进行一次结果纠正。只读取既有消息、附件和执行记录；'
+                    if not off_topic and '[[QQ_MESSAGE:' in final_text:
+                        finalized_parts.append(final_text)
+                    prompt=('上一轮未给出完整答复。现在仅做一次结果整理，不能重新执行原任务。只读取既有消息、附件和执行记录；'
                             '禁止再次执行任何外部写入操作、命令或任务提交。给出原任务的结果，或明确受阻原因。'
-                            '继续遵循引用回复与收件箱协议。原请求：\n'+prompt)
-                    self.store.audit('off_topic_correction','time-only final rejected; read-only correction',umo=chat['umo'])
+                            '继续遵循引用回复与收件箱协议；已送达的回复不要重发。待答消息：'+json.dumps(unanswered,ensure_ascii=False)+
+                            '\n上一轮文本：'+final_text+'\n原请求：\n'+prompt)
+                    self.store.audit('off_topic_correction' if off_topic else 'final_reply_recovery','one read-only result finalization',umo=chat['umo'])
                     continue
+                if not final_text.strip() and inbox:
+                    final_text='GROUP_DONE'
                 break
             except CodexTurnError as exc:
                 if exc.retryable and transient_retries < 2:
@@ -355,6 +365,8 @@ class CodexBridgeRuntime:
                     raise
                 history_resets += 1
         parsed = self.parse_output(final_text, workspace)
+        if finalized_parts:
+            parsed.text='\n'.join([self.parse_output(part,workspace).text for part in finalized_parts]+[parsed.text])
         parsed.session_id = sid
         parsed.workspace = workspace
         parsed.mode = mode
@@ -362,6 +374,17 @@ class CodexBridgeRuntime:
         parsed.turn_id = str(chat.get('_turn_id') or f'{sid}:{request_id}:{getattr(self,"_terminal_seq",0)}')
         parsed.attachment_receipts = attachments
         return parsed
+
+    @staticmethod
+    def _unanswered_final(inbox, text):
+        if not inbox:return []
+        pending=[x for x in inbox.items.values() if x.get('seen') and not x.get('done')
+                 and not x.get('proposed_final') and x.get('status') in ('queued','running')]
+        covered=set(re.findall(r'\[\[QQ_MESSAGE:([^\]]+)\]\]',text))
+        covered_tasks={x['task_id'] for x in pending if x['message_id'] in covered}
+        if text.strip() and text.strip() not in ('GROUP_DONE','[[QQ_REPLY]]GROUP_DONE[[/QQ_REPLY]]') and '[[QQ_MESSAGE:' not in text and len({x['task_id'] for x in pending})==1:
+            return []
+        return [{'message_id':x['message_id'],'text':x.get('text','')} for x in pending if x['task_id'] not in covered_tasks]
 
     @staticmethod
     def _confirmed_identity_context(profile, session_detail, mode):
@@ -686,6 +709,11 @@ class CodexBridgeRuntime:
         result = []
         seen = {}
         for source in sources:
+            # Scoped documents are read/downloaded by ID. Avoid a second full
+            # Base64 copy and HAPI's smaller JSON upload ceiling (50 MiB).
+            mime=source.get('mimeType') or mimetypes.guess_type(str(source.get('name') or source.get('path') or ''))[0] or ''
+            if source.get('_attachment_id') and not mime.startswith('image/') and str(source.get('componentType','')).lower()!='image':
+                continue
             try:
                 raw, filename, mime_type = await self._read_source(source)
                 digest = hashlib.sha256(raw).hexdigest()
@@ -840,6 +868,15 @@ class CodexBridgeRuntime:
                     self._terminal_seq=max(int(m.get('seq',0)) for m in new_messages)
                     await self._observe(phase='awaiting_delivery', terminalObservedAt=time.time())
                     return text
+            elif detail.get('thinking') is False and not requests and new_messages:
+                # A terminal event can follow tool-delivered replies without a
+                # final assistant message. Let the inbox verify receipts and, if
+                # needed, do one read-only finalization instead of waiting 5 min.
+                last=max(new_messages,key=lambda m:int(m.get('seq',0)))
+                inner=(last.get('content') or {}).get('content') or {}
+                if isinstance(inner,dict) and inner.get('type')=='event' and (inner.get('data') or {}).get('type')=='ready':
+                    self._terminal_seq=int(last.get('seq',0))
+                    return ''
             if inactive_since is not None and now - inactive_since >= 5:
                 raise CodexTurnError('Codex 执行器已离线，本轮未完成')
             if now - last_activity_at >= inactivity_timeout:
