@@ -174,6 +174,8 @@ class CodexQQBridgePlugin(Star):
         logger.info("QQ conversation insertion: explicit steer RPC=%s",
                     callable(getattr(session_ops, 'steer_queued_message', None)))
         logger.info("QQ live continuity: active goal binding and message-scoped replies enabled")
+        logger.info("QQ scoped cancellation: handlers_ready=%s", callable(getattr(ConversationState,'request_cancel',None))
+                    and callable(getattr(GroupInbox,'cancel_goal',None)) and parse_chat_command('取消当前任务').get('action')=='cancel')
         self._request_tasks: set[asyncio.Task] = set()
         self._public_gate = asyncio.Semaphore(
             max(1, min(int(config.get("public_concurrency", 2)), 2))
@@ -324,6 +326,9 @@ class CodexQQBridgePlugin(Star):
 
         query = parse_chat_command(clean_text)
         if query:
+            if query['action'] == 'cancel':
+                await self._cancel_chat_goal(event,query,message_row_id)
+                return
             if query['action'] == 'timetable_status':
                 if not self._server_mode_allowed(chat,sender_id):
                     overview = '课表状态仅支持管理员私聊查询。'
@@ -574,6 +579,42 @@ class CodexQQBridgePlugin(Star):
                 await asyncio.gather(pump, return_exceptions=True)
                 await self._settle_insertion(inbox)
 
+    async def _cancel_chat_goal(self, event, command, row_id):
+        umo,sender=event.unified_msg_origin,str(event.get_sender_id())
+        state=self._conversation_state()
+        try:
+            reply_id=command.get('reply_id') or next((str(c.id) for c in event.get_messages() or [] if isinstance(c,Comp.Reply)),None)
+            task=state.cancel_target(umo,sender,command.get('id'),reply_id)
+            if not task:
+                await self._send_reply(event,'当前没有可取消的请求。')
+                return
+            inbox=getattr(self,'_group_inboxes',{}).get(umo)
+            async def apply():
+                in_flight=bool(task.get('session_id') or task['status'] in ('running','recovering'))
+                if inbox:
+                    pending=getattr(inbox,'pending_delivery',None)
+                    in_flight=in_flight or any(x['task_id']==task['id'] and x['seen'] for x in inbox.items.values()) or bool(
+                        pending and any(x['task_id']==task['id'] for x in pending[3]))
+                result=state.request_cancel(task['id'],umo=umo,sender=sender,source=str(row_id),awaiting_terminal=in_flight)
+                if result and inbox and not inbox.closed and task['id'] not in inbox.cancellations:
+                    inbox.cancel_goal(task['id'],sender)
+                return result
+            if inbox:
+                async with inbox.reply_lock:result=await apply()
+            else:result=await apply()
+            if result is None:text='这件事已经结束，已有结果和记录保留。'
+            elif result['confirmed']:text='这件事已取消，后续不会再执行；已有结果和记录保留。'
+            else:text='已受理取消，停止为这件事安排后续处理，等待当前执行结束并核对已有操作；其他请求继续。已经发生的操作不会自动撤销。'
+            self.store.audit('goal_cancel_requested',f"task_id={task['id']} confirmed={bool(result and result['confirmed'])}",umo=umo,sender_id=sender)
+            await self._send_reply(event,text)
+        except (ValueError,PermissionError) as exc:
+            await self._send_reply(event,str(exc))
+
+    def _acknowledge_cancellations(self, inbox, local_id):
+        for task_id in inbox.cancellation_deliveries.pop(local_id,[]):
+            inbox.cancel_notified.add(task_id)
+            self._conversation_state().receipt(task_id,'cancel_accepted',local_id,'执行端收到取消要求；尚不等于在途操作停止')
+
     async def _settle_insertion(self, inbox):
         pending=getattr(inbox,'pending_delivery',None)
         if not pending:return
@@ -581,7 +622,9 @@ class CodexQQBridgePlugin(Star):
         outcome=await session_ops.cancel_queued_insertion(run['client'],run['session_id'],local_id)
         inbox.pending_delivery=None
         if outcome=='cancelled':
+            inbox.cancellation_deliveries.pop(local_id,None)
             return  # Only confirmed unconsumed input may enter the next round.
+        if outcome=='invoked':self._acknowledge_cancellations(inbox,local_id)
         for item in rows:
             if item['done'] or item.get('proposed_final'):continue
             item['seen']=True
@@ -646,6 +689,7 @@ class CodexQQBridgePlugin(Star):
                             steer_uncertain=True
                     if delivery=='invoked':
                         last_revision=revision
+                        self._acknowledge_cancellations(inbox,local_id)
                         for item in rows:
                             state=self._conversation_state()
                             state.receipt(item['task_id'],'steer_accepted',local_id,str(item['row_id']))
@@ -657,7 +701,7 @@ class CodexQQBridgePlugin(Star):
                             state.read(item['row_id'])
                         self.store.audit('group_insert_accepted',f'revision={revision} count={len(rows)} '
                                          f'message_ids={",".join(x["message_id"] for x in rows)} '
-                                         f'wait_ms={int(1000*(time.monotonic()-min(x["arrived"] for x in rows)))}',umo=umo)
+                                         f'wait_ms={int(1000*(time.monotonic()-min(x["arrived"] for x in rows))) if rows else 0}',umo=umo)
                         outstanding=None
                         inbox.pending_delivery=None
                     else:
@@ -675,8 +719,9 @@ class CodexQQBridgePlugin(Star):
                 continue
             revision = inbox.revision
             new = [x for x in inbox.pending() if not x['seen']]
+            cancellations=[v for k,v in inbox.cancellations.items() if k not in inbox.cancel_notified]
             inbox.changed.clear()
-            if not new or revision <= last_revision:
+            if not (new or cancellations) or revision <= last_revision:
                 continue
             messages=[{k:x[k] for k in ('message_id','sender_id','sender_name','text','task_id','reply_scope')} for x in new]
             goals={}
@@ -688,13 +733,15 @@ class CodexQQBridgePlugin(Star):
                        '下一步先用 qq_group_reply 实际回应这些新消息，再启动新的长工具调用，不等旧任务全部完成。'
                        '补充直接修改当前思考和计划；确认具体改了什么，不要另起任务或重做已有操作。'
                        'reply_scope=message 的闲聊、催回应和进度问题只答本条，不代表工作完成。'
+                       'cancelled_tasks 中的目标已被原用户撤回：停止后续工具和旧答复，保留已有操作，其他目标继续；没有剩余工作时结束本轮。'
                        '数据已在下方，无需为确认收到而重复读取收件箱。需要附件或更多上下文再读 qq_group_inbox。\n'+json.dumps(
-                           {'messages':messages,'reply_now':True,'tasks':goals},ensure_ascii=False),
+                           {'messages':messages,'reply_now':bool(new),'tasks':goals,'cancelled_tasks':cancellations},ensure_ascii=False),
                        'localId':f'qq-insert-{uuid.uuid4()}', 'deliveryMode':'steer'}
             try:
                 # Never retry an indeterminate send: the model may already have acted.
                 outstanding=(dict(run),payload['localId'],revision,new)
                 inbox.pending_delivery=outstanding
+                inbox.cancellation_deliveries[payload['localId']]=[x['task_id'] for x in cancellations]
                 steer_uncertain=False
                 response = await run['client'].post(f'/api/sessions/{run["session_id"]}/messages', json=payload)
                 try:
@@ -727,6 +774,8 @@ class CodexQQBridgePlugin(Star):
         item = inbox.items.get(str(args.get('message_id') or ''))
         if not item:
             raise ValueError('message_id 不属于本群本轮收件箱')
+        if self._conversation_state().cancellation(item['task_id']):
+            raise PermissionError('该请求已取消后续处理，不能再发送旧答复。')
         reply_id = str(args.get('reply_id') or '')
         text = args.get('text', '')
         if not reply_id or len(reply_id)>100 or not isinstance(text,str) or len(text)>12000:
@@ -766,6 +815,7 @@ class CodexQQBridgePlugin(Star):
         identity = json.dumps(args, sort_keys=True, ensure_ascii=False)
         key = (item['message_id'], reply_id)
         async with inbox.reply_lock:
+            if state.cancellation(item['task_id']):raise PermissionError('该请求已取消后续处理，不能再发送旧答复。')
             previous = inbox.replies.get(key)
             if previous:
                 if previous['body'] != identity:
@@ -815,11 +865,12 @@ class CodexQQBridgePlugin(Star):
         failed_tasks = set()
 
         async def deliver(item, args):
-            if item['task_id'] in failed_tasks:
+            if item['task_id'] in failed_tasks or self._conversation_state().cancellation(item['task_id']):
                 return
             try:
                 await self._group_reply(chat['umo'], inbox, args)
             except Exception as exc:
+                if self._conversation_state().cancellation(item['task_id']):return
                 # One person's invalid answer or lost receipt must not discard
                 # the already-generated results and terminal events of others.
                 failed_tasks.add(item['task_id'])
@@ -855,6 +906,9 @@ class CodexQQBridgePlugin(Star):
             if item.get('proposed_final') and getattr(result,'terminal',False):
                 inbox.mark(item,'completed')
                 self._conversation_state().receipt(item['task_id'],'terminal',getattr(result,'turn_id','') or result.session_id)
+        if getattr(result,'terminal',False):
+            for task_id in inbox.cancellations:
+                self._conversation_state().settle_cancel(task_id,getattr(result,'turn_id','') or result.session_id)
         return not failed_tasks
 
     def _stored_sources(self, umo, row_id):
@@ -1239,6 +1293,8 @@ class CodexQQBridgePlugin(Star):
             origin = inbox.items.get(str(arguments.pop('qq_message_id', '')))
             if not origin:
                 raise ValueError('qq_message_id 必须是本轮收件箱中的原消息 ID')
+            if self._conversation_state().cancellation(origin['task_id']):
+                raise PermissionError('该请求已取消后续处理，禁止启动新工具。')
             event = origin['event']
             # Watching reads current status then idempotently registers a live
             # in-process monitor. An old tool receipt cannot prove it still lives.
@@ -1255,6 +1311,8 @@ class CodexQQBridgePlugin(Star):
                 self._tool_event.reset(context_token)
             result = await self._materialize_tool_images(umo,event,result)
             if watch_request:
+                if self._conversation_state().cancellation(origin['task_id']):
+                    raise PermissionError('该请求已取消，不再新增监控。')
                 # The status query has no side effects. Record the operation
                 # only once it succeeds, immediately before registration.
                 self._conversation_state().receipt(origin['task_id'],'tool_started',operation,name)

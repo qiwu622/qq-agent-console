@@ -1,4 +1,4 @@
-"""Local, read-only chat controls. Parsing is shared by intake and watch backfill."""
+"""Local chat controls. Parsing is shared by intake and watch backfill."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,12 @@ LABELS = {
 
 def parse_chat_command(text):
     value = (text or '').strip().strip('。？！?!').strip()
+    quoted=re.match(r'^\s*\[引用消息\(.*?MSG_ID:\s*([^\]]+)\)\]\s*',value,re.S)
+    cancel_body=value[quoted.end():].strip() if quoted else value
+    cancel=re.fullmatch(r'(?:取消(?:当前)?任务|停止(?:当前)?任务|取消吧?|停下|停止|/bot cancel)(?:\s+([a-f0-9]{12}))?',cancel_body,re.I)
+    if cancel:
+        return {'action':'cancel','id':cancel.group(1).lower() if cancel.group(1) else None,
+                'reply_id':quoted.group(1).strip() if quoted else None}
     aliases = {
         '机器人帮助': 'help', '使用帮助': 'help', '机器人状态': 'status',
         '任务面板': 'panel', '任务列表': 'tasks', '当前任务': 'tasks',
@@ -83,7 +89,9 @@ def _delivery(db, task_id):
 
 
 def _task_lines(db, row, now, detail=False):
-    lines = [f"{row['id']} · {LABELS.get(row['status'], '状态待核对')} · {safe_text(row['title'], 80)}"]
+    cancelling=row['status']!='cancelled' and db.execute("SELECT 1 FROM task_receipts WHERE task_id=? AND kind='cancel_requested'",(row['id'],)).fetchone()
+    label='取消待确认' if cancelling else LABELS.get(row['status'], '状态待核对')
+    lines = [f"{row['id']} · {label} · {safe_text(row['title'], 80)}"]
     if row['conversation_archived_at']:
         lines.append('已转入历史记录；未自动重试或标为完成。')
     lines.append('记录更新：' + _age(row['updated_at'], now))
@@ -156,6 +164,7 @@ def render_chat_command(state, command, *, umo, sender, admin=False, mode='norma
             '• 我的任务：查看自己在当前窗口的未完成任务\n'
             '• 当前任务：查看未完成任务；最近任务：查看最近记录\n'
             '• 任务详情 编号：查看进展、结果和 QQ 送达确认\n'
+            '• 取消当前任务 / 取消任务 编号：取消自己在本窗口的工作；已在执行的操作需等结束核对\n'
             '• 机器人状态：快速查询；任务面板：打开只读任务页（如已配置）\n'
             '• 当前模型：查看新轮次配置及最近一次执行端确认\n'
             '• 我的任务 2 / 最近任务 2：查看第二页\n'

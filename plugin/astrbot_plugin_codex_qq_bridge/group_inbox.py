@@ -25,6 +25,7 @@ GROUP_INSTRUCTION = """【多人插入式对话规则】
 【补充默认接入当前思考】同一发送人在工作执行中发来的新消息默认归于当前目标。按原话更新正在执行的计划和约束，不要当成另一个待排队任务；只有明确换题或指定另一目标时才分开。插入消息的下一步先用 qq_group_reply 回答新问题或说明已经理解的具体修改，再启动后续长工具调用。不要只在分析中说“已收到”，也不要等到最终汇总才补答。不能打断已运行工具时，在工具返回后的第一个可回复节点接话。
 reply_scope=message 表示这条是闲聊、确认或问进度：只回答这条消息，不代表原工作完成，不能用它覆盖原工作。此类消息的一条有效 progress/final 答复即完成本次接话，不需要收尾时再重复发“任务未完成”。reply_scope=task 的补充仍必须体现在最终执行结果中。进度以真实记录为准；没有新结果就如实说明，不编造进展。
 【继续原目标】tasks.goal 才是未完成目标，requests 中的“继续”和被引用的报错只是补充。先核对 error、receipts 和已有结果，确认阻塞解除后从未完成处推进，不能重新执行已成功或结果未知的外部操作。遇到仍未解除的限流、审批或断联，说明具体阻塞，不再诱导对方连续发“继续”。
+【按目标取消】cancelled_tasks 是用户已撤回的目标。立即停止为这些目标启动新工具或继续发送旧答复，保留已经发生的操作记录；其他人的目标和同一人的其他目标照常处理。已运行的工具可能仍需返回，不能假称已经撤销。没有其他待处理消息时结束本轮，不要为取消另起任务或重新执行。
 【自然使用表情包】轻松闲聊、接梗、庆祝、安慰等适合的场景，可以主动从机器人已有 QQ 收藏中挑一张贴合语境的表情包，不必等用户明确要求。文字和表情自然搭配，也可以只用一张表情接话；不要每条必发、连续刷屏或反复发同一张。认真解释、报错受阻、审批和任务进展优先把话说清楚，不用表情敷衍。
 通过 qq_list_favorite_emojis 查看已有收藏，必要时分页；用 qq_preview_favorite_emoji 取得候选图片附件，再通过 action=attachment 实际查看内容后选择，不能根据链接或编号猜表情含义。发送时在 qq_group_reply 中提供 emoji_id（列表返回值），text 可为空，照常提供原 message_id、reply_id 和 kind；一般配最终答复一起发送。已发送的表情不要在最终输出里再复述“表情已发送”。
 每次回复最多一张；没有合适的收藏、预览不可用或工具失败时直接正常文字聊天，不为了找表情拖延回答，不声称已经发送。不自动收藏聊天里的照片、隐私截图或陌生图片，收藏仍需用户明确要求。
@@ -76,6 +77,17 @@ class GroupInbox:
         self.revision = 0
         self.last_reply_revision = 0
         self.token = None
+        self.cancellations = {}
+        self.cancellation_deliveries = {}
+        self.cancel_notified = set()
+
+    def cancel_goal(self, task_id, sender_id):
+        self.cancellations[task_id]={'task_id':task_id,'sender_id':sender_id}
+        for item in self.items.values():
+            if item['task_id']==task_id:
+                item.update(done=True,status='cancelled',proposed_final=False)
+        self.revision+=1
+        self.changed.set()
 
     def add(self, event, row_id, text, sources):
         message_id = str(event.message_obj.message_id or row_id)
@@ -100,6 +112,7 @@ class GroupInbox:
         return [x for x in self.items.values() if not x['done'] and x['status'] in ('queued','running')]
 
     def mark(self, item, status, error=''):
+        if item['task_id'] in self.cancellations:return
         item['status'] = status
         item['done'] = status in ('completed','cancelled','failed')
         if self.state:
@@ -118,6 +131,6 @@ class GroupInbox:
                              'wait_seconds':int(now-x['arrived'])})
             x['seen'] = True
             if self.state: self.state.read(x['row_id'])
-        return {'revision':self.revision, 'messages':result,
+        return {'revision':self.revision, 'messages':result,'cancelled_tasks':list(self.cancellations.values()),
                 'tasks':{x['task_id']:self.state.task_context(x['task_id']) for x in pending} if self.state else {},
                 'reply_now':bool(pending) and (self.revision-self.last_reply_revision >= 3 or now-pending[0]['arrived'] >= 10)}

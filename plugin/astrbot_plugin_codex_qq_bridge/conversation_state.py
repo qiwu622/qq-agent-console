@@ -121,7 +121,8 @@ class ConversationState(TaskLedger):
           (SELECT m.text FROM conversation_inbox i JOIN messages m ON m.id=i.message_row_id
            WHERE i.task_id=t.id ORDER BY m.id LIMIT 1) origin_text,
           (SELECT max(i.message_row_id) FROM conversation_inbox i WHERE i.task_id=t.id) last_input,
-          (SELECT max(i.created_at) FROM conversation_inbox i WHERE i.task_id=t.id) last_input_at
+          (SELECT max(i.created_at) FROM conversation_inbox i WHERE i.task_id=t.id) last_input_at,
+          EXISTS(SELECT 1 FROM task_receipts r WHERE r.task_id=t.id AND r.kind='cancel_requested') cancel_requested
           FROM tracked_tasks t WHERE '''+' AND '.join(clauses)+' ORDER BY last_input DESC,t.created_at DESC',args)]
 
     @staticmethod
@@ -175,7 +176,7 @@ class ConversationState(TaskLedger):
             body = message_body(msg['text'])
             has_files = bool(db.execute('SELECT 1 FROM attachments WHERE message_row_id=?', (row_id,)).fetchone())
             all_tasks=self._conversation_tasks(db,msg['umo'],msg['sender_id'])
-            resumable=[t for t in all_tasks if t['status'] in ('queued','running','waiting','blocked','recovering')]
+            resumable=[t for t in all_tasks if t['status'] in ('queued','running','waiting','blocked','recovering') and not t['cancel_requested']]
             candidates=[t for t in resumable if not t['conversation_archived_at'] and self._human_goal(t)]
             last_turn=next((t for t in all_tasks if t['last_input']),None)
             chat_continuation=bool(BARE_CONTINUE.fullmatch(body) and last_turn and
@@ -190,6 +191,8 @@ class ConversationState(TaskLedger):
                 continuation = bool(FOLLOWUP.search(body) or CORRECTION.search(body) or has_files)
                 recent=next((t for t in all_tasks if t['last_input'] and self._human_goal(t)),None)
                 bare=bool(BARE_CONTINUE.fullmatch(body))
+                if bare and recent and recent['cancel_requested']:
+                    raise ValueError('最近那件事已申请取消，不会自动恢复。需要重新处理时请明确发送“新任务：具体要求”。')
                 # During a live conversation, ordinary new wording is guidance
                 # for its current goal, not an implicit new work order. Explicit
                 # quotes/targets above win; NEW_TASK opts out. Scope and owner
@@ -241,6 +244,7 @@ class ConversationState(TaskLedger):
             raise ValueError('invalid inbox state')
         item = self.item(row_id)
         if not item: return
+        if self.cancellation(item['task_id']):return
         with self.db() as db:
             db.execute('UPDATE conversation_inbox SET state=?,error=? WHERE message_row_id=?', (state,error[:500],row_id))
             states = {r[0] for r in db.execute('SELECT state FROM conversation_inbox WHERE task_id=? AND superseded_by IS NULL', (item['task_id'],))}
@@ -265,6 +269,10 @@ class ConversationState(TaskLedger):
         return self.update(child['id'],baseline=baseline,progress='已提交给执行端，等待实际完成结果')
 
     def reconcile_parent(self,parent_id):
+        if self.cancellation(parent_id):
+            ended=self.receipts(parent_id,'cancel_turn_ended')
+            if ended:self.settle_cancel(parent_id,ended[0]['reference'])
+            return
         with self.db() as db:
             row=db.execute('SELECT message_row_id,state FROM conversation_inbox WHERE task_id=? ORDER BY message_row_id DESC LIMIT 1',(parent_id,)).fetchone()
         if row:
@@ -283,10 +291,62 @@ class ConversationState(TaskLedger):
         return [dict(r) for r in rows]
 
     def receipt(self, task_id, kind, reference, detail=''):
+        if kind=='steer_accepted':
+            # One batch can steer several messages for the same goal.
+            reference=str(reference)+':message:'+str(detail)
         with self.db() as db:
             db.execute('INSERT OR REPLACE INTO task_receipts VALUES(?,?,?,?,?)', (task_id,kind,str(reference),str(detail)[:2000],self.clock()))
 
+    def cancellation(self, task_id):
+        with self.db() as db:
+            row=db.execute("SELECT * FROM task_receipts WHERE task_id=? AND kind='cancel_requested' LIMIT 1",(task_id,)).fetchone()
+            confirmed=db.execute("SELECT 1 FROM task_receipts WHERE task_id=? AND kind='cancel_confirmed' LIMIT 1",(task_id,)).fetchone()
+        return {**dict(row),'confirmed':bool(confirmed)} if row else None
+
+    def cancel_target(self, umo, sender, task_id=None, reply_id=None):
+        with self.db() as db:
+            if reply_id and not task_id:
+                row=db.execute('SELECT i.task_id FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE m.umo=? AND m.sender_id=? AND m.message_id=?',(umo,sender,reply_id)).fetchone()
+                task_id=row['task_id'] if row else self.resolve_reply_task(umo,sender,reply_id)
+                if not task_id:raise PermissionError('只能取消当前窗口中自己的请求；请引用原消息或指定任务编号。')
+            tasks=self._conversation_tasks(db,umo,sender)
+        if task_id:
+            task=next((t for t in tasks if t['id']==task_id),None)
+            if not task:raise PermissionError('只能取消当前窗口中自己的请求。')
+            return task
+        # Repeating "cancel" must not walk backwards and cancel older goals.
+        return next((t for t in tasks if t['cancel_requested'] or
+            t['status'] in ('queued','running','waiting','blocked','recovering') and not t['conversation_archived_at']),None)
+
+    def request_cancel(self, task_id, *, umo, sender, source, awaiting_terminal):
+        now=self.clock()
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            task=db.execute('SELECT * FROM tracked_tasks WHERE id=? AND umo=? AND owner=? AND external=0',(task_id,umo,sender)).fetchone()
+            if not task:raise PermissionError('只能取消当前窗口中自己的请求。')
+            if db.execute("SELECT 1 FROM task_receipts WHERE task_id=? AND kind='cancel_requested'",(task_id,)).fetchone():return self.cancellation(task_id)
+            if task['status'] in ('completed','failed','cancelled','interrupted'):return None
+            db.execute('INSERT INTO task_receipts VALUES(?,?,?,?,?)',(task_id,'cancel_requested','request',str(source),now))
+            db.execute("UPDATE conversation_inbox SET state='cancelled',error='用户取消后续处理' WHERE task_id=? AND state NOT IN ('completed','failed','cancelled')",(task_id,))
+            db.execute("UPDATE followup_watches SET state='stopped' WHERE task_id=? AND state='active'",(task_id,))
+            db.execute("UPDATE tracked_tasks SET status='blocked',progress='已受理取消，等待当前执行结束并核对已有操作',conversation_archived_at=0,conversation_archive_reason='用户已请求取消',updated_at=? WHERE id=?",(now,task_id))
+        if not awaiting_terminal:self.settle_cancel(task_id,'not-started')
+        return self.cancellation(task_id)
+
+    def settle_cancel(self, task_id, terminal):
+        request=self.cancellation(task_id)
+        if not request or request['confirmed']:return
+        self.receipt(task_id,'cancel_turn_ended',terminal,'当前受控轮次已结束；独立子任务和未知操作仍须核对')
+        if any(c['status'] in ('queued','running','recovering','delegated','waiting','blocked') for c in self.children(task_id)) or self.uncertain_operations(task_id):
+            self.update(task_id,status='blocked',progress='已停止继续处理；已有操作或子任务结果尚未确认，取消仍待核对')
+            return
+        with self.db() as db:
+            now=self.clock()
+            db.execute('INSERT OR IGNORE INTO task_receipts VALUES(?,?,?,?,?)',(task_id,'cancel_confirmed','terminal',str(terminal),now))
+            db.execute("UPDATE tracked_tasks SET status='cancelled',progress='已取消后续处理；已有结果和操作记录保留',conversation_archived_at=?,updated_at=?,finished_at=? WHERE id=?",(now,now,now,task_id))
+
     def begin_tool(self, task_id, name, arguments):
+        if self.cancellation(task_id):raise PermissionError('该请求已取消后续处理，禁止启动新工具。')
         if not name.startswith(('qq_memory_', 'qq_knowledge_', 'qq_task_')) and name not in (
                 'qq_list_favorite_emojis','qq_preview_favorite_emoji'):
             with self.db() as db:
@@ -375,6 +435,7 @@ class ConversationState(TaskLedger):
             db.execute("UPDATE qq_reply_outbox SET state='sent',receipt=? WHERE umo=? AND task_id=? AND message_id=? AND reply_id=?", (raw,umo,task_id,message_id,reply_id))
 
     def start_watch(self, umo, task_id, origin_row, seconds=300, count=12):
+        if self.cancellation(task_id):raise PermissionError('该请求已取消，不能重新开启补充监听。')
         task = self.get(task_id,umo)
         item = self.item(origin_row)
         if not task or not item or item['task_id'] != task_id or task['status'] in ('completed','cancelled','failed'):
