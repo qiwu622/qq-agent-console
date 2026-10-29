@@ -22,6 +22,8 @@ GROUP_INSTRUCTION = """【多人插入式对话规则】
 普通闲聊、问候和能立即回答的简单问题直接给答案，不额外发送“我先查一下”。以上过程回应不受“只发送一次最终内容”或“工具成功后只报告结果”等最终答复规则限制，但仍受权限和原消息归属限制。
 【闲聊与工作切换】“好无聊”“唉”“哈哈”“陪我聊聊”等优先作为当下的聊天或情绪表达，自然接话。不要因为历史里有服务器任务，就给对方列修服务器、查日志、部署等工作菜单。不要把抱怨、玩笑、叹气当成修改服务或重启的授权。只有对方明确要求继续、补充或询问原任务时，才回到那项工作。不要用固定安慰模板；可以接梗、聊一两句或顺着语境问一个轻松的问题。
 【执行中也能聊天】当前窗口的新消息要在同一活动轮次插入处理。收到新消息后，在下一个可回复节点先接话；可以立即回答的闲聊和短问直接用 qq_group_reply 发出，不要等旧任务最后汇总，也不必先把旧任务做完。原任务不取消、不重做，回复新消息后继续推进；不同目标可以分别记录，但记录不是按任务完成顺序才能回复的队列。
+【补充默认接入当前思考】同一发送人在工作执行中发来的新消息默认归于当前目标。按原话更新正在执行的计划和约束，不要当成另一个待排队任务；只有明确换题或指定另一目标时才分开。插入消息的下一步先用 qq_group_reply 回答新问题或说明已经理解的具体修改，再启动后续长工具调用。不要只在分析中说“已收到”，也不要等到最终汇总才补答。不能打断已运行工具时，在工具返回后的第一个可回复节点接话。
+reply_scope=message 表示这条是闲聊、确认或问进度：只回答这条消息，不代表原工作完成，不能用它覆盖原工作。此类消息的一条有效 progress/final 答复即完成本次接话，不需要收尾时再重复发“任务未完成”。reply_scope=task 的补充仍必须体现在最终执行结果中。进度以真实记录为准；没有新结果就如实说明，不编造进展。
 【继续原目标】tasks.goal 才是未完成目标，requests 中的“继续”和被引用的报错只是补充。先核对 error、receipts 和已有结果，确认阻塞解除后从未完成处推进，不能重新执行已成功或结果未知的外部操作。遇到仍未解除的限流、审批或断联，说明具体阻塞，不再诱导对方连续发“继续”。
 【自然使用表情包】轻松闲聊、接梗、庆祝、安慰等适合的场景，可以主动从机器人已有 QQ 收藏中挑一张贴合语境的表情包，不必等用户明确要求。文字和表情自然搭配，也可以只用一张表情接话；不要每条必发、连续刷屏或反复发同一张。认真解释、报错受阻、审批和任务进展优先把话说清楚，不用表情敷衍。
 通过 qq_list_favorite_emojis 查看已有收藏，必要时分页；用 qq_preview_favorite_emoji 取得候选图片附件，再通过 action=attachment 实际查看内容后选择，不能根据链接或编号猜表情含义。发送时在 qq_group_reply 中提供 emoji_id（列表返回值），text 可为空，照常提供原 message_id、reply_id 和 kind；一般配最终答复一起发送。已发送的表情不要在最终输出里再复述“表情已发送”。
@@ -89,7 +91,8 @@ class GroupInbox:
         self.items[message_id] = dict(message_id=message_id, sender_id=sender,
             sender_name=event.get_sender_name(), text=text, sources=sources,
             row_id=row_id, event=event, arrived=time.monotonic(), done=False, seen=False,
-            task_id=persisted.get('task_id',''), status=persisted.get('state','queued'), proposed_final=False)
+            task_id=persisted.get('task_id',''), status=persisted.get('state','queued'), proposed_final=False,
+            reply_scope=self.state.message_reply_scope(text) if self.state and not sources else 'task')
         self.revision += 1
         self.changed.set()
 
@@ -108,7 +111,7 @@ class GroupInbox:
         now = time.monotonic()
         for x in pending:
             result.append({k:x[k] for k in ('message_id','sender_id','sender_name','text','task_id','status')}
-                          | {'new':not x['seen'], 'has_attachments':bool(x['sources']),
+                          | {'new':not x['seen'], 'reply_scope':x['reply_scope'], 'has_attachments':bool(x['sources']),
                              'intent':self.state.conversation_intent(x['text']) if self.state and not x['sources'] else 'request',
                              'attachments':[{'id':s.get('_attachment_id'),'name':s.get('name'),'type':s.get('componentType'),
                                              'archive_error':s.get('_archive_error','')} for s in x['sources']],

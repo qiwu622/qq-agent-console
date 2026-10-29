@@ -15,7 +15,7 @@ from .task_ledger import TaskLedger, safe_text
 from .chat_commands import LABELS, parse_chat_command
 
 FOLLOWUP = re.compile(r'^(?:请继续|继续|接着|补充|还有|另外补|上面|这几张|这些|查看上面|请查看上面|答案|不用解析|更正|改成|(?:对(?:的)?|是的)(?=$|[\s，,。.!！?？:：]))')
-NEW_TASK = re.compile(r'^(?:新任务|换个话题|另一个任务|重新开始)')
+NEW_TASK = re.compile(r'^(?:新任务|换个话题|换个任务|另一个任务|另开(?:一个)?任务|重新开始)')
 CORRECTION = re.compile(r'^(?:先别|不要|不用|别|改成|更正|补充|刚才|那个|还是|我说的是|第[一二三四五六七八九十\d]+[张个份])')
 WORK_REQUEST = re.compile(r'检查|查看|排查|分析|整理|处理|答题|修复|部署|重启|关机|安装|上传|下载|生成|创建|修改|监控|提醒|定时|帮我查|搜索|查一下|任务|文件|图片|发图|写(?:一|个|份|代码)|发(?:送|给)|删除|取消|停止')
 BARE_CONTINUE = re.compile(r'^(?:请)?(?:继续(?:吧|执行|处理|做)?|接着(?:做|处理|执行)?)[\s。.!！?？]*$')
@@ -31,6 +31,15 @@ def conversation_intent(text):
     return 'chat' if re.fullmatch(r'(?:好?无聊(?:啊|呀|了)?|唉+|哎+|哈哈+|你好(?:啊|呀)?|嗨|哈喽|早(?:上好)?|晚安|累了|好累|陪我聊(?:聊|会儿|一会)?|聊聊天|你在干嘛|你真的是笨蛋ai[唉啊呀]?)', body, re.I) else 'request'
 
 
+def message_reply_scope(text):
+    """An aside can be answered without declaring the shared work complete."""
+    body = re.sub(r'[\s，,。.!！?？]', '', message_body(text))
+    checkin = re.fullmatch(r'(?:测到哪了|做到哪了|进展怎么样|进度怎么样|现在进度|怎么样了|好了没|好了吗|完成了吗|'
+                          r'知道了吗|明白了吗|收到没|收到没有|在吗|人呢|回复我|先回复我|先回我|'
+                          r'人呢先回复我|人呢先回我)', body)
+    return 'message' if checkin or conversation_intent(text) == 'chat' else 'task'
+
+
 def continuation_choices(candidates):
     titles = [re.sub(r'\s+', ' ', safe_text(message_body(t.get('origin_text') or t['title']), 32)) for t in candidates[:2]]
     return '你想接着聊“'+'”还是“'.join(titles)+'”？引用要继续的那条消息就行。'
@@ -39,6 +48,7 @@ def continuation_choices(candidates):
 class ConversationState(TaskLedger):
     message_body = staticmethod(message_body)
     conversation_intent = staticmethod(conversation_intent)
+    message_reply_scope = staticmethod(message_reply_scope)
 
     def resolve_reply_task(self, umo, sender, reply_id):
         """Resolve own original messages or confirmed bot replies, never another owner."""
@@ -180,9 +190,17 @@ class ConversationState(TaskLedger):
                 continuation = bool(FOLLOWUP.search(body) or CORRECTION.search(body) or has_files)
                 recent=next((t for t in all_tasks if t['last_input'] and self._human_goal(t)),None)
                 bare=bool(BARE_CONTINUE.fullmatch(body))
-                live=[t for t in candidates if t['status'] in ('running','recovering')]
-                if len(live)==1 and continuation:
-                    task_id=live[0]['id']
+                # During a live conversation, ordinary new wording is guidance
+                # for its current goal, not an implicit new work order. Explicit
+                # quotes/targets above win; NEW_TASK opts out. Scope and owner
+                # were already constrained by _conversation_tasks.
+                live=[t for t in all_tasks if t['status'] in ('running','recovering')
+                      and not t['conversation_archived_at']]
+                if live:
+                    # An explicit new goal may still be awaiting steer ACK;
+                    # subsequent guidance belongs to that most recent focus.
+                    task_id=next(t['id'] for t in all_tasks if t['status'] in ('queued','running','recovering')
+                                 and not t['conversation_archived_at'])
                 elif bare and recent and recent['status'] in ('completed','cancelled','failed','interrupted') and not has_files:
                     raise ValueError('最近那件事已经结束，当前没有可继续的目标。你想在结果上继续做什么，直接告诉我就行。')
                 elif bare and recent and any(t['id']==recent['id'] for t in candidates):

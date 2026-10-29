@@ -48,7 +48,7 @@ class ContinuationStateTests(unittest.TestCase):
         self.state.mark(self.store.message_detail('g','first')['id'],'running')
         row=self.message('chat',text='好无聊')
         chat=self.state.admit(row)['task_id']
-        self.assertNotEqual(chat,original)
+        self.assertEqual(chat,original)  # A live aside stays in the same conversation/goal.
         self.assertEqual(self.state.get(original)['status'],'running')
         self.assertEqual(self.state.conversation_intent('好无聊'),'chat')
         self.assertEqual(self.state.conversation_intent('无聊，你继续修服务器'),'request')

@@ -381,10 +381,13 @@ class CodexBridgeRuntime:
         pending=[x for x in inbox.items.values() if x.get('seen') and not x.get('done')
                  and not x.get('proposed_final') and x.get('status') in ('queued','running')]
         covered=set(re.findall(r'\[\[QQ_MESSAGE:([^\]]+)\]\]',text))
-        covered_tasks={x['task_id'] for x in pending if x['message_id'] in covered}
+        covered_tasks={x['task_id'] for x in pending if x['message_id'] in covered and x.get('reply_scope')!='message'}
         if text.strip() and text.strip() not in ('GROUP_DONE','[[QQ_REPLY]]GROUP_DONE[[/QQ_REPLY]]') and '[[QQ_MESSAGE:' not in text and len({x['task_id'] for x in pending})==1:
-            return []
-        return [{'message_id':x['message_id'],'text':x.get('text','')} for x in pending if x['task_id'] not in covered_tasks]
+            # A plain work result cannot silently answer a late chat/check-in.
+            return [{'message_id':x['message_id'],'text':x.get('text','')} for x in pending
+                    if x.get('reply_scope')=='message' and len(pending)>1]
+        return [{'message_id':x['message_id'],'text':x.get('text','')} for x in pending
+                if x['message_id'] not in covered and (x.get('reply_scope')=='message' or x['task_id'] not in covered_tasks)]
 
     @staticmethod
     def _confirmed_identity_context(profile, session_detail, mode):
