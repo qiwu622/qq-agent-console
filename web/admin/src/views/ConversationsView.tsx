@@ -17,6 +17,25 @@ import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { useVisiblePolling } from '../hooks/useVisiblePolling';
 
+const replyLabels: Record<string, string> = { progress: '进展回复', needs_input: '请求补充', final: '结果回复', done: '结果回复', error: '异常说明' };
+const goalLabels: Record<string, string> = { queued: '待执行', running: '工作仍在进行', recovering: '恢复中', waiting: '等待补充', blocked: '工作受阻', failed: '执行失败', completed: '工作已完成', cancelled: '已取消' };
+
+const MessageEvidence: React.FC<{ message: ConversationMessage }> = ({ message: m }) => (
+  <div className="flex flex-wrap items-center gap-1.5 mt-2" aria-label="消息处理记录">
+    {m.isBot ? <>
+      {m.replyKind && <Badge>{replyLabels[m.replyKind] || '回复'}</Badge>}
+      {m.deliveryStatus && <Badge variant={m.deliveryStatus === 'delivered' ? 'success' : m.deliveryStatus === 'failed' ? 'danger' : 'warning'}>
+        {m.deliveryStatus === 'delivered' ? 'QQ 已确认送达' : m.deliveryStatus === 'failed' ? '发送失败' : '送达待核对'}
+      </Badge>}
+    </> : <>
+      {m.ingressState && <Badge>已保存</Badge>}
+      {m.executorAcceptedAt ? <span title={`插入确认：${new Date(m.executorAcceptedAt).toLocaleString('zh-CN')}`}><Badge variant="info">已确认插入</Badge></span>
+        : m.readAt ? <span title="仅读取了收件箱，不代表插入已确认或工作已完成。"><Badge>已读取</Badge></span> : null}
+    </>}
+    {m.goalStatus && <Badge variant={m.goalStatus === 'blocked' || m.goalStatus === 'failed' ? 'warning' : 'neutral'}>{goalLabels[m.goalStatus] || '状态待核对'}</Badge>}
+  </div>
+);
+
 export const ConversationsView: React.FC = () => {
   const { transport, openTaskDetail, addToast, mode, bootstrap } = useApp();
 
@@ -354,8 +373,8 @@ export const ConversationsView: React.FC = () => {
             </div>
           </div>
 
-          {/* Chat Window & Detail (8 Cols, min-h-[60dvh] on mobile per Review 3 Item 3) */}
-          <div className="md:col-span-8 lg:col-span-8 flex flex-col rounded-lg border border-console-800 bg-console-900 overflow-hidden min-h-[60dvh] md:min-h-0 md:h-full">
+          {/* Bound the timeline on phones too; messages scroll inside this panel. */}
+          <div className="md:col-span-8 lg:col-span-8 flex flex-col rounded-lg border border-console-800 bg-console-900 overflow-hidden h-[75dvh] min-h-[480px] md:min-h-0 md:h-full">
             {activeConversation?.id === activeConvId && activeConversation ? (
               <>
                 {/* Conversation Header & Supplement Watch Bar */}
@@ -442,7 +461,11 @@ export const ConversationsView: React.FC = () => {
                 </div>}
 
                 {/* Messages Body (Usable height on mobile) */}
-                <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-console-950/40 min-h-[280px]">
+                <div data-testid="conversation-timeline" className="flex-1 flex flex-col p-4 overflow-y-auto gap-3 bg-console-950/40 min-h-0">
+                  <p className="text-[11px] text-console-500 text-center shrink-0">
+                    {activeConversation.historyTruncated ? '仅展示最近 100 条记录。' : '展示已保存的消息和机器人回复。'}
+                    插入确认、工作结果和 QQ 送达分别记录。
+                  </p>
                   {msgLoading ? (
                     <div className="p-8 text-center text-xs text-console-400">
                       <Loader2 className="w-5 h-5 animate-spin mx-auto mb-1 text-accent" />
@@ -470,7 +493,8 @@ export const ConversationsView: React.FC = () => {
                       return (
                         <div
                           key={m.id}
-                          className={`flex flex-col max-w-[85%] rounded-lg p-3 text-xs leading-relaxed ${
+                          data-testid={`conversation-message-${m.id}`}
+                          className={`flex flex-col shrink-0 max-w-[95%] sm:max-w-[85%] min-w-0 rounded-lg p-3 text-xs leading-relaxed ${
                             m.isBot
                               ? 'bg-console-850 border border-console-750 self-start text-console-200'
                               : 'bg-accent/15 border border-accent/30 self-end text-console-100'
@@ -485,16 +509,20 @@ export const ConversationsView: React.FC = () => {
                             </span>
                           </div>
 
-                          <div className="whitespace-pre-wrap">{m.content}</div>
+                          {m.isBot && m.replyToMessageId && <div className="text-[10px] text-console-400 border-l-2 border-console-700 pl-2 mb-2 break-words">
+                            回复 {m.replyToSenderName || '原消息发送人'} · 原消息 {m.replyToMessageId}
+                          </div>}
+                          <div className={`whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${m.bodyUnavailable ? 'italic text-console-400' : ''}`}>{m.content}</div>
+                          <MessageEvidence message={m} />
 
                           {m.associatedTaskId && (
                             <div className="mt-1.5 pt-1 border-t border-console-800 flex items-center justify-between text-[10px]">
-                              <span className="text-console-500 font-mono">
-                                关联任务: {m.associatedTaskId}
+                              <span className="text-console-500 truncate mr-2" title={m.goalTitle || m.associatedTaskId}>
+                                {m.goalTitle || '关联工作'}
                               </span>
                               <button
                                 onClick={() => openTaskDetail(m.associatedTaskId!)}
-                                className="text-accent hover:underline flex items-center gap-0.5"
+                                className="text-accent hover:underline flex items-center gap-0.5 shrink-0"
                               >
                                 查看 <ExternalLink className="w-2.5 h-2.5" />
                               </button>

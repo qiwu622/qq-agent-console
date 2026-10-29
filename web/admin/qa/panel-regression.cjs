@@ -126,6 +126,37 @@ async function startProfileSaveFlow(page, state, flow) {
 
 (async () => {
   browser = await chromium.launch({ headless: true });
+  await run('conversation-timeline-evidence-mobile-and-themes', async page => {
+    const state=await liveApi(page);const conversation={...F.MOCK_CONVERSATIONS[0],historyTruncated:true};
+    const common={conversationId:conversation.id,isNotice:false,timestamp:new Date().toISOString(),associatedTaskId:F.MOCK_TASKS[0].id,goalTitle:'核对项目',goalStatus:'running'};
+    const messages=[
+      {...common,id:'input',messageId:'501',senderId:'alice',senderName:'Alice',isBot:false,content:'补充要求',ingressState:'running',readAt:new Date().toISOString(),executorAcceptedAt:null},
+      {...common,id:'insert',messageId:'502',senderId:'alice',senderName:'Alice',isBot:false,content:'先告诉我进展',ingressState:'running',executorAcceptedAt:new Date().toISOString()},
+      {...common,id:'answer',senderId:'bot',senderName:'机器人',isBot:true,content:'已经完成第一步，正在检查下一项。',replyKind:'progress',deliveryStatus:'delivered',replyToMessageId:'502',replyToSenderName:'Alice'},
+      {...common,id:'uncertain',senderId:'bot',senderName:'机器人',isBot:true,content:'LONG_'+('a'.repeat(320)),replyKind:'final',deliveryStatus:'unknown',replyToMessageId:'501',replyToSenderName:'Alice'},
+    ];
+    await page.route('**/admin/api/v1/conversations/*',route=>route.fulfill({contentType:'application/json',body:JSON.stringify({conversation,messages})}));
+    await page.goto(base+'/?tab=conversations');
+    const timeline=page.getByTestId('conversation-timeline');await timeline.getByText('已确认插入',{exact:true}).waitFor();
+    assert.equal(await timeline.getByTestId('conversation-message-input').getByText('已确认插入',{exact:true}).count(),0);
+    await timeline.getByTestId('conversation-message-input').getByText('已读取',{exact:true}).waitFor();
+    await timeline.getByTestId('conversation-message-answer').getByText('QQ 已确认送达',{exact:true}).waitFor();
+    await timeline.getByTestId('conversation-message-answer').getByText('工作仍在进行',{exact:true}).waitFor();
+    await timeline.getByTestId('conversation-message-uncertain').getByText('送达待核对',{exact:true}).waitFor();
+    assert.equal(await timeline.getByTestId('conversation-message-uncertain').getByText('QQ 已确认送达',{exact:true}).count(),0);
+    await timeline.getByText('回复 Alice · 原消息 502',{exact:true}).waitFor();
+    for (const theme of ['light','dark']) {
+      await page.evaluate(t=>document.documentElement.setAttribute('data-theme',t),theme);
+      await page.setViewportSize({width:390,height:844});
+      await timeline.scrollIntoViewIfNeeded();
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'no page horizontal overflow');
+      assert(await timeline.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'long content stays inside timeline');
+      await timeline.getByText('送达待核对',{exact:true}).scrollIntoViewIfNeeded();
+      assert(await timeline.evaluate(el=>el.scrollTop>0),'timeline is scrollable on phones');
+      await page.screenshot({path:path.join(output,`conversation-timeline-${theme}.png`)});
+    }
+    assert.equal(state.calls.filter(c=>c.method!=='GET').length,0,'viewing timeline must not send messages or mutate work');
+  });
   await run('resource-inventory-scopes-pages-errors-and-mobile-themes', async page => {
     await liveApi(page); let failed = false;
     await page.route('**/admin/api/v1/resources?*', route => {

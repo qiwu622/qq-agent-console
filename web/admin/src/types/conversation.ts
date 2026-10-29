@@ -24,6 +24,7 @@ export interface Conversation {
   lastMessageTime: string;
   unreadCount: number;
   activeTaskId?: string;
+  historyTruncated?: boolean;
   supplementWatch?: SupplementWatch;
   notificationSettings: ConversationNotificationSettings;
 }
@@ -39,4 +40,15 @@ export interface ConversationMessage {
   content: string;
   timestamp: string;
   associatedTaskId?: string;
+  messageId?: string;
+  goalTitle?: string;
+  goalStatus?: string;
+  ingressState?: string;
+  readAt?: string | null;
+  executorAcceptedAt?: string | null;
+  replyKind?: string;
+  deliveryStatus?: 'delivered' | 'failed' | 'unknown';
+  replyToMessageId?: string;
+  replyToSenderName?: string;
+  bodyUnavailable?: boolean;
 }

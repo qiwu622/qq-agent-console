@@ -43,6 +43,58 @@ def confirmed_qq_receipt(raw):
         and entry.get('status', 'ok') in ('ok', 'success') for entry in receipts)
 
 
+def conversation_replies(db, umo, cid, limit):
+    """Only recorded sends in this window; a sent flag alone is not a receipt."""
+    columns={r[1] for r in db.execute('PRAGMA table_info(qq_reply_outbox)')}
+    if not columns:
+        return []
+    body='o.body' if 'body' in columns else "''"
+    rows=db.execute(f'''SELECT o.task_id,o.message_id,o.reply_id,o.kind,o.state,o.receipt,
+        o.created_at,o.rowid AS outbox_order,{body} AS body,m.sender_name,t.title,t.status AS goal_status
+        FROM qq_reply_outbox o LEFT JOIN messages m ON m.umo=o.umo AND m.message_id=o.message_id
+        LEFT JOIN tracked_tasks t ON t.id=o.task_id AND t.umo=o.umo
+        WHERE o.umo=? ORDER BY o.created_at DESC,o.rowid DESC LIMIT ?''',(umo,limit))
+    output=[]
+    for row in rows:
+        receipts=decode(row['receipt'],[])
+        confirmed=confirmed_qq_receipt(row['receipt']) and all(r.get('transport')=='onebot' for r in receipts)
+        delivery='delivered' if row['state']=='sent' and confirmed else 'failed' if row['state']=='failed' else 'unknown'
+        identity=json.dumps([umo,row['task_id'],row['message_id'],row['reply_id']])
+        output.append(dict(id='reply-'+hashlib.sha256(identity.encode()).hexdigest()[:24],
+            conversationId=cid,senderId='bot',senderName='机器人',isBot=True,isNotice=False,
+            content=safe(row['body']) or '该回复仅含附件，或旧记录未保存正文。',bodyUnavailable=not bool(row['body']),
+            timestamp=now_iso(row['created_at']),associatedTaskId=row['task_id'],goalTitle=safe(row['title'],160),
+            goalStatus=row['goal_status'],replyKind=row['kind'],deliveryStatus=delivery,
+            replyToMessageId=row['message_id'],replyToSenderName=safe(row['sender_name'],100),
+            _at=row['created_at'],_order=row['outbox_order']))
+    return output
+
+
+def conversation_messages(db, umo, cid, replies, limit=100):
+    rows=db.execute('''SELECT m.*,i.task_id,i.state AS inbox_state,i.read_at,
+        t.title AS goal_title,t.status AS goal_status,
+        (SELECT min(r.created_at) FROM task_receipts r WHERE r.task_id=i.task_id
+          AND r.kind='steer_accepted' AND r.detail=CAST(m.id AS TEXT)) AS accepted_at
+        FROM messages m LEFT JOIN conversation_inbox i ON i.message_row_id=m.id
+          AND i.umo=m.umo AND i.sender_id=m.sender_id
+        LEFT JOIN tracked_tasks t ON t.id=i.task_id AND t.umo=m.umo
+        WHERE m.umo=? ORDER BY m.id DESC LIMIT ?''',(umo,limit+1))
+    incoming=[dict(id=str(m['id']),messageId=m['message_id'],conversationId=cid,senderId=m['sender_id'],
+        senderName=safe(m['sender_name'],100),isBot=False,isNotice=False,content=safe(m['text']),
+        timestamp=now_iso(m['sent_at']),associatedTaskId=m['task_id'],goalTitle=safe(m['goal_title'],160),
+        goalStatus=m['goal_status'],ingressState=m['inbox_state'] or 'received',
+        readAt=now_iso(m['read_at']) if m['read_at'] is not None else None,
+        executorAcceptedAt=now_iso(m['accepted_at']) if m['accepted_at'] is not None else None,
+        _at=m['sent_at'],_order=m['id']) for m in rows]
+    merged=sorted(incoming+replies,key=lambda m:(m['_at'],m['isBot'],m['_order']))
+    truncated=len(merged)>limit
+    result=merged[-limit:]
+    for item in result:
+        item.pop('_at')
+        item.pop('_order')
+    return result,truncated
+
+
 def task_states(task, receipts):
     status = {'queued':'pending', 'cancelled':'stopped', 'interrupted':'blocked'}.get(task['status'], task['status'])
     finals = [r for r in receipts if r['kind'] in ('final', 'done')]
@@ -277,15 +329,21 @@ class LedgerProjection:
                 task=db.execute("SELECT id FROM tracked_tasks WHERE "+work_records(db)+" AND umo=? AND status IN ('running','queued','waiting','blocked','recovering') ORDER BY updated_at DESC LIMIT 1",(chat['umo'],)).fetchone()
                 watch=db.execute("SELECT * FROM followup_watches WHERE umo=? AND state='active' AND expires_at>? ORDER BY expires_at DESC LIMIT 1",(chat['umo'],time.time())).fetchone()
                 item=dict(id=cid,type='group' if chat['scope']=='group' else 'private',title=('群聊 ' if chat['scope']=='group' else '私聊 ')+chat['peer_id'],targetId=chat['peer_id'],lastSenderName=last['sender_name'] if last else '',lastMessageSnippet=safe(last['text'],120) if last else '',lastMessageTime=now_iso(last['sent_at'] if last else chat['updated_at']),unreadCount=0,activeTaskId=task['id'] if task else None,notificationSettings=dict(muteNotifications=False,pushUrgentOnly=True,bridgeBroadcast=False))
+                replies=conversation_replies(db,chat['umo'],cid,101 if selected else 1)
+                if replies and (not last or replies[0]['_at']>=last['sent_at']):
+                    reply=replies[0]
+                    prefix='' if reply['deliveryStatus']=='delivered' else '【发送失败】' if reply['deliveryStatus']=='failed' else '【送达待核对】'
+                    item.update(lastSenderName='机器人',lastMessageSnippet=prefix+reply['content'][:120],lastMessageTime=reply['timestamp'])
                 if watch:
                     item['supplementWatch']=dict(active=True,originalSenderId=watch['sender_id'],originalSenderName=watch['sender_id'],expiresAt=now_iso(watch['expires_at']),remainingSeconds=max(0,int(watch['expires_at']-time.time())),messageCount=watch['received'],maxMessages=watch['max_messages'])
                 if selected:
-                    msgs=[dict(id=str(m['id']),conversationId=cid,senderId=m['sender_id'],senderName=m['sender_name'],isBot=False,isNotice=False,content=safe(m['text']),timestamp=now_iso(m['sent_at']),associatedTaskId=m['task_id']) for m in db.execute('SELECT m.*,i.task_id FROM messages m LEFT JOIN conversation_inbox i ON i.message_row_id=m.id WHERE m.umo=? ORDER BY m.id DESC LIMIT 100',(chat['umo'],))]
-                    return {'conversation':item,'messages':list(reversed(msgs))}
+                    msgs,truncated=conversation_messages(db,chat['umo'],cid,replies)
+                    item['historyTruncated']=truncated
+                    return {'conversation':item,'messages':msgs}
                 result.append(item)
         if selected:
             raise ApiFailure(404,'CONVERSATION_NOT_FOUND','会话不存在')
-        return result
+        return sorted(result,key=lambda c:c['lastMessageTime'],reverse=True)
 
     @staticmethod
     def knowledge_item(row):
