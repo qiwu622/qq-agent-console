@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch,AsyncMock
+from unittest.mock import patch,AsyncMock,Mock
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -142,7 +142,7 @@ class NativeBrokerTests(unittest.IsolatedAsyncioTestCase):
         job={**self.draft,'apiKey':'provider-secret'}
         with self.broker.db() as db:
             db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',(job['id'],'fingerprint','public','group','queued','{}',time.time()))
-        process=SimpleNamespace(returncode=1,stdout=SimpleNamespace(readline=AsyncMock(return_value=b'')),
+        process=SimpleNamespace(returncode=1,stdin=SimpleNamespace(write=Mock(),drain=AsyncMock(),close=Mock()),stdout=SimpleNamespace(readline=AsyncMock(return_value=b'')),
             stderr=SimpleNamespace(read=AsyncMock(side_effect=[b'provider-secret context-token',b''])),wait=AsyncMock(return_value=1))
         stop=SimpleNamespace(wait=AsyncMock(return_value=0))
         with patch('asyncio.create_subprocess_exec',new=AsyncMock(side_effect=[process,stop])) as spawn:

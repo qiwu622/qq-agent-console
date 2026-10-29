@@ -76,6 +76,17 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await transport.settle('id'),'indeterminate')
             client.post.assert_not_awaited()
 
+    async def test_native_push_delegates_without_touching_hapi(self):
+        native=types.SimpleNamespace(submit=AsyncMock(),poll=AsyncMock(return_value=('invoked',False)),
+            settle=AsyncMock(return_value='invoked'))
+        transport=delivery.TurnDelivery(dict(session_id='native:n',harness='deepseek-harness',
+            input_transport=native,insertion_mode='native_steer'),Mock())
+        self.assertTrue(transport.can_steer)
+        await transport.submit({'localId':'one'})
+        self.assertEqual(await transport.poll('one'),('invoked',False))
+        self.assertEqual(await transport.settle('one'),'invoked')
+        native.submit.assert_awaited_once_with({'localId':'one'})
+
     def test_turn_identity_includes_session_and_request(self):
         run=dict(session_id='s',request_id='r')
         self.assertTrue(delivery.same_turn(run,dict(run,baseline=42)))
@@ -133,6 +144,58 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.inbox.items['second']['seen'])
         self.assertFalse(any(r['kind']=='steer_accepted' for r in self.plugin._conversation_state().task_context(
             self.inbox.items['first']['task_id'])['receipts']))
+        await self.drain()
+
+    async def test_native_push_is_consumed_during_existing_goal_without_new_run(self):
+        await self.prepare()
+        pushed=asyncio.Event()
+        async def submit(payload):pushed.set()
+        transport=types.SimpleNamespace(submit=submit,poll=AsyncMock(return_value=('invoked',False)),
+            settle=AsyncMock(return_value='invoked'))
+        self.plugin._active_runs[self.umo].update(insertion_mode='native_steer',input_transport=transport)
+        late=await self.late()
+        await asyncio.wait_for(pushed.wait(),3)
+        for _ in range(50):
+            if self.inbox.items['second']['seen']:break
+            await asyncio.sleep(.02)
+        self.assertTrue(self.inbox.items['second']['seen'])
+        self.assertFalse(self.tasks[0].done())
+        self.assertEqual(len(self.calls),1)
+        item=self.inbox.items['second'];state=self.plugin._conversation_state()
+        self.assertEqual(item['task_id'],self.inbox.items['first']['task_id'])
+        self.assertTrue(any(r['kind']=='steer_accepted' and r['detail']==str(item['row_id']) for r in state.receipts(item['task_id'])))
+        await self.plugin._call_qq_tool(self.umo,'qq_group_reply',dict(message_id='second',reply_id='live',kind='progress',text='已按补充调整当前计划。'))
+        self.assertEqual(late.sent[0].chain[-1].text,'已按补充调整当前计划。')
+        self.assertFalse(self.tasks[0].done())
+        await self.drain()
+
+    async def test_restart_does_not_replay_a_dispatched_but_unconfirmed_followup(self):
+        await self.prepare();await self.late()
+        state=self.plugin._conversation_state();item=self.inbox.items['second']
+        state.receipt(item['task_id'],'steer_submitted','lost',str(item['row_id']))
+        state.recover()
+        self.assertEqual(state.item(item['row_id'])['state'],'blocked')
+        self.assertIn('未确认',state.item(item['row_id'])['error'])
+        # A positively withdrawn, unconsumed message remains schedulable.
+        state.receipt(item['task_id'],'steer_cancelled','lost',str(item['row_id']))
+        state.mark(item['row_id'],'queued');state.recover()
+        self.assertEqual(state.item(item['row_id'])['state'],'queued')
+        await self.drain()
+
+    async def test_internal_turn_replacement_keeps_pump_and_unconsumed_guidance(self):
+        await self.prepare();old_sent=asyncio.Event();new_sent=asyncio.Event();payloads=[]
+        async def old_submit(payload):old_sent.set()
+        async def new_submit(payload):payloads.append(payload);new_sent.set()
+        old=types.SimpleNamespace(submit=old_submit,poll=AsyncMock(return_value=('queued',False)),settle=AsyncMock(return_value='cancelled'))
+        new=types.SimpleNamespace(submit=new_submit,poll=AsyncMock(return_value=('invoked',False)),settle=AsyncMock(return_value='invoked'))
+        self.plugin._active_runs[self.umo].update(insertion_mode='native_steer',input_transport=old)
+        await self.late();await asyncio.wait_for(old_sent.wait(),3)
+        self.plugin._active_runs[self.umo].update(request_id='correction',session_id='native:correction',input_transport=new)
+        await self.late('third')
+        await asyncio.wait_for(new_sent.wait(),4)
+        self.assertEqual(old.settle.await_count,1)
+        self.assertIn('second',payloads[0]['text']);self.assertIn('third',payloads[0]['text'])
+        self.assertEqual(len(self.calls),1)
         await self.drain()
 
     async def test_cancellation_notice_requires_actual_inbox_read_for_acceptance(self):

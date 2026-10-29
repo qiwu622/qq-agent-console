@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from aiohttp import web
 from infra.admin_panel.state import PanelState
 from infra.admin_panel.model_validation import latest_validation
+from .live_inputs import LiveInputs
 
 
 TERMINAL = {'completed', 'failed', 'blocked', 'cancelled'}
@@ -55,6 +56,7 @@ class Broker:
             self.known_jobs = {r[0] for r in db.execute('SELECT id FROM jobs')}
             db.execute("UPDATE jobs SET state='blocked',body=?,updated=? WHERE state IN ('queued','running')",
                        (json.dumps({'error': '执行服务重启；旧操作未重放，请核对任务记录'}), time.time()))
+        self.inputs = LiveInputs(self.db)
 
     @contextmanager
     def db(self):
@@ -71,7 +73,7 @@ class Broker:
             row = db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
         if not row:
             raise web.HTTPNotFound()
-        return dict(id=row['id'], status=row['state'], updated=row['updated'], **json.loads(row['body']))
+        return dict(id=row['id'], status=row['state'], updated=row['updated'], inputCapability='native-steer-v1', **json.loads(row['body']))
 
     def save(self, job_id, status, body):
         with self.db() as db:
@@ -158,13 +160,15 @@ class Broker:
         stderr_task = None
         result = None
         mcp_ready = False
+        clean_exit = False
         try:
             async with self.gates[job['scope']]:
                 credential.write_text(json.dumps(job), encoding='utf8')
                 credential.chmod(0o600)
                 self.save(job_id, 'running', {})
                 process = await asyncio.create_subprocess_exec(*self.unit_args(job, credential),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=2*1024*1024)
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=2*1024*1024)
+                await self.inputs.attach(job_id, process.stdin)
                 async def collect_stderr():
                     output=bytearray()
                     while chunk:=await process.stderr.read(8192):
@@ -194,12 +198,16 @@ class Broker:
                         continue
                     if not isinstance(event, dict):
                         continue
+                    self.inputs.observe(job_id,event)
                     if event.get('type')=='system' and event.get('subtype')=='init':
                         mcp_ready=any(server.get('name')=='qq_context' and server.get('status')=='connected'
                                       for server in event.get('mcp_servers',[]))
                     candidate = terminal(event, job['profile']['harnessId'], job['profile']['modelId'])
                     if candidate:
                         result = candidate
+                        # Close admission only after a terminal that includes
+                        # all consumed inputs. Late rejected inputs stay unread.
+                        if not self.inputs.pending(job_id):self.inputs.seal(job_id)
                     if event.get('type') in ('assistant', 'user', 'result', 'qq_progress'):
                         last = time.monotonic()
                         self.save(job_id, 'running', {'progress': '执行器产生了新的工具或模型事件'})
@@ -208,6 +216,7 @@ class Broker:
                     raise RuntimeError('执行器退出或缺少终止事件；请检查模型协议、凭据和工具连接')
                 if job['profile']['harnessId']=='claude-code' and not mcp_ready:
                     raise RuntimeError('Claude Code 未确认 QQ 工具连接；任务未完成')
+                clean_exit = True
                 for secret in (job['contextToken'], job['apiKey']):
                     if secret:result['text']=result['text'].replace(secret,'[redacted]')
                 self.save(job_id, 'completed', result)
@@ -220,6 +229,7 @@ class Broker:
             message = str(exc) if isinstance(exc, RuntimeError) else '执行器启动失败；任务未完成'
             self.save(job_id, 'failed', {'error': message})
         finally:
+            self.inputs.finish(job_id,clean_exit)
             # systemd-run is only the client. Its exit does not prove the
             # transient unit (and its inherited stdout/stderr pipes) is gone.
             if process:
@@ -247,6 +257,32 @@ class Broker:
     async def status(self, request):
         return web.json_response(self.get(request.match_info['id']))
 
+    async def insert(self, request):
+        job_id=request.match_info['id'];snapshot=self.get(job_id)
+        data=await request.json()
+        if not isinstance(data,dict):raise web.HTTPBadRequest(text='invalid input')
+        local,text=data.get('localId'),data.get('text')
+        if not isinstance(local,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',local):raise web.HTTPBadRequest(text='invalid input id')
+        if not isinstance(text,str) or not 1<=len(text)<=250000:raise web.HTTPBadRequest(text='invalid input text')
+        token=data.get('contextToken','')
+        if not isinstance(token,str) or not 1<=len(token)<=200:raise web.HTTPForbidden()
+        with self.db() as db:umo=db.execute('SELECT umo FROM jobs WHERE id=?',(job_id,)).fetchone()[0]
+        with self.state.bridge() as db:
+            row=db.execute('SELECT umo FROM context_tokens WHERE token_hash=? AND expires_at>=?',
+                (hashlib.sha256(token.encode()).hexdigest(),time.time())).fetchone()
+        if not row or row[0]!=umo:raise web.HTTPForbidden(text='context scope mismatch')
+        try:status=await self.inputs.submit(job_id,local,text,snapshot['status'] in ('queued','running') and job_id in self.tasks)
+        except ValueError as exc:raise web.HTTPConflict(text=str(exc)) from exc
+        return web.json_response({'status':status})
+
+    async def input_status(self, request):
+        self.get(request.match_info['id'])
+        return web.json_response({'status':self.inputs.get(request.match_info['id'],request.match_info['local'])})
+
+    async def input_cancel(self, request):
+        self.get(request.match_info['id'])
+        return web.json_response({'status':self.inputs.cancel(request.match_info['id'],request.match_info['local'])})
+
     async def cancel(self, request):
         job_id = request.match_info['id']
         snapshot = self.get(job_id)
@@ -260,7 +296,7 @@ class Broker:
         ready = {}
         for harness, key in [('claude-code','claude'), ('deepseek-harness','dsh')]:
             ready[harness] = bool(Path(self.config[key]).is_file() and Path(self.config['mcp']).is_file())
-        return web.json_response({'ok': True, 'harnesses': ready, 'capabilities': ['chat','tools','followups']})
+        return web.json_response({'ok': True, 'harnesses': ready, 'capabilities': ['chat','tools','followups','native-steer-v1']})
 
 
 def create_app(config):
@@ -277,6 +313,9 @@ def create_app(config):
     app.router.add_post('/v1/runs', broker.submit)
     app.router.add_get('/v1/runs/{id}', broker.status)
     app.router.add_post('/v1/runs/{id}/cancel', broker.cancel)
+    app.router.add_post('/v1/runs/{id}/inputs', broker.insert)
+    app.router.add_get('/v1/runs/{id}/inputs/{local}', broker.input_status)
+    app.router.add_post('/v1/runs/{id}/inputs/{local}/cancel', broker.input_cancel)
     async def start(app):
         if not broker.known_jobs:return
         process=await asyncio.create_subprocess_exec('systemctl','list-units','--all','--plain','--no-legend','qq-native-*.service',

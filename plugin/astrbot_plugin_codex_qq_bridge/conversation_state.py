@@ -291,7 +291,7 @@ class ConversationState(TaskLedger):
         return [dict(r) for r in rows]
 
     def receipt(self, task_id, kind, reference, detail=''):
-        if kind=='steer_accepted':
+        if kind in ('steer_accepted','steer_submitted','steer_cancelled'):
             # One batch can steer several messages for the same goal.
             reference=str(reference)+':message:'+str(detail)
         with self.db() as db:
@@ -510,6 +510,17 @@ class ConversationState(TaskLedger):
     def recover(self):
         """Uncertain executions stay inspectable; never silently replay side effects."""
         with self.db() as db:
+            # A crash between send and ACK leaves an unread-looking queued row.
+            # Durable dispatch intent prevents the scheduler replaying it.
+            db.execute("""UPDATE conversation_inbox SET state='blocked',error='插入接收结果未确认，先核对执行记录再继续'
+                WHERE state='queued' AND EXISTS (
+                  SELECT 1 FROM task_receipts r WHERE r.task_id=conversation_inbox.task_id
+                  AND r.kind='steer_submitted' AND r.detail=CAST(conversation_inbox.message_row_id AS TEXT)
+                  AND NOT EXISTS (SELECT 1 FROM task_receipts done WHERE done.task_id=r.task_id
+                    AND done.reference=r.reference AND done.kind IN ('steer_accepted','steer_cancelled')))""")
+            db.execute("""UPDATE tracked_tasks SET status='blocked',error='插入接收结果未确认，先核对执行记录再继续'
+                WHERE id IN (SELECT task_id FROM conversation_inbox WHERE state='blocked'
+                  AND error='插入接收结果未确认，先核对执行记录再继续') AND status IN ('queued','running','recovering')""")
             db.execute("UPDATE conversation_inbox SET state='blocked',error='执行器重启，先核对原执行结果再继续' WHERE state='running'")
             db.execute("UPDATE tracked_tasks SET status='blocked',error='执行器重启，先核对原执行结果再继续' WHERE status IN ('running','recovering')")
         self.expire_watches()

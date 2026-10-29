@@ -204,6 +204,7 @@ class CodexQQBridgePlugin(Star):
         self._timetable_task = asyncio.create_task(self.timetable.run(), name='qq-timetables')
         from .execution_delivery import TurnDelivery, tool_boundary_notice
         logger.info("QQ execution delivery: tool_boundary_ready=%s", callable(tool_boundary_notice) and hasattr(TurnDelivery,'settle'))
+        logger.info("QQ execution delivery: turn_handoff_ready=True")
         logger.info("Codex QQ Bridge initialized")
 
     async def _desktop_monitor_snapshot(self):
@@ -626,6 +627,8 @@ class CodexQQBridgePlugin(Star):
         inbox.pending_delivery=None
         if outcome=='cancelled':
             inbox.cancellation_deliveries.pop(local_id,None)
+            for item in rows:
+                self._conversation_state().receipt(item['task_id'],'steer_cancelled',local_id,str(item['row_id']))
             return  # Only confirmed unconsumed input may enter the next round.
         if outcome=='invoked':self._acknowledge_cancellations(inbox,local_id)
         for item in rows:
@@ -679,8 +682,18 @@ class CodexQQBridgePlugin(Star):
         while not inbox.closed:
             if outstanding:
                 run_sent,local_id,revision,rows=outstanding
-                if not same_turn(self._active_runs.get(umo,{}),run_sent):
-                    return  # Owner settles the pending delivery before a new round.
+                current=self._active_runs.get(umo,{})
+                if not same_turn(current,run_sent):
+                    if not current:return  # The owner settles after dispatch ends.
+                    # A bounded correction can replace the executor turn while
+                    # the same goal/inbox remains live. Resolve the old send,
+                    # then continue listening; only confirmed unread input moves.
+                    await self._settle_insertion(inbox)
+                    outstanding=None
+                    steer_uncertain=False
+                    last_revision=0
+                    inbox.changed.set()
+                    continue
                 try:
                     delivery,steer_uncertain=await TurnDelivery(run_sent,session_ops).poll(local_id,steer_uncertain)
                     if delivery=='invoked':
@@ -745,6 +758,8 @@ class CodexQQBridgePlugin(Star):
                 inbox.pending_delivery=outstanding
                 inbox.cancellation_deliveries[payload['localId']]=[x['task_id'] for x in cancellations]
                 steer_uncertain=False
+                for item in new:
+                    self._conversation_state().receipt(item['task_id'],'steer_submitted',payload['localId'],str(item['row_id']))
                 await transport.submit(payload)
                 self.store.audit('group_insert_sent', f'revision={revision} count={len(new)}', umo=umo)
             except Exception as exc:

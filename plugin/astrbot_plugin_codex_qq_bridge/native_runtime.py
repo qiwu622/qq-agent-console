@@ -4,8 +4,40 @@ import json
 from pathlib import Path
 import time
 import uuid
+from urllib.parse import quote
 
 import aiohttp
+
+
+class NativeInputTransport:
+    """Short authenticated calls survive the runtime HTTP session's cleanup.
+
+    Submit is never retried; status and settlement remain readable after the
+    per-turn context token is revoked. Only the bot holds the broker credential.
+    """
+    def __init__(self,base,headers,request_id,token):
+        self.base=base+'/v1/runs/'+request_id
+        self.headers=headers
+        self.token=token
+
+    async def request(self,method,path,payload=None):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as http:
+            async with http.request(method,self.base+path,headers=self.headers,json=payload) as response:
+                if response.status!=200:raise RuntimeError(f'原生插入接口 HTTP {response.status}')
+                return await response.json()
+
+    async def submit(self,payload):
+        await self.request('POST','/inputs',{'localId':payload['localId'],'text':payload['text'],'contextToken':self.token})
+
+    async def poll(self,local_id,uncertain=False):
+        data=await self.request('GET','/inputs/'+quote(local_id,safe=''))
+        return data.get('status','unknown'),uncertain
+
+    async def settle(self,local_id):
+        try:
+            data=await self.request('POST','/inputs/'+quote(local_id,safe='')+'/cancel',{})
+            return data.get('status','indeterminate')
+        except (aiohttp.ClientError,TimeoutError,RuntimeError):return 'indeterminate'
 
 
 async def run_native(runtime, *, chat, mode, prompt, upload_sources, **kwargs):
@@ -66,7 +98,9 @@ async def _run_once(runtime, *, chat, mode, prompt, upload_sources, correction=F
                 data = await response.json()
             await runtime._publish_run_context(chat['umo'], None, 'native:' + request_id, '', mode,
                 input_ready=True, request_id=request_id, harness=profile['harnessId'],
-                insertion_mode='tool_boundary', correction_readonly=correction)
+                insertion_mode='native_steer' if data.get('inputCapability')=='native-steer-v1' else 'tool_boundary',
+                input_transport=NativeInputTransport(base,headers,request_id,token) if data.get('inputCapability')=='native-steer-v1' else None,
+                correction_readonly=correction)
             if observation is not None and not observation.get('requestAcceptedAt'):
                 await runtime._observe(requestAcceptedAt=time.time(), phase='waiting_model')
             disconnected = None

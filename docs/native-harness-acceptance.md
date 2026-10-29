@@ -35,11 +35,15 @@ disposable real Codex turn with QQ sending disabled.
 
 ## October 29 live-input contract
 
-Native workers now publish accepted readiness with `insertion_mode=tool_boundary`.
-They do not implement the HAPI/Codex active-turn steer RPC. When a QQ tool returns,
-new messages or cancellations in that window produce a bounded `live_conversation`
-notice alongside the original tool result. The worker should read the inbox and
-reply before starting another long tool. A notice never marks messages consumed
-or proves cancellation finished. Unread late messages remain available after the
-turn ends. See [the scoped iteration record](iterations/2026-10-29-execution-delivery.md)
-for tests and limits; this update did not repeat real model acceptance calls.
+Native workers advertise `native-steer-v1` and publish `insertion_mode=native_steer`.
+Claude Code uses acknowledged streaming input; DSH uses `agent.steer()` and durable
+user-message events. Inputs are bound to one running job and QQ window, with
+idempotent submission, persisted receipts and no replay of uncertain writes.
+Older brokers retain the `tool_boundary` compatibility path. The bounded
+`live_conversation` hint remains available, but does not mark input consumed.
+
+Real installed CLIs in systemd sandboxes passed thinking-time and tool-time input,
+deduplication, complete output and terminal-race checks against local fixture model
+endpoints. No upstream model calls or QQ sends were made. See [native steering
+acceptance](iterations/2026-10-29-native-steering.md) and the reproducible
+`scripts/verify_native_steering.py` for evidence and boundaries.

@@ -1,13 +1,14 @@
 """Live-input transport contract, independent of goal and QQ delivery state.
 
-Native workers currently consume followups at QQ-tool boundaries. They must not
-be treated as HAPI sessions or claim turn/steer acceptance. A tool notice is only
-a hint: the actual inbox read/reply remains responsible for consuming messages.
+Native streaming input and HAPI steer expose the same receipt contract. Older
+workers retain tool-boundary hints, which are never consumption acknowledgments.
 """
 from __future__ import annotations
 
 
 def insertion_mode(run):
+    if run.get('input_transport') is not None and run.get('insertion_mode')=='native_steer':
+        return 'native_steer'
     if run.get('harness') in ('claude-code', 'deepseek-harness') or str(run.get('session_id', '')).startswith('native:'):
         return 'tool_boundary'
     if run.get('insertion_mode') in ('steer', 'tool_boundary'):
@@ -24,9 +25,10 @@ class TurnDelivery:
         self.run = dict(run)
         self.operations = operations
         self.mode = insertion_mode(run)
-        self.can_steer = self.mode == 'steer'
+        self.can_steer = self.mode in ('steer','native_steer')
 
     async def submit(self, payload):
+        if self.mode=='native_steer':return await self.run['input_transport'].submit(payload)
         if not self.can_steer:
             raise RuntimeError('执行器通过工具边界读取补充，不支持实时 steer')
         response = await self.run['client'].post(f'/api/sessions/{self.run["session_id"]}/messages', json=payload)
@@ -37,6 +39,7 @@ class TurnDelivery:
             response.release()
 
     async def poll(self, local_id, uncertain=False):
+        if self.mode=='native_steer':return await self.run['input_transport'].poll(local_id,uncertain)
         if not self.can_steer:
             return 'unsupported', uncertain
         client, sid = self.run['client'], self.run['session_id']
@@ -52,6 +55,7 @@ class TurnDelivery:
         return delivery, uncertain
 
     async def settle(self, local_id):
+        if self.mode=='native_steer':return await self.run['input_transport'].settle(local_id)
         if not self.can_steer:
             return 'indeterminate'
         return await self.operations.cancel_queued_insertion(self.run['client'], self.run['session_id'], local_id)
