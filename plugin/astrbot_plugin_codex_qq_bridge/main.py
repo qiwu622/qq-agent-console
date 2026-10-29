@@ -202,6 +202,8 @@ class CodexQQBridgePlugin(Star):
         self.timetable = TimetableScheduler(self.store.path, self.store.path.parent / 'timetables.json',
             timetable_transport.send, timetable_transport.lookup, self.store.audit, prepare=timetable_transport.prepare)
         self._timetable_task = asyncio.create_task(self.timetable.run(), name='qq-timetables')
+        from .execution_delivery import TurnDelivery, tool_boundary_notice
+        logger.info("QQ execution delivery: tool_boundary_ready=%s", callable(tool_boundary_notice) and hasattr(TurnDelivery,'settle'))
         logger.info("Codex QQ Bridge initialized")
 
     async def _desktop_monitor_snapshot(self):
@@ -616,10 +618,11 @@ class CodexQQBridgePlugin(Star):
             self._conversation_state().receipt(task_id,'cancel_accepted',local_id,'执行端收到取消要求；尚不等于在途操作停止')
 
     async def _settle_insertion(self, inbox):
+        from .execution_delivery import TurnDelivery
         pending=getattr(inbox,'pending_delivery',None)
         if not pending:return
         run,local_id,revision,rows=pending
-        outcome=await session_ops.cancel_queued_insertion(run['client'],run['session_id'],local_id)
+        outcome=await TurnDelivery(run,session_ops).settle(local_id)
         inbox.pending_delivery=None
         if outcome=='cancelled':
             inbox.cancellation_deliveries.pop(local_id,None)
@@ -668,25 +671,18 @@ class CodexQQBridgePlugin(Star):
         return False
 
     async def _pump_group_insertions(self, umo, inbox):
-        """Steer the live HAPI turn once per coalesced burst; the inbox is authoritative."""
+        """Use the active executor's input capability; the inbox is authoritative."""
+        from .execution_delivery import TurnDelivery, same_turn
         last_revision = 0
         outstanding = None
         steer_uncertain = False
         while not inbox.closed:
             if outstanding:
                 run_sent,local_id,revision,rows=outstanding
-                if self._active_runs.get(umo,{}).get('request_id') != run_sent.get('request_id'):
+                if not same_turn(self._active_runs.get(umo,{}),run_sent):
                     return  # Owner settles the pending delivery before a new round.
                 try:
-                    delivery=await session_ops.delivery_state(run_sent['client'],run_sent['session_id'],local_id)
-                    if delivery=='queued' and not steer_uncertain:
-                        # Codex ignores deliveryMode on enqueue. Invoke the actual
-                        # runner RPC, which binds turn/steer to expectedTurnId.
-                        steered=await session_ops.steer_queued_message(run_sent['client'],run_sent['session_id'],local_id)
-                        if steered in ('steered','invoked'):
-                            delivery='invoked'
-                        elif steered!='not_ready':
-                            steer_uncertain=True
+                    delivery,steer_uncertain=await TurnDelivery(run_sent,session_ops).poll(local_id,steer_uncertain)
                     if delivery=='invoked':
                         last_revision=revision
                         self._acknowledge_cancellations(inbox,local_id)
@@ -714,6 +710,12 @@ class CodexQQBridgePlugin(Star):
             await inbox.changed.wait()
             await asyncio.sleep(.7)
             run = self._active_runs.get(umo, {})
+            transport=TurnDelivery(run,session_ops)
+            if run and not transport.can_steer:
+                # Native workers receive a bounded notice on the next tool
+                # result. Do not spin or enqueue a fake HAPI session message.
+                inbox.changed.clear()
+                continue
             if not run.get('input_ready'):
                 await asyncio.sleep(.3)
                 continue
@@ -743,12 +745,7 @@ class CodexQQBridgePlugin(Star):
                 inbox.pending_delivery=outstanding
                 inbox.cancellation_deliveries[payload['localId']]=[x['task_id'] for x in cancellations]
                 steer_uncertain=False
-                response = await run['client'].post(f'/api/sessions/{run["session_id"]}/messages', json=payload)
-                try:
-                    if not response.ok:
-                        raise RuntimeError(f'HTTP {response.status}')
-                finally:
-                    response.release()
+                await transport.submit(payload)
                 self.store.audit('group_insert_sent', f'revision={revision} count={len(new)}', umo=umo)
             except Exception as exc:
                 self.store.audit('group_insert_deferred', sanitise_error(exc), umo=umo)
@@ -1275,6 +1272,23 @@ class CodexQQBridgePlugin(Star):
                     )
 
     async def _call_qq_tool(self, umo: str, name: str, arguments: dict) -> dict:
+        from .execution_delivery import same_turn, tool_boundary_notice
+        inbox=getattr(self,'_group_inboxes',{}).get(umo)
+        run=dict(self._active_runs.get(umo,{}))
+        before_ids=set(inbox.items) if inbox else set()
+        result=await self._execute_qq_tool(umo,name,arguments)
+        if (inbox and not inbox.closed and self._group_inboxes.get(umo) is inbox
+                and same_turn(run,self._active_runs.get(umo,{}))
+                and name not in {'qq_group_inbox','qq_group_reply','qq_task_status','qq_watch_followups'}):
+            notice=tool_boundary_notice(inbox,before_ids)
+            if notice:
+                # Keep text, images and cached operation receipts untouched.
+                # Both MCP and qq-context serialize the complete result object.
+                result={**result,'live_conversation':notice}
+                self.store.audit('tool_boundary_notice',f'revision={inbox.revision} count={len(notice["message_ids"])}',umo=umo)
+        return result
+
+    async def _execute_qq_tool(self, umo: str, name: str, arguments: dict) -> dict:
         inbox = getattr(self, '_group_inboxes', {}).get(umo)
         watch_request = name == 'desktop_codex_watch_thread'
         if name=='qq_task_status':
@@ -1283,7 +1297,17 @@ class CodexQQBridgePlugin(Star):
             return await self._watch_followups(umo,inbox,arguments)
         if inbox and name in {'qq_group_inbox', 'qq_group_reply'}:
             if name == 'qq_group_inbox':
-                return {'text':json.dumps(inbox.snapshot(), ensure_ascii=False), 'image_urls':[]}
+                snapshot=inbox.snapshot()
+                # An actual tool request is evidence the executor reached an
+                # inbox boundary. A notification by itself is never this ACK.
+                for task_id in inbox.cancellations:
+                    if task_id not in inbox.cancel_notified:
+                        run=self._active_runs.get(umo,{})
+                        self._conversation_state().receipt(task_id,'cancel_accepted',
+                            'inbox:'+str(run.get('request_id') or run.get('session_id')),
+                            '执行端主动读取撤回要求；尚不等于在途操作停止')
+                        inbox.cancel_notified.add(task_id)
+                return {'text':json.dumps(snapshot, ensure_ascii=False), 'image_urls':[]}
             return await self._group_reply(umo, inbox, arguments)
         event = self._active_events.get(umo)
         if self._active_runs.get(umo,{}).get('correction_readonly') and not any(part in name for part in ('_list','_get','_search','_status','_read','_detail')):

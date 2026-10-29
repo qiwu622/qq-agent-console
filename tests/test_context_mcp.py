@@ -9,6 +9,14 @@ spec=importlib.util.spec_from_file_location('qq_context_mcp',Path(__file__).reso
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class ContextMcpTests(unittest.TestCase):
+    def test_tool_boundary_notice_reaches_model_without_replacing_tool_result(self):
+        value={'ok':True,'result':{'text':'original tool result','live_conversation':{
+            'message_ids':['next'],'consumed':False,'instruction':'read inbox before next long tool'}}}
+        with patch.object(m,'request',return_value=(json.dumps(value).encode(),'application/json')):
+            response=m.execute({'token':'scoped','action':'call','tool_name':'example','arguments':{}})
+        self.assertEqual(json.loads(response['content'][0]['text']),value)
+        self.assertNotIn('isError',response)
+
     def test_document_page_preserves_tail_cursor_without_claiming_native_read(self):
         page={'text':'尾页内容','hasMore':True,'nextOffset':32000,'completeRead':False}
         with patch.object(m,'request',return_value=(json.dumps(page).encode(),'application/json')) as request:

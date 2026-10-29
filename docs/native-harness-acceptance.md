@@ -32,3 +32,14 @@ remain active. Rollback restores code/config while retaining task records.
 `verify_native_deployment.py` checks the authenticated API and candidate profiles
 without switching production defaults. `verify_panel_runtime.py` performs a
 disposable real Codex turn with QQ sending disabled.
+
+## October 29 live-input contract
+
+Native workers now publish accepted readiness with `insertion_mode=tool_boundary`.
+They do not implement the HAPI/Codex active-turn steer RPC. When a QQ tool returns,
+new messages or cancellations in that window produce a bounded `live_conversation`
+notice alongside the original tool result. The worker should read the inbox and
+reply before starting another long tool. A notice never marks messages consumed
+or proves cancellation finished. Unread late messages remain available after the
+turn ends. See [the scoped iteration record](iterations/2026-10-29-execution-delivery.md)
+for tests and limits; this update did not repeat real model acceptance calls.

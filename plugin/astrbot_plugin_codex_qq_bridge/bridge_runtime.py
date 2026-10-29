@@ -420,6 +420,8 @@ class CodexBridgeRuntime:
     ) -> None:
         if self.run_context_callback is None:
             return
+        from .execution_delivery import insertion_mode
+        extra.setdefault('insertion_mode',insertion_mode({'client':client,'session_id':sid,**extra}))
         result = self.run_context_callback(
             umo,
             {
