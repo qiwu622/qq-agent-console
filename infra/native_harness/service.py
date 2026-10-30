@@ -49,7 +49,8 @@ class Broker:
         self.state = PanelState(config['stateDir'], config['bridgeDb'])
         self.directory = Path(config['jobsDir'])
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.gates = {scope: asyncio.Semaphore(1) for scope in ('admin', 'public')}
+        self.gates = {'admin':asyncio.Semaphore(1),
+                      'public':asyncio.Semaphore(max(1,min(int(config.get('publicConcurrency',2)),2)))}
         self.tasks = {}
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, fingerprint TEXT, scope TEXT, umo TEXT, state TEXT, body TEXT, updated REAL)')

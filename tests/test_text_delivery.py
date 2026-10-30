@@ -29,12 +29,18 @@ class TextDeliveryTests(unittest.TestCase):
         self.assertEqual(inline, answer)
         self.assertIsNone(document)
 
-    def test_reply_over_four_hundred_characters_becomes_document(self):
+    def test_normal_explanation_over_four_hundred_characters_stays_readable(self):
         answer = "详细方案" * 101
         inline, document = text_delivery.prepare_text_delivery(answer)
-        self.assertEqual(inline, text_delivery.LONG_REPLY_NOTICE)
+        self.assertEqual(inline, answer)
+        self.assertIsNone(document)
+
+    def test_large_report_has_useful_preview_and_complete_document(self):
+        answer = '核查结论：接口正常。\n\n' + '详细记录。' * 2000
+        inline, document = text_delivery.prepare_text_delivery(answer)
+        self.assertTrue(inline.startswith('核查结论：接口正常。'))
         self.assertIn(answer, document)
-        self.assertLessEqual(len(inline), 400)
+        self.assertLessEqual(len(inline), 2000)
 
     def test_empty_reply_has_no_delivery(self):
         self.assertEqual(text_delivery.prepare_text_delivery("  "), ("", None))

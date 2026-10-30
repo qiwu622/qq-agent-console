@@ -270,6 +270,9 @@ class QQConversationEngine:
         live_followup=bool(scope=='group' and not watch and live_inbox and not live_inbox.closed and any(
             x['sender_id']==sender_id and not x.get('proposed_final') and time.monotonic()-x['arrived']<300
             for x in live_inbox.pending()))
+        directed_elsewhere = scope == 'group' and self._directed_elsewhere(event, umo, sender_id)
+        if directed_elsewhere:
+            watch, live_followup = None, False
         if watch:
             dispatch = True
         if live_followup:dispatch=True
@@ -336,9 +339,9 @@ class QQConversationEngine:
             await self._send_reply(event,'当前会话仍在等待补充或确认，暂未执行该控制指令。请先回复当前问题或拒绝审批，再发送控制指令；也可以随时查询“机器人状态”。')
             return
         if not command and pending and pending.get('sender_id') == sender_id:
-            event.stop_event()
-            await self._resolve_interaction(event, umo, clean_text)
-            return
+            if await self._resolve_interaction(event, umo, clean_text):
+                event.stop_event()
+                return
 
         reminder = direct_reminder_message(clean_text) if is_system_wake_event(event) else None
         if reminder:
@@ -768,12 +771,17 @@ class QQConversationEngine:
             raise ValueError('需要有效 reply_id 和 text')
         kind = reply_kind(args)
         message_only = item.get('reply_scope') == 'message'
+        state = self._conversation_state()
+        context = state.task_context(item['task_id'])
+        unfinished = [x for x in inbox.items.values() if x['task_id']==item['task_id']
+                      and not x['done'] and x.get('reply_scope')!='message']
+        origin_id = min(unfinished,key=lambda x:x['row_id'])['message_id'] if unfinished else item['message_id']
         # A task owns its already-read supplements. Late unread arrivals must
         # remain pending even when a previous result is being delivered.
         covered = args.get('covered_message_ids') or [x['message_id'] for x in inbox.items.values()
             if x['task_id']==item['task_id'] and x['sender_id']==item['sender_id']
             and (x['seen'] or x is item) and not x['done']
-            and (x is item or not message_only and x.get('reply_scope') != 'message')]
+            and (x is item or not message_only and item['message_id']==origin_id and x.get('reply_scope') != 'message')]
         if not isinstance(covered,list) or item['message_id'] not in covered:
             raise ValueError('covered_message_ids 必须包括被引用的原消息')
         targets = [inbox.items.get(str(mid)) for mid in covered]
@@ -781,13 +789,12 @@ class QQConversationEngine:
             raise ValueError('合并答复只能覆盖同一任务和发送人的消息')
         if message_only and any(target is not item for target in targets):
             raise ValueError('闲聊或进度答复只能覆盖这条消息，不能代替原工作结果')
-        state = self._conversation_state()
-        context = state.task_context(item['task_id'])
+        goal_reply = not message_only and origin_id in covered
         if unrelated_clock_reply(text, [x['text'] for x in context['requests']]):
             raise ValueError('这项任务不是询问时间；请继续原任务或报告真实受阻原因，不要报时')
-        if kind=='final' and not message_only and state.missing_attachments(item['task_id']):
+        if kind=='final' and goal_reply and state.missing_attachments(item['task_id']):
             raise ValueError('本任务仍有附件未交给视觉输入或未读取，请先下载并查看全部附件；不能直接声明完成')
-        if kind=='final' and not message_only and state.uncertain_operations(item['task_id']):
+        if kind=='final' and goal_reply and state.uncertain_operations(item['task_id']):
             raise ValueError('外部操作结果尚未确认，不能声明完成或重复执行；请查询操作状态或 kind=error 报告受阻原因')
         for field in ('images','files'):
             values = args.get(field, [])
@@ -832,7 +839,7 @@ class QQConversationEngine:
                 await delivery.send(self._reply_chain(item['event'], MessageChain([Comp.Image.fromURL(emoji_url)])))
             state.sent_reply(umo,item['task_id'],item['message_id'],reply_id,json.dumps(delivery.receipts))
             state.receipt(item['task_id'],'qq_sent',item['message_id']+':'+reply_id,kind)
-            if not message_only:
+            if goal_reply:
                 if kind=='final':state.update(item['task_id'],result=text,progress='结果已送达，等待执行轮次终止确认')
                 else:state.update(item['task_id'],progress=text,activity=True)
             inbox.replies[key]['state'] = 'sent'
@@ -1972,7 +1979,7 @@ class QQConversationEngine:
             )
             message = (
                 f"Codex请求高风险操作：\n{detail}\n"
-                f"回复“确认”允许一次{session_hint}；回复其他内容将拒绝。"
+                f"回复“确认”允许一次{session_hint}；回复“拒绝”不执行。可以先问原因，其他消息不会当作同意。"
             )
         else:
             detail = self._request_summary(request)
@@ -1981,6 +1988,7 @@ class QQConversationEngine:
             message = f"Codex需要回答：\n{detail}\n请直接回复答案。"
         elif kind != "desktop_approval":
             message = f"Codex请求高风险操作：\n{detail}\n回复“确认”才会执行。"
+        self._pending_interactions[umo]['detail'] = detail
         try:
             event = self._active_events.get(umo)
             if event:
@@ -1999,11 +2007,28 @@ class QQConversationEngine:
     async def _resolve_interaction(self, event, umo: str, text: str):
         pending = self._pending_interactions.get(umo)
         if not pending or pending.get('sender_id') != str(event.get_sender_id() or ''):
-            return
+            return False
+        action = self._interaction_action(pending, text)
+        if action == 'explain':
+            await self._send_reply(event, '需要确认的是：'+sanitise_error(pending.get('detail') or '当前操作的具体说明尚不可用',900)
+                +'\n这项操作仍未获准执行。你可以明确回复“确认”或“拒绝”，也可以继续补充要求。')
+            return True
+        if action != 'answer':return False
         future = pending.get("future")
         if future and not future.done():
             future.set_result(text.strip())
-            await self._send_reply(event, "已收到，继续处理。")
+            await self._send_reply(event, "已收到你的决定。" if pending.get('kind')!='question' else "已收到补充。")
+        return True
+
+    @staticmethod
+    def _interaction_action(pending, text):
+        value = re.sub(r'\s+', '', text).strip('。！!？?').casefold()
+        if pending.get('kind') == 'question':return 'answer'
+        if value in {'确认','同意','允许','是','yes','y','ok','accept','本次会话允许','会话允许',
+                     '一直允许','acceptforsession','拒绝','不允许','不同意','否','no','n','deny','decline','取消','cancel'}:
+            return 'answer'
+        if re.search(r'为什么|为何|原因|解释|什么操作|做什么|什么意思|什么风险', value):return 'explain'
+        return None
 
     def _build_prompt(
         self,
@@ -2044,6 +2069,7 @@ class QQConversationEngine:
             chat['_memory_generation']=memory.generation(chat['umo'])
             history=memory.context(chat['umo'],query,
                 max_row_id=chat.get('_message_row_id'),
+                exclude_rows=[x['row_id'] for x in inbox.pending()] if inbox else (),
                 budget=int(self.config.get('conversation_memory_budget',8000)))
             chat['_memory_rebase']=memory.needs_rebase(chat['umo'],mode,
                 chat.get('admin_session_id' if mode=='server' else 'public_session_id'),
@@ -2169,9 +2195,8 @@ qq-context --endpoint {endpoint} --token {token} call <工具名> --arguments '<
 要发送图片时，先生成到当前工作区，再额外输出：[[HAPI_IMAGE:/绝对路径/图片.png]]
 要发送普通文件时，先生成到当前工作区，再额外输出：[[HAPI_FILE:/绝对路径/文件.ext]]
 简单问题保持简短；复杂问题必须完整回答，不得为了简短遗漏关键步骤、条件、风险或结论。
-QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字，不要把长文全部放进 QQ_REPLY：
-请把完整内容整理成一份结构清楚的 TXT 或 Markdown 文档保存到当前工作区，QQ_REPLY 只写一句简短说明，
-并用 [[HAPI_FILE:/绝对路径/文件.ext]] 发送该文档。用户明确要求长度或格式时优先遵守。
+普通回答直接放入 QQ_REPLY，可自然分段和列举，不因超过 400 字而藏到文件中。
+完整报告或用户明确要求文件时才生成附件，同时在聊天中给出结论；用户指定长度或格式时优先遵守。
 """
 
     def _load_persona(self) -> str:
@@ -2288,13 +2313,19 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
         state = self._conversation_state()
         watch = state.active_watch(umo, sender_id) if scope == 'group' else None
         direct = should_dispatch(scope, mentioned=self._mentions_bot(event), event=event)
+        if scope=='group' and self._directed_elsewhere(event,umo,sender_id):
+            state.exclude_followup(row_id,'addressed_elsewhere')
+            return chat,row_id,False,False
         # Re-check after durable recording: a watch may start or expire while
         # ingestion waits for disk I/O. Only one path admits and counts a message.
         dispatch = direct or bool(watch) or live_followup
         if dispatch and self.store.request_claimed(row_id):
             return chat, row_id, False, dispatch
         live = self.config.get('group_live_inbox',True) if scope=='group' else self.config.get('private_live_inbox',True)
-        if dispatch and live and (text or sources) and not parse_chat_command(text) and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
+        pending = self._pending_interactions.get(umo)
+        interaction = pending and pending.get('sender_id')==sender_id and self._interaction_action(pending,text)
+        if interaction:state.exclude_followup(row_id,'interaction_answer')
+        if dispatch and live and not interaction and (text or sources) and not parse_chat_command(text) and not self._parse_command(text) and not text.startswith(('/hapi','/qts')):
             target = None
             for component in event.get_messages():
                 if isinstance(component,Comp.Reply):
@@ -2311,6 +2342,14 @@ QQ 文本只写一段并只发送一次。如果预计完整回答超过 400 字
                     state.admit(row_id, task_id=target)
             except ValueError as exc:chat['_admission_error']=str(exc)
         return chat, row_id, self.store.claim_request(row_id) if dispatch else False, dispatch
+
+    def _directed_elsewhere(self, event, umo, sender):
+        if self._mentions_bot(event):return False
+        for component in event.get_messages():
+            if isinstance(component,Comp.At):return True
+            if isinstance(component,Comp.Reply) and not self._conversation_state().resolve_reply_task(umo,sender,str(component.id)):
+                return True
+        return False
 
     async def _maintain_conversations(self):
         while True:

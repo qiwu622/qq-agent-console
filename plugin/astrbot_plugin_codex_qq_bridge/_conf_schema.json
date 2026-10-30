@@ -129,8 +129,14 @@
     "type": "int",
     "default": 300
   },
+  "public_concurrency": {
+    "description": "不同公共窗口同时执行的数量（1–2）；同一窗口继续插入，管理员保留独立执行槽",
+    "type": "int",
+    "default": 2,
+    "hint": "内存紧张或上游限流时设为 1；原生 broker 的 publicConcurrency 也须匹配"
+  },
   "upstream_concurrency": {
-    "description": "旧版本兼容项；当前管理员与公共任务各一个执行槽，总上限两个",
+    "description": "旧版本兼容项；公共执行槽由 public_concurrency 配置，管理员独立一个槽",
     "type": "int",
     "default": 1,
     "hint": "限流接口建议保持为 1；临时失败仅在尚未执行工具或输出答复时退避重试"

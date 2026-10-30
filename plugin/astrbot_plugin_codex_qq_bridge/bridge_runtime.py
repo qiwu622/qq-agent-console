@@ -100,7 +100,8 @@ class CodexBridgeRuntime:
         self.client = self.admin_client
         self._http: aiohttp.ClientSession | None = None
         # Independent lanes prevent public work from starving administrator requests.
-        self._request_gates = {'normal': asyncio.Semaphore(1), 'admin': asyncio.Semaphore(1)}
+        self._request_gates = {'normal': asyncio.Semaphore(max(1,min(int(config.get('public_concurrency',2)),2))),
+                               'admin': asyncio.Semaphore(1)}
         self.max_file_bytes = max(1, min(int(config.get("max_file_mb", 100)), 100)) * 1024 * 1024
 
     async def start(self):
@@ -367,7 +368,8 @@ class CodexBridgeRuntime:
         parsed.workspace = workspace
         parsed.mode = mode
         parsed.terminal = True  # _wait_for_final requires a matching terminal boundary.
-        parsed.turn_id = str(chat.get('_turn_id') or f'{sid}:{request_id}:{getattr(self,"_terminal_seq",0)}')
+        observation = self._observation.get() if getattr(self,'_observation',None) else None
+        parsed.turn_id = str(chat.get('_turn_id') or f'{sid}:{request_id}:{(observation or {}).get("terminalSeq",0)}')
         parsed.attachment_receipts = attachments
         return parsed
 
@@ -377,7 +379,11 @@ class CodexBridgeRuntime:
         pending=[x for x in inbox.items.values() if x.get('seen') and not x.get('done')
                  and not x.get('proposed_final') and x.get('status') in ('queued','running')]
         covered=set(re.findall(r'\[\[QQ_MESSAGE:([^\]]+)\]\]',text))
-        covered_tasks={x['task_id'] for x in pending if x['message_id'] in covered and x.get('reply_scope')!='message'}
+        origins={}
+        for item in sorted(inbox.items.values(),key=lambda x:x.get('row_id',0)):
+            if not item.get('done') and item.get('reply_scope')!='message':
+                origins.setdefault(item['task_id'],item['message_id'])
+        covered_tasks={task_id for task_id,mid in origins.items() if mid in covered}
         if text.strip() and text.strip() not in ('GROUP_DONE','[[QQ_REPLY]]GROUP_DONE[[/QQ_REPLY]]') and '[[QQ_MESSAGE:' not in text and len({x['task_id'] for x in pending})==1:
             # A plain work result cannot silently answer a late chat/check-in.
             return [{'message_id':x['message_id'],'text':x.get('text','')} for x in pending
@@ -866,7 +872,7 @@ class CodexBridgeRuntime:
                 else:
                     stable_text, stable_count = text, 0
                 if not thinking and ready_after:
-                    self._terminal_seq=max(int(m.get('seq',0)) for m in new_messages)
+                    await self._observe(terminalSeq=max(int(m.get('seq',0)) for m in new_messages))
                     await self._observe(phase='awaiting_delivery', terminalObservedAt=time.time())
                     return text
             elif detail.get('thinking') is False and not requests and new_messages:
@@ -876,7 +882,7 @@ class CodexBridgeRuntime:
                 last=max(new_messages,key=lambda m:int(m.get('seq',0)))
                 inner=(last.get('content') or {}).get('content') or {}
                 if isinstance(inner,dict) and inner.get('type')=='event' and (inner.get('data') or {}).get('type')=='ready':
-                    self._terminal_seq=int(last.get('seq',0))
+                    await self._observe(terminalSeq=int(last.get('seq',0)))
                     return ''
             if inactive_since is not None and now - inactive_since >= 5:
                 raise CodexTurnError('Codex 执行器已离线，本轮未完成')

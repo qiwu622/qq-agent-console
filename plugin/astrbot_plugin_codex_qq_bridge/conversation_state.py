@@ -37,7 +37,8 @@ def message_reply_scope(text):
     checkin = re.fullmatch(r'(?:测到哪了|做到哪了|进展怎么样|进度怎么样|现在进度|怎么样了|好了没|好了吗|完成了吗|'
                           r'知道了吗|明白了吗|收到没|收到没有|在吗|人呢|回复我|先回复我|先回我|'
                           r'人呢先回复我|人呢先回我)', body)
-    return 'message' if checkin or conversation_intent(text) == 'chat' else 'task'
+    aside_question = not WORK_REQUEST.search(body) and re.search(r'为什么.*慢|怎么.*(?:慢|不回|没回)|多久.*(?:好|完成)|还要多久', body)
+    return 'message' if checkin or aside_question or conversation_intent(text) == 'chat' else 'task'
 
 
 def continuation_choices(candidates):
@@ -56,14 +57,14 @@ class ConversationState(TaskLedger):
             original = db.execute(
                 'SELECT i.task_id FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id '
                 'JOIN tracked_tasks t ON t.id=i.task_id WHERE m.umo=? AND m.sender_id=? AND m.message_id=? '
-                "AND t.status IN ('queued','running','waiting','blocked','recovering')",
+                "AND t.status IN ('queued','running','waiting','blocked','recovering','completed')",
                 (umo,sender,str(reply_id))).fetchone()
             if original:
                 return original['task_id']
             rows = db.execute(
                 'SELECT o.task_id,o.receipt FROM qq_reply_outbox o JOIN tracked_tasks t ON t.id=o.task_id '
                 "WHERE o.umo=? AND t.owner=? AND o.state='sent' "
-                "AND t.status IN ('queued','running','waiting','blocked','recovering') ORDER BY o.created_at DESC",
+                "AND t.status IN ('queued','running','waiting','blocked','recovering','completed') ORDER BY o.created_at DESC",
                 (umo,sender)).fetchall()
         for row in rows:
             try:
@@ -84,6 +85,8 @@ class ConversationState(TaskLedger):
               task_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', read_at REAL,
               created_at REAL NOT NULL, error TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS conversation_inbox_scope ON conversation_inbox(umo,state,message_row_id);
+            CREATE TABLE IF NOT EXISTS conversation_followup_exclusions (
+              message_row_id INTEGER PRIMARY KEY, reason TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS followup_watches (
               id TEXT PRIMARY KEY, umo TEXT NOT NULL, sender_id TEXT NOT NULL, task_id TEXT NOT NULL,
               origin_row INTEGER NOT NULL, expires_at REAL NOT NULL, max_messages INTEGER NOT NULL,
@@ -168,6 +171,7 @@ class ConversationState(TaskLedger):
         previous = self.item(row_id)
         if previous:
             return previous
+        related = None
         with self.db() as db:
             scope=db.execute('SELECT umo,sender_id FROM messages WHERE id=?',(row_id,)).fetchone()
         self.archive_stale_conversations(scope['umo'],scope['sender_id'])
@@ -185,9 +189,12 @@ class ConversationState(TaskLedger):
             selected=re.search(r'(?:继续任务|任务)\s*([a-f0-9]{12})\b',body,re.I)
             if NEW_TASK.search(body):task_id=None
             elif selected:task_id=selected.group(1).lower()
+            related = next((t for t in all_tasks if t['id']==task_id and t['status']=='completed'), None)
+            if related:
+                task_id = None  # A revision retains its source, never reopens/replays a finished run.
             if task_id and not any(t['id'] == task_id for t in resumable):
                 raise ValueError('无法继续这个编号。只能继续当前窗口中自己的未完成任务；请发送“我的任务”核对。已结束的任务可用“新任务：具体要求”另开目标。')
-            if not task_id and not NEW_TASK.search(body) and not chat_continuation:
+            if not task_id and not related and not NEW_TASK.search(body) and not chat_continuation:
                 continuation = bool(FOLLOWUP.search(body) or CORRECTION.search(body) or has_files)
                 recent=next((t for t in all_tasks if t['last_input'] and self._human_goal(t)),None)
                 bare=bool(BARE_CONTINUE.fullmatch(body))
@@ -216,7 +223,7 @@ class ConversationState(TaskLedger):
                         task_id = last['id']
                 elif len(candidates) > 1 and continuation:
                     raise ValueError(continuation_choices(candidates))
-            if not task_id and not has_files and BARE_CONTINUE.fullmatch(body) and not chat_continuation:
+            if not task_id and not related and not has_files and BARE_CONTINUE.fullmatch(body) and not chat_continuation:
                 raise ValueError('当前窗口没有可继续的未完成任务。请直接描述要做的事，或发送“最近任务”查看记录后补充具体要求。')
             target = next((t for t in resumable if t['id']==task_id),None)
             if target and target['status']=='blocked' and BARE_CONTINUE.fullmatch(body):
@@ -225,7 +232,8 @@ class ConversationState(TaskLedger):
                     raise ValueError(f'刚才的请求遇到上游限流，暂时不能继续。我保留了原来的目标和进度，请约 {max(1,int(remaining))} 秒后再试；重复发送“继续”不会新建任务或再次调用模型。')
         if task_id is None:
             task = self.create(umo=msg['umo'], owner=msg['sender_id'], title=body or '处理附件', mode='normal',
-                               record_kind='task' if has_files or WORK_REQUEST.search(body) else 'conversation')
+                               related_id=related['id'] if related else None,
+                               record_kind='task' if related or has_files or WORK_REQUEST.search(body) else 'conversation')
             task_id = task['id']
         with self.db() as db:
             db.execute('INSERT OR IGNORE INTO conversation_inbox(message_row_id,umo,sender_id,task_id,created_at) VALUES(?,?,?,?,?)', (row_id,msg['umo'],msg['sender_id'],task_id,self.clock()))
@@ -485,6 +493,7 @@ class ConversationState(TaskLedger):
             db.execute('BEGIN IMMEDIATE')
             w=db.execute('SELECT * FROM followup_watches WHERE id=?',(watch['id'],)).fetchone()
             m=db.execute('SELECT * FROM messages WHERE id=?',(row_id,)).fetchone()
+            if db.execute('SELECT 1 FROM conversation_followup_exclusions WHERE message_row_id=?',(row_id,)).fetchone():return False
             if not w or not m or w['state']!='active' or self.clock()>=w['expires_at'] or w['received']>=w['max_messages']: return False
             if m['umo']!=w['umo'] or m['sender_id']!=w['sender_id'] or row_id<=w['origin_row']: return False
             if not self.watch_matches_request(w, m['text']): return False
@@ -529,5 +538,15 @@ class ConversationState(TaskLedger):
         task=self.get(task_id)
         with self.db() as db:
             msgs=db.execute('SELECT m.message_id,m.text FROM messages m JOIN conversation_inbox i ON i.message_row_id=m.id WHERE i.task_id=? ORDER BY m.id',(task_id,)).fetchall()
-        return {'task_id':task_id,'status':task['status'],'goal':task['title'],'requests':[dict(m) for m in msgs],
+        context = {'task_id':task_id,'status':task['status'],'goal':task['title'],'requests':[dict(m) for m in msgs],
                 'receipts':[{**r,'detail':safe_text(r['detail'],1500)} for r in self.receipts(task_id)[-20:]],'error':task['error']}
+        source = self.get(task['related_id'],task['umo']) if task.get('related_id') else None
+        if source and source['owner']==task['owner']:
+            context['previous_result']={'task_id':source['id'],'goal':source['title'],
+                'result':safe_text(source['result'],4000),
+                'instruction':'这是被引用的历史结果，仅按本次修改要求继续，不重放旧操作。'}
+        return context
+
+    def exclude_followup(self, row_id, reason):
+        with self.db() as db:
+            db.execute('INSERT OR IGNORE INTO conversation_followup_exclusions VALUES(?,?)',(row_id,reason))

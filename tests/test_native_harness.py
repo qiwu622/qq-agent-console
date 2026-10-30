@@ -64,6 +64,24 @@ class NativeBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.submit({**self.draft,'scope':'admin'})).status,403)
         self.assertFalse(self.starts)
 
+    async def test_execution_slots_allow_two_public_windows_and_keep_admin_independent(self):
+        entered=[];ready=asyncio.Event();hold=asyncio.Event()
+        async def spawn(*args,**kw):
+            entered.append(next(a for a in args if a.startswith('--unit=')))
+            if len(entered)==3:ready.set()
+            await hold.wait()
+        jobs=[{**self.draft,'id':c*32,'scope':scope,'apiKey':'fake'}
+              for c,scope in [('a','public'),('b','public'),('c','public'),('d','admin')]]
+        tasks=[]
+        with patch('infra.native_harness.service.asyncio.create_subprocess_exec',spawn):
+            try:
+                tasks=[asyncio.create_task(Broker.execute(self.broker,job)) for job in jobs]
+                await asyncio.wait_for(ready.wait(),1)
+                self.assertEqual(set(entered),{'--unit=qq-native-'+c*32 for c in ('a','b','d')})
+            finally:
+                for task in tasks:task.cancel()
+                await asyncio.gather(*tasks,return_exceptions=True)
+
     async def test_no_silent_fallback_when_profile_changes(self):
         changed={**self.profile,'modelId':'different'}
         self.assertEqual((await self.submit({**self.draft,'profile':changed})).status,409)

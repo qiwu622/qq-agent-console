@@ -8,6 +8,14 @@ state_module = load_module('astrbot_plugin_codex_qq_bridge.conversation_state', 
 
 
 class BotMemoryTests(unittest.TestCase):
+    def test_long_message_tail_constraints_survive_recent_and_older_context(self):
+        self.message('这是背景介绍。' * 120 + '\n限制：火影项目不要修改。\n纠正：部署目标改成美国服务器。')
+        self.assertIn('火影项目不要修改', self.state.memory.context('private-a'))
+        for i in range(15):self.message('普通聊天'+str(i))
+        context = self.state.memory.context('private-a')
+        self.assertIn('火影项目不要修改', context)
+        self.assertIn('部署目标改成美国服务器', context)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
