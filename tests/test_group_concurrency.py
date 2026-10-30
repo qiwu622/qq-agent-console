@@ -47,7 +47,7 @@ class Chain:
 routing = load_module('astrbot_plugin_codex_qq_bridge.event_routing', 'event_routing.py')
 wake = load_module('astrbot_plugin_codex_qq_bridge.wake_events', 'wake_events.py')
 delivery = load_module('astrbot_plugin_codex_qq_bridge.text_delivery', 'text_delivery.py')
-tree = ast.parse((ROOT / 'main.py').read_text(encoding='utf-8'))
+tree = ast.parse((ROOT / 'engine.py').read_text(encoding='utf-8'))
 plugin_class = next(n for n in tree.body if isinstance(n, ast.ClassDef))
 plugin_class.bases = []
 plugin_class.decorator_list = []
@@ -81,7 +81,7 @@ for name in ('is_system_wake_event', 'direct_reminder_message', 'should_accept_s
 if (ROOT / 'turn_queue.py').exists():
     queue_module = load_module('astrbot_plugin_codex_qq_bridge.turn_queue', 'turn_queue.py')
     namespace.update(TurnQueue=queue_module.TurnQueue, QueueRejected=queue_module.QueueRejected)
-exec(compile(ast.fix_missing_locations(ast.Module(body=[plugin_class], type_ignores=[])), str(ROOT / 'main.py'), 'exec'), namespace)
+exec(compile(ast.fix_missing_locations(ast.Module(body=[plugin_class], type_ignores=[])), str(ROOT / 'engine.py'), 'exec'), namespace)
 Plugin = namespace[plugin_class.name]
 
 

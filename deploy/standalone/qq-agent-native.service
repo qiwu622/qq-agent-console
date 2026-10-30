@@ -1,0 +1,15 @@
+[Unit]
+Description=QQ Agent isolated native Harness broker
+After=network-online.target qq-context-unix.socket
+Requires=qq-context-unix.socket
+
+[Service]
+WorkingDirectory=/opt/qq-agent
+Environment=QQ_NATIVE_CONFIG=/var/lib/qq-agent/native.json
+ExecStart=/opt/qq-agent/.venv/bin/python -m infra.native_harness.service
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

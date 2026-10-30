@@ -32,7 +32,7 @@ export const LoginView: React.FC = () => {
     <section className="w-full max-w-md bg-console-900 rounded-2xl border border-console-800 p-8 shadow-lg">
       <ShieldCheck className="text-accent mb-5" size={32} />
       <h1 className="text-2xl font-semibold tracking-tight">QQ Agent 控制台</h1>
-      <p className="text-sm text-console-400 mt-2 mb-7">使用现有 AstrBot 管理员账号，查看任务并管理模型。</p>
+      <p className="text-sm text-console-400 mt-2 mb-7">使用本实例的管理员账号，查看对话、任务并管理模型。</p>
       {bootstrapLoading ? <div role="status" className="flex items-center gap-2 py-10"><Loader2 className="animate-spin" size={18} />正在验证登录状态…</div> :
         <form onSubmit={submit} className="space-y-5">
           <label className="block text-sm">管理员用户名<input name="username" autoComplete="username" required maxLength={120} value={username} onChange={e => setUsername(e.target.value)} className={input} /></label>

@@ -9,7 +9,7 @@ MAIN = (
     Path(__file__).resolve().parents[1]
     / "plugin"
     / "astrbot_plugin_codex_qq_bridge"
-    / "main.py"
+    / "engine.py"
 )
 
 
@@ -17,7 +17,7 @@ class MainRoutingContractTests(unittest.TestCase):
     @staticmethod
     def _load_static_method(name: str):
         tree = ast.parse(MAIN.read_text(encoding="utf-8"))
-        plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "CodexQQBridgePlugin")
+        plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "QQConversationEngine")
         method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name == name)
         module = ast.Module(
             body=[ast.Import(names=[ast.alias(name="re")]), ast.ClassDef(

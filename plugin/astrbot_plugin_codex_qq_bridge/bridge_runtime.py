@@ -16,14 +16,10 @@ from contextvars import ContextVar
 from pathlib import PurePosixPath
 
 import aiohttp
-from astrbot.api import logger
+import logging
+logger = logging.getLogger("qq-agent")
 
-try:
-    from astrbot_plugin_hapi_connector.hapi_client import AsyncHapiClient
-    from astrbot_plugin_hapi_connector import file_ops, formatters, session_ops
-except ImportError:
-    from data.plugins.astrbot_plugin_hapi_connector.hapi_client import AsyncHapiClient
-    from data.plugins.astrbot_plugin_hapi_connector import file_ops, formatters, session_ops
+from .hapi_dependencies import AsyncHapiClient, file_ops, formatters, session_ops
 
 from .store import BridgeStore
 from .stream_io import read_stream_limited

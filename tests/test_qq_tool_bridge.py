@@ -65,8 +65,10 @@ sys.modules["astrbot.core.agent.message"] = agent_message
 sys.modules["astrbot.core.astr_agent_context"] = agent_context
 sys.modules["astrbot.core.astr_agent_tool_exec"] = agent_exec
 
+sys.path.insert(0, str(ROOT.parents[1]))
+
 spec = importlib.util.spec_from_file_location(
-    "qq_tool_bridge_under_test",
+    "plugin.astrbot_plugin_codex_qq_bridge.qq_tool_bridge",
     ROOT / "qq_tool_bridge.py",
 )
 module = importlib.util.module_from_spec(spec)

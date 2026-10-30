@@ -1,0 +1,4 @@
+aiohttp==3.12.15
+cryptography==50.0.1
+jsonschema==4.25.1
+tzdata==2026.4; sys_platform == "win32"

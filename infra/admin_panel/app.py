@@ -183,17 +183,25 @@ class Panel:
         code = field(draft, 'code', 6, False)
         if code and not re.fullmatch(r'\d{6}', code):
             raise ApiFailure(400, 'TOTP_INVALID', '请输入六位动态验证码；恢复码请在 AstrBot 原登录页使用')
-        async with self.connections.http.post(self.config.get('authUrl', 'http://127.0.0.1:6185/api/auth/login'),
-                                             json=dict(username=username, password=password, code=code), allow_redirects=False) as upstream:
-            result = await response_json(upstream)
-            data = result.get('data') or {}
-            if upstream.status != 200 or result.get('status') != 'ok' or not data.get('token') or data.get('username') != username:
+        if self.config.get('authMode', 'astrbot') == 'local':
+            from .local_auth import verify
+            if not await asyncio.to_thread(verify, self.config.get('localAdmin', {}), username, password):
                 self.state.audit(username, 'login', status='rejected', ip=request['client_ip'])
-                if data.get('totp_required'):
-                    raise ApiFailure(401, 'TOTP_REQUIRED', '账号已开启双重验证，请输入动态验证码')
-                raise ApiFailure(401, 'LOGIN_FAILED', '用户名、密码或动态验证码不正确')
-            if data.get('change_pwd_hint') or data.get('password_upgrade_required'):
-                raise ApiFailure(403, 'ACCOUNT_SETUP_REQUIRED', '请先在 AstrBot 管理页完成账号密码升级')
+                raise ApiFailure(401, 'LOGIN_FAILED', '用户名或密码不正确')
+        elif self.config.get('authMode', 'astrbot') == 'astrbot':
+            async with self.connections.http.post(self.config.get('authUrl', 'http://127.0.0.1:6185/api/auth/login'),
+                                                 json=dict(username=username, password=password, code=code), allow_redirects=False) as upstream:
+                result = await response_json(upstream)
+                data = result.get('data') or {}
+                if upstream.status != 200 or result.get('status') != 'ok' or not data.get('token') or data.get('username') != username:
+                    self.state.audit(username, 'login', status='rejected', ip=request['client_ip'])
+                    if data.get('totp_required'):
+                        raise ApiFailure(401, 'TOTP_REQUIRED', '账号已开启双重验证，请输入动态验证码')
+                    raise ApiFailure(401, 'LOGIN_FAILED', '用户名、密码或动态验证码不正确')
+                if data.get('change_pwd_hint') or data.get('password_upgrade_required'):
+                    raise ApiFailure(403, 'ACCOUNT_SETUP_REQUIRED', '请先在 AstrBot 管理页完成账号密码升级')
+        else:
+            raise ApiFailure(503, 'AUTH_NOT_CONFIGURED', '管理员登录方式未配置')
         token, csrf = self.state.create_session(username)
         response = web.json_response(dict(authenticated=True, csrfToken=csrf))
         response.set_cookie(COOKIE, token, httponly=True, secure=self.config.get('secureCookies', True),
@@ -217,15 +225,26 @@ class Panel:
             return self.health_cache[1]
         async def one(scope, name, category):
             status, sessions, reason = 'unknown', [], ''
+            profile = self.state.get('profile', scope, False) or {}
+            harness = profile.get('harnessId', 'codex')
             try:
-                data = await self.connections.hapi(scope, 'GET', '/api/sessions')
-                sessions = data.get('sessions', [])
-                if not isinstance(sessions, list):
-                    raise ValueError('invalid sessions')
+                if harness in ('claude-code','deepseek-harness'):
+                    connection=json.loads((Path(self.config['stateDir'])/'native-connection.json').read_text())
+                    async with self.connections.http.get(connection['endpoint'].rstrip('/')+'/health',
+                        headers={'Authorization':'Bearer '+connection['token']},allow_redirects=False) as response:
+                        data=await response_json(response)
+                        if response.status!=200 or data.get('ok') is not True or data.get('harnesses',{}).get(harness) is not True:
+                            raise ValueError('native worker not ready')
+                    reason='原生执行服务与程序可用；模型调用能力以验证记录为准'
+                else:
+                    data = await self.connections.hapi(scope, 'GET', '/api/sessions')
+                    sessions = data.get('sessions', [])
+                    if not isinstance(sessions, list):
+                        raise ValueError('invalid sessions')
                 status = 'healthy'
-            except (ApiFailure, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            except (ApiFailure, aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError, KeyError):
                 status, reason = 'offline', '执行器接口未能通过当前探测'
-            return dict(id=scope, name=name, category=category, status=status, lastSampleTime=now_iso(), ipAddress='', hostname='服务器', activeSessions=sum(bool(s.get('active')) for s in sessions), maxConcurrency=1, capabilities=['tasks','chat'] if status=='healthy' else [], currentProject=reason, osInfo='Linux', version='')
+            return dict(id=scope, name=name, category=category, harnessId=harness, status=status, lastSampleTime=now_iso(), ipAddress='', hostname='服务器', activeSessions=sum(bool(s.get('active')) for s in sessions), maxConcurrency=1, capabilities=['tasks','chat'] if status=='healthy' else [], currentProject=reason, osInfo='Linux', version='')
         nodes = await asyncio.gather(one('admin', '管理员执行器', 'server_admin'), one('public', '公共隔离执行器', 'public_slot'))
         self.health_cache = (time.time(), nodes)
         return nodes
@@ -331,8 +350,9 @@ class Panel:
 
     async def harnesses(self, request):
         nodes = await self.nodes()
-        ready = any(n['status']=='healthy' for n in nodes)
-        items = [dict(id='codex', name='Codex', availability='ready' if ready else 'not_connected', acceptedProtocols=['openai_compatible'], capabilities=['chat','tools','attachments','steer'], nodes=[n['id'] for n in nodes if n['status']=='healthy'], description='当前 QQ 生产执行链', unavailableReason='' if ready else 'HAPI 入口不可达')]
+        codex_nodes=[n for n in nodes if n.get('harnessId','codex')=='codex' and n['status']=='healthy']
+        ready = bool(codex_nodes)
+        items = [dict(id='codex', name='Codex', availability='ready' if ready else 'not_connected', acceptedProtocols=['openai_compatible'], capabilities=['chat','tools','attachments','steer'], nodes=[n['id'] for n in codex_nodes], description='Codex / HAPI 执行链', unavailableReason='' if ready else 'HAPI 入口未接通')]
         for hid, title, binary, protocols in [('claude-code','Claude Code','claude',['anthropic']),('deepseek-harness','DeepSeek Harness','dsh',['openai_compatible'])]:
             installed = bool(shutil.which(binary))
             connected = False
@@ -686,9 +706,25 @@ class Panel:
 def create_app(config):
     panel=Panel(config)
 
+    async def frontend(request):
+        root = Path(config['frontendDir']).resolve()
+        suffix = request.match_info.get('path', '') or 'index.html'
+        path = (root / suffix).resolve()
+        if path != root and root not in path.parents:
+            raise web.HTTPNotFound()
+        if not path.is_file():
+            # Missing assets are errors; client-side routes use the SPA entry.
+            if Path(suffix).suffix: raise web.HTTPNotFound()
+            path = root / 'index.html'
+        if not path.is_file():
+            return web.Response(status=503,text='管理面板尚未构建，请在 web/admin 执行 npm ci 和 npm run build。')
+        return web.FileResponse(path,headers={'Cache-Control':'no-cache','X-Content-Type-Options':'nosniff'})
+
     @web.middleware
     async def guard(request,handler):
         try:
+            if config.get('frontendDir') and request.method in ('GET','HEAD') and request.path.startswith('/qq-admin/'):
+                return await handler(request)
             # Never trust forwarded headers from arbitrary clients. nginx is loopback only.
             request['client_ip']=request.headers.get('X-Real-IP',request.remote or '') if request.remote in ('127.0.0.1','::1') else request.remote or ''
             if request.method not in ('GET','HEAD'):
@@ -697,7 +733,7 @@ def create_app(config):
             if request.path!=PREFIX+'/auth/login':
                 session=panel.state.session(request.cookies.get(COOKIE))
                 if not session:
-                    raise ApiFailure(401,'AUTH_REQUIRED','请使用现有 AstrBot 管理员账号登录')
+                    raise ApiFailure(401,'AUTH_REQUIRED','请使用本实例的管理员账号登录')
                 request['session']=session
                 if request.method not in ('GET','HEAD') and not hmac.compare_digest(request.headers.get('X-CSRF-Token',''),session['csrf']):
                     raise ApiFailure(403,'CSRF_REJECTED','会话校验失败，请刷新页面')
@@ -718,6 +754,8 @@ def create_app(config):
 
     app=web.Application(middlewares=[guard],client_max_size=128*1024)
     app['panel']=panel
+    if config.get('frontendDir'):
+        app.router.add_get('/qq-admin/{path:.*}', frontend)
     routes=[('POST','/auth/login',panel.login),('POST','/auth/logout',panel.logout),('GET','/bootstrap',panel.bootstrap),('GET','/overview',panel.overview),('GET','/tasks',panel.tasks),('GET','/tasks/{id}',panel.tasks),('POST','/tasks/{id}/actions',panel.task_action),('GET','/operations/{id}',panel.operation),('GET','/conversations',panel.conversations),('GET','/conversations/{id}',panel.conversations),('GET','/devices',panel.devices),('GET','/providers',panel.providers),('POST','/providers/discover',panel.discover),('POST','/providers',panel.providers),('PUT','/providers/{id}',panel.providers),('GET','/harnesses',panel.harnesses),('GET','/profiles',panel.profiles),('POST','/profiles/validate',panel.profiles),('PUT','/profiles/{id}',panel.profiles),('GET','/knowledge',panel.knowledge),('POST','/knowledge',panel.knowledge),('PUT','/knowledge/{id}',panel.knowledge),('DELETE','/knowledge/{id}',panel.knowledge),('GET','/system',panel.system),('GET','/system/diagnostics',panel.system),('GET','/system/audit-logs',panel.system),('GET','/behavior/policy',panel.behavior),('GET','/attachments/{id}',panel.attachment)]
     routes += [('POST','/model-validations',panel.model_validations),('GET','/model-validations/{id}',panel.model_validations),('GET','/profiles/{id}/history',panel.profile_history),('POST','/profiles/{id}/restore',panel.profiles)]
     routes += [('GET','/provider-saves/{id}',panel.provider_save)]

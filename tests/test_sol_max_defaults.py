@@ -33,7 +33,7 @@ class SolMaxDefaultsContractTests(unittest.TestCase):
 
     def test_desktop_task_and_server_session_safety_text_is_preserved(self):
         source = (
-            ROOT / "plugin" / "astrbot_plugin_codex_qq_bridge" / "main.py"
+            ROOT / "plugin" / "astrbot_plugin_codex_qq_bridge" / "engine.py"
         ).read_text(encoding="utf-8")
         self.assertIn("工具返回的可用模型", source)
         self.assertIn("保留当前设置", source)

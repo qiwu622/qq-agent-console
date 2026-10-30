@@ -101,6 +101,8 @@ class HealthProbes:
         return await self.qq_login(http)
 
     async def _account(self, http):
+        if self.config.get('authMode')=='local' and not self.settings.get('napcatUrl'):
+            return await self._transport(http)
         status = await self.qq_login(http)
         if not status['configured']:
             return 'unknown', status['loginError'], 'not_configured', False
@@ -118,7 +120,7 @@ class HealthProbes:
                                 headers={'Authorization': 'Bearer ' + connection['token']})
         expected = str(self.settings.get('expectedAccount') or '')
         if data.get('connected') is True and data.get('online') is True and data.get('good') is True and expected and str(data.get('accountId') or '') == expected:
-            return 'healthy', '已通过 AstrBot → OneBot 的只读状态请求与回执', 'acknowledged', False
+            return 'healthy', '已通过 QQ 接入适配器 → OneBot 的只读状态请求与回执', 'acknowledged', False
         if data.get('connected') is True and str(data.get('accountId') or '') != expected:
             return 'offline', '消息通道回执的 QQ 账号与机器人配置不一致或身份未确认', 'account_mismatch', True
         return 'offline', '消息通道未通过状态回执检查；不会重放旧消息', 'transport_unavailable', True

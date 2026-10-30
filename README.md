@@ -8,7 +8,7 @@ QQ Agent Console connects QQ group chats and private messages to agent runtimes,
 
 Send a request in QQ, add images or follow-up instructions while it runs, and inspect its progress in the console. Model providers, selected models, and agent runtimes—called **Harnesses**—are configured separately. The current adapters are **Codex**, **Claude Code**, and **DeepSeek Harness (DSH)**.
 
-> **Project status:** an integrated, self-hosted system with deployment and acceptance tooling. The frontend can be previewed on its own; connecting a real bot requires AstrBot and execution services. The server scripts contain deployment-specific paths and are not a universal one-command installer.
+> **Project status:** an integrated, self-hosted QQ Agent system. A new [standalone host (preview)](docs/standalone.md) connects directly to OneBot without installing AstrBot; the existing AstrBot plugin remains an optional entrypoint. Both share conversation, live insertion, memory and delivery logic, and require a QQ client, model API and execution service. New instances have an initialization CLI; legacy deployment scripts still contain machine-specific assumptions.
 
 [Preview locally](#preview-locally) · [Features](#features) · [Harness support](#harness-support) · [Deployment](#deployment) · [Verification](#verification)
 

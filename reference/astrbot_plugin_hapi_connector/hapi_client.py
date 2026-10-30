@@ -9,7 +9,8 @@ import time
 import asyncio
 
 import aiohttp
-from astrbot.api import logger
+import logging
+logger = logging.getLogger("qq-agent.hapi")
 
 
 class ContentTypeError(Exception):

@@ -24,7 +24,7 @@ class AttachmentArchiveTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(100):await response.write(b'x'*1024*1024)
                 await response.write_eof();return response
             app=web.Application();app.router.add_get('/file',cdn)
-            worker=ScopedContextServer(store,'127.0.0.1',0)
+            worker=ScopedContextServer(store,'127.0.0.1',0,local_roots=[Path(tmp)])
             self.assertEqual(worker.max_bytes,limit)
             async with TestClient(TestServer(app)) as remote:
                 store.add_message(umo='a',message_id='large',sender_id='a',sender_name='a',sent_at=1,text='large',
@@ -63,7 +63,7 @@ class AttachmentArchiveTests(unittest.IsolatedAsyncioTestCase):
                 row=store.add_message(umo='a',message_id='m',sender_id='a',sender_name='a',sent_at=1,text='file',
                     attachments=[{'kind':'url','url':str(remote.make_url('/file')),'name':'file.txt'}])
                 aid=store.message_detail('a','m')['attachments'][0]['id']
-                worker=ScopedContextServer(store,'127.0.0.1',0)
+                worker=ScopedContextServer(store,'127.0.0.1',0,local_roots=[Path(tmp)])
                 async with aiohttp.ClientSession() as http:
                     worker._http=http
                     raw,mime=await worker._cache_remote(store.attachment_source('a',aid))
@@ -71,9 +71,9 @@ class AttachmentArchiveTests(unittest.IsolatedAsyncioTestCase):
                 path=Path(store.attachment_source('a',aid)['source']['path'])
                 self.assertTrue(path.is_file())
                 expired=True
-                reopened=ScopedContextServer(store,'127.0.0.1',0)
-                # Tests run on Linux where TemporaryDirectory is under /tmp,
-                # matching the production file access policy.
+                reopened=ScopedContextServer(store,'127.0.0.1',0,local_roots=[Path(tmp)])
+                # Explicit instance roots work on Windows and Linux without
+                # weakening the production attachment access policy.
                 app=web.Application();app.router.add_get('/v1/attachments/{attachment_id}',reopened.attachment)
                 async with TestClient(TestServer(app)) as client:
                     good=store.issue_context_token('a');other=store.issue_context_token('b')
@@ -88,7 +88,7 @@ class AttachmentArchiveTests(unittest.IsolatedAsyncioTestCase):
             store=BridgeStore(str(Path(tmp)/'bridge.db'));store.ensure_chat('a','private','a')
             row=store.add_message(umo='a',message_id='m',sender_id='a',sender_name='a',sent_at=1,text='file',
                 attachments=[{'kind':'url','url':'https://gchat.qpic.cn/missing','name':'file.png'}])
-            worker=ScopedContextServer(store,'127.0.0.1',0)
+            worker=ScopedContextServer(store,'127.0.0.1',0,local_roots=[Path(tmp)])
             async def missing(url):raise web.HTTPBadGateway(text='expired')
             worker._fetch_url=missing
             worker.prefetch_message('a',row)

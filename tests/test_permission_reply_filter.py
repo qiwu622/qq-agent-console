@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "plugin" / "astrbot_plugin_codex_qq_bridge"
 PACKAGE = "astrbot_plugin_codex_qq_bridge"
-MAIN = ROOT / "main.py"
+MAIN = ROOT / "engine.py"
 
 
 def load_module(name: str, filename: str):

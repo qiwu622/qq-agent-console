@@ -64,7 +64,7 @@ class TaskController:
             if approvals:
                 return {'status':'waiting','progress':'桌面任务需要审批。请发送“批准任务 '+task['id']+'”或“拒绝任务 '+task['id']+'”。'}
             return state or {'status':'recovering','progress':'尚未找到该轮次的状态，等待执行端同步'}
-        from astrbot_plugin_hapi_connector import session_ops
+        from .hapi_dependencies import session_ops
         client = self.runtime.client_for_mode(task['mode'])
         detail = await session_ops.fetch_session_detail(client,task['session_id'])
         messages = await session_ops.fetch_messages(client,task['session_id'],limit=100)
@@ -96,7 +96,7 @@ class TaskController:
             sid = str(arguments.get('session_id') or (match.group(1) if match else ''))
             if not re.fullmatch(r'[a-f0-9-]{36}',sid) or not parent['mode']=='server':
                 return
-            from astrbot_plugin_hapi_connector import session_ops
+            from .hapi_dependencies import session_ops
             client=self.runtime.client_for_mode('server')
             messages=await session_ops.fetch_messages(client,sid,limit=15)
             last_user=max((int(m.get('seq',0)) for m in messages if (m.get('content') or {}).get('role')=='user'),default=0)

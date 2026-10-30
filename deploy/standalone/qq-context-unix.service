@@ -1,0 +1,14 @@
+[Unit]
+Description=QQ Agent scoped Unix-to-loopback context proxy
+Requires=qq-context-unix.socket
+After=network.target
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:6190
+User=qqcodex
+Group=qqcodex
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

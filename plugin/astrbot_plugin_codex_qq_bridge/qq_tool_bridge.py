@@ -7,9 +7,7 @@ from typing import Any
 
 import jsonschema
 
-from astrbot.core.agent.message import ImageURLPart, Message
-from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+from .messages import MessageChain
 
 
 QQ_TOOLS_MODULE = "astrbot_plugin_qq_tools"
@@ -57,6 +55,8 @@ class AstrBotQQToolBridge:
         return self._hapi_allowed(event)
 
     def _registered_tools(self, *, include_hapi: bool = False) -> dict[str, Any]:
+        if not hasattr(self.context, "get_llm_tool_manager"):
+            return {}
         manager = self.context.get_llm_tool_manager()
         result = {}
         for tool in manager.func_list:
@@ -124,8 +124,13 @@ class AstrBotQQToolBridge:
             raise KeyError(f"QQ tool is unavailable: {name}")
         self._validate_arguments(arguments, tool.parameters)
 
+        # Only the optional AstrBot tool adapter needs these imports.
+        from astrbot.core.agent.message import ImageURLPart, Message
+        from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
+        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+
         run_context = AgentContextWrapper(
-            context=AstrAgentContext(context=self.context, event=event),
+            context=AstrAgentContext(context=getattr(self.context, "raw_context", self.context), event=event),
             messages=[Message(role="user", content=[])],
             tool_call_timeout=120,
         )
@@ -167,12 +172,10 @@ class AstrBotQQToolBridge:
                 mode="wb",
                 prefix="qq-desktop-screenshot-",
                 suffix=".jpg",
-                dir="/AstrBot/data/temp",
                 delete=False,
             ) as handle:
                 handle.write(raw)
                 temp_path = handle.name
-            from astrbot.api.event import MessageChain
 
             await event.send(MessageChain().file_image(temp_path))
         finally:

@@ -1,0 +1,23 @@
+[Unit]
+Description=QQ Agent standalone OneBot host and management panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=qqagent
+Group=qqagent
+WorkingDirectory=/opt/qq-agent
+ExecStart=/opt/qq-agent/.venv/bin/python -m infra.standalone run --config /var/lib/qq-agent/standalone.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/qq-agent
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

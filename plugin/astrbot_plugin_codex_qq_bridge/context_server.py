@@ -16,7 +16,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
-from astrbot.api import logger
+import logging
+logger = logging.getLogger("qq-agent")
 
 from .store import BridgeStore
 from .conversation_state import ConversationState
@@ -35,8 +36,10 @@ class ScopedContextServer:
         tool_caller: Callable[[str, str, dict], Awaitable[dict]] | None = None,
         health_reader: Callable[[str], Awaitable[dict]] | None = None,
         desktop_monitor_reader: Callable[[], Awaitable[dict]] | None = None,
+        local_roots: list[Path] | None = None,
     ):
         self.store = store
+        self.local_roots = tuple(Path(p).resolve() for p in (local_roots if local_roots is not None else ["/tmp", "/AstrBot/data"]))
         self.host = host
         self.port = int(port)
         self.max_bytes = max(1, min(int(max_file_mb), 100)) * 1024 * 1024
@@ -342,7 +345,7 @@ class ScopedContextServer:
 
     def _safe_path(self, raw_path: str) -> Path:
         path = Path(raw_path).resolve()
-        allowed = (Path("/tmp").resolve(), Path("/AstrBot/data").resolve())
+        allowed = self.local_roots
         if not any(path == root or root in path.parents for root in allowed):
             raise web.HTTPForbidden(text="local attachment path denied")
         try:
