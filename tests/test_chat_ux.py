@@ -54,6 +54,13 @@ class ChatUXTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt.count(root.message_str), 1)
         self.assertLess(len(prompt), 4500)
 
+    async def test_late_followup_snapshot_names_the_remaining_goal_message(self):
+        root,inbox=await self.start()
+        await self.plugin.bridge_all_messages(base.Event(2,sender='alice',text='改成只测五次'))
+        inbox.mark(inbox.items['1'],'completed')
+        snapshot=inbox.snapshot()
+        self.assertEqual(snapshot['tasks'][inbox.items['2']['task_id']]['goal_message_id'],'2')
+
     async def test_message_addressed_to_other_member_is_not_captured_or_backfilled(self):
         root, inbox = await self.start()
         other = base.Event(2, sender='alice', text='你中午想吃什么？')

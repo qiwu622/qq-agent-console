@@ -105,8 +105,10 @@ class GroupInbox:
         visible={x['message_id'] for x in pending}
         for task in tasks.values():
             requests=task['requests']
+            remaining=[x for x in self.items.values() if x['task_id']==task['task_id']
+                       and not x['done'] and x.get('reply_scope')!='message']
+            if remaining:task['goal_message_id']=min(remaining,key=lambda x:x['row_id'])['message_id']
             if requests and requests[0]['message_id'] in visible:
-                task['goal_message_id']=requests[0]['message_id']
                 task.pop('goal',None)
             task['requests']=[{'message_id':r['message_id']} if r['message_id'] in visible else r for r in requests]
         return {'revision':self.revision, 'messages':result,'cancelled_tasks':list(self.cancellations.values()),
