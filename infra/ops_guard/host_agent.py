@@ -68,7 +68,8 @@ def bridge_session_checks(db, config_path, opener, now):
         ('public', 'public_session_id', 'public_hapi_endpoint', 'public_access_token'),
     ]:
         try:
-            config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+            # AstrBot rewrites its configuration with a UTF-8 BOM on reload.
+            config = json.loads(Path(config_path).read_text(encoding='utf-8-sig'))
             # Column identifiers are fixed above, never supplied by a caller.
             sessions = db.execute(
                 f'SELECT DISTINCT {column} FROM chats WHERE {column} IS NOT NULL '

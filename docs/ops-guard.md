@@ -28,6 +28,8 @@ NapCat 的唯一反向 WebSocket 指向本机守护入口；入口再连接原 A
 
 源码部署至 `/opt/qq-ops-guard/current`。配置只存在 `/etc/qq-ops-guard/`，不提交凭据。入口以 qq-ops 用户运行，绑定 127.0.0.1:16200；管理状态接口需要独立 Bearer token。NapCat 入站验证独立 token 和 QQ 账号，拒绝第二个同时连接。跨主机 SSH 使用 restrict、来源限制和固定命令，不接受任意 shell。
 
+服务器间调用应使用经验证的私有通道。主模型路由、备用 `providers[].url` 与巡检 `http[].url` 必须指向同一服务的可达入口；面板公网网址能打开，不代表阿里云能连接该端口。更换传输入口时保留模型、账号密钥及 realm，创建新的不可变模型路由，仅对新轮次生效，旧任务不重放。AstrBot 配置可能带 UTF-8 BOM，巡检读取使用 `utf-8-sig`，避免配置解析失败把两个执行范围同时误判为离线。
+
 `gateway.json` 包含 primary_ws、primary_token、onebot_token、control_token、self_id、admin_id、providers、journal、snapshot、local_snapshot。`host.json` 指定本机的 units/http/state/name；`monitor.json` 指定状态文件和可选远端。生产配置部署前需单独生成并备份。
 
 ## 验收和回滚

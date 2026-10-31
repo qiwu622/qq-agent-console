@@ -104,6 +104,32 @@ class TaskHealthTests(unittest.TestCase):
         self.assertNotIn('secret', str([admin, public]))
         self.assertNotIn('bearer', str([admin, public]))
 
+    def test_bom_bridge_config_does_not_disable_both_healthy_lanes(self):
+        self.db.execute('CREATE TABLE chats(admin_session_id,public_session_id)')
+        self.db.execute("INSERT INTO chats VALUES ('admin-sid','public-sid')")
+        calls = []
+
+        class Opener:
+            def open(inner, request, timeout):
+                calls.append(request.full_url)
+                if request.full_url.endswith('/api/auth'):
+                    return io.BytesIO(b'{"token":"private-bearer"}')
+                return io.BytesIO(b'{"session":{"agentState":{"requests":{}}}}')
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'config.json'
+            path.write_text(json.dumps({
+                'hapi_endpoint': 'http://admin', 'access_token': 'admin-secret',
+                'public_hapi_endpoint': 'http://public', 'public_access_token': 'public-secret',
+            }), encoding='utf-8-sig')
+            checks = bridge_session_checks(self.db, path, Opener(), 1000)
+        self.assertTrue(all(c['ok'] for c in checks), checks)
+        self.assertEqual(len(calls), 4)
+        state = {}
+        for at in range(3):
+            snapshot = build_snapshot(state, [{'name': 'test', 'reachable': True, 'checks': checks}], at)
+        self.assertEqual(snapshot['primary_down'], {'admin': False, 'public': False})
+
     def test_unavailable_config_fails_closed_without_leaking_errors(self):
         checks = bridge_session_checks(self.db, 'missing-private-config.json', None, 1000)
         self.assertEqual(len(checks), 2)
