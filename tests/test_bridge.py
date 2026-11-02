@@ -37,8 +37,11 @@ class ClientConnectionError(ConnectionError):
     pass
 class ClientSSLError(ClientConnectionError):
     pass
+class ClientPayloadError(Exception):
+    pass
 sys.modules["aiohttp"].ClientConnectionError = ClientConnectionError
 sys.modules["aiohttp"].ClientSSLError = ClientSSLError
+sys.modules["aiohttp"].ClientPayloadError = ClientPayloadError
 
 connector = types.ModuleType("astrbot_plugin_hapi_connector")
 client_mod = types.ModuleType("astrbot_plugin_hapi_connector.hapi_client")

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import AsyncMock
 
 import test_group_concurrency as base
 
@@ -11,6 +12,29 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
     asyncTearDown = base.GroupConcurrencyTests.asyncTearDown
     submit = base.GroupConcurrencyTests.submit
     drain = base.GroupConcurrencyTests.drain
+
+    async def test_resumed_task_with_different_error_does_not_collide_with_previous_notice(self):
+        self.plugin.config['group_live_inbox'] = True
+        self.plugin._resume_preflight = AsyncMock(return_value=True)
+        self.plugin.runtime.run = AsyncMock(side_effect=[RuntimeError('payload truncated'), RuntimeError('session unavailable')])
+        first = base.Event(1, sender='alice', text='处理这份工作')
+        self.submit(first); await self.drain()
+        state = self.plugin._conversation_state()
+        original = state.list(first.unified_msg_origin, include_conversations=True)[0]
+        # A restored goal can be present in a later internal batch with the same
+        # origin row. Its second failure has a different cause, as in production.
+        row_id = self.plugin.store.recent_messages(first.unified_msg_origin)[0]['id']
+        state.mark(row_id, 'queued')
+        self.tasks.append(asyncio.create_task(self.plugin._accept_group_message(first, row_id, first.message_str, [])))
+        await self.drain()
+        current = state.get(original['id'])
+        self.assertEqual(current['status'], 'blocked')
+        self.assertIn('session unavailable', current['error'])
+        self.assertNotIn('reply_id', current['error'])
+        with state.db() as db:
+            rows = db.execute('SELECT state FROM qq_reply_outbox WHERE task_id=?',(original['id'],)).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r['state']=='sent' for r in rows))
 
     async def start_direct_runtime(self):
         self.plugin.config['group_live_inbox'] = True

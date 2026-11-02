@@ -827,7 +827,7 @@ class CodexBridgeRuntime:
         while True:
             try:
                 detail = await session_ops.fetch_session_detail(client, sid)
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
                 await wait_for_read_connection(exc)
                 continue
             thinking = bool(detail.get("thinking", False))
@@ -847,7 +847,7 @@ class CodexBridgeRuntime:
 
             try:
                 messages = await session_ops.fetch_messages(client, sid, limit=100)
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
                 await wait_for_read_connection(exc)
                 continue
             if transport_lost_at is not None:

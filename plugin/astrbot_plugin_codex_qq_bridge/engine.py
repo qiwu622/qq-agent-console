@@ -521,10 +521,11 @@ class QQConversationEngine:
                         inbox.mark(item, 'blocked',reason)
                         if not item.get('proposed_final') and item['task_id'] not in notified:
                             notified.add(item['task_id'])
+                            feedback = self._blocked_feedback(reason)
                             await self._group_reply(umo, inbox, {
-                                'message_id':item['message_id'], 'reply_id':'blocked:'+item['task_id']+':'+str(item['row_id']),
+                                'message_id':item['message_id'], 'reply_id':self._blocked_reply_id(item, feedback),
                                 'kind':'error', 'covered_message_ids':[item['message_id']],
-                                'text':self._blocked_feedback(reason)})
+                                'text':feedback})
                 if inbox.pending():
                     pump=asyncio.create_task(self._pump_group_insertions(umo,inbox))
                 # No await between the empty check and removal: a late arrival starts a new owner.
@@ -616,6 +617,14 @@ class QQConversationEngine:
             else:
                 item['error']='插入消息是否被执行尚未确认；保留原请求，核对执行记录前不会重复提交'
                 if inbox.closed:inbox.mark(item,'blocked',item['error'])
+
+    @staticmethod
+    def _blocked_reply_id(item, feedback):
+        import hashlib
+        # Different failures of a restored origin are distinct notices. The
+        # same notice remains deduplicated, including across process restarts.
+        digest = hashlib.sha256(feedback.encode()).hexdigest()[:16]
+        return 'blocked:'+item['task_id']+':'+str(item['row_id'])+':'+digest
 
     @staticmethod
     def _blocked_feedback(reason):
