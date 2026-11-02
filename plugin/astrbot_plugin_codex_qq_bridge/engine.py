@@ -2045,6 +2045,12 @@ class QQConversationEngine:
             chat["umo"], int(self.config.get("recent_message_count", 30)),
             max_message_row_id=chat.get('_message_row_id'),
         )
+        inbox = chat.get('_group_inbox')
+        current_row = chat.get('_message_row_id')
+        visible_rows = {x['row_id'] for x in inbox.pending()} if inbox else {current_row}
+        current = next((item for item in recent if item['id'] == current_row), None)
+        # The current request is already present below (or in the live snapshot).
+        # Exclude by durable row identity, never by matching/replacing user text.
         compact = [
             {
                 "message_id": item["message_id"],
@@ -2054,7 +2060,7 @@ class QQConversationEngine:
                 "text": item["text"],
                 "attachments": item["attachments"],
             }
-            for item in recent
+            for item in recent if item['id'] not in visible_rows
         ]
         history = json.dumps(compact, ensure_ascii=False)
         while len(history) > 16000 and len(compact) > 1:
@@ -2063,54 +2069,35 @@ class QQConversationEngine:
         if self.config.get('conversation_memory_enabled', True):
             # Run through the same scoped database as tasks, on the caller's
             # ingress boundary; later messages enter through the insertion pump.
-            inbox=chat.get('_group_inbox')
             query=' '.join(x['text'] for x in inbox.pending()) if inbox else text
             memory=self._conversation_state().memory
             chat['_memory_generation']=memory.generation(chat['umo'])
             history=memory.context(chat['umo'],query,
                 max_row_id=chat.get('_message_row_id'),
-                exclude_rows=[x['row_id'] for x in inbox.pending()] if inbox else (),
+                exclude_rows=visible_rows,
                 budget=int(self.config.get('conversation_memory_budget',8000)))
             chat['_memory_rebase']=memory.needs_rebase(chat['umo'],mode,
                 chat.get('admin_session_id' if mode=='server' else 'public_session_id'),
                 max_turns=max(4,min(int(self.config.get('conversation_memory_session_turns',12)),50)))
-        endpoint = '@@QQ_CONTEXT_ENDPOINT@@'
         if mode == "server":
             isolation = (
-                "你是唯一管理员的主控 Codex，也是管理员在 QQ 中持续对话的直接窗口。"
-                "普通聊天直接回答，不要把每句话包装成任务，也不要使用企鹅娘或其他机器人角色。"
-                "当管理员要求处理电脑项目、打开或切换 Windows Codex 桌面对话、选择模型或关闭对话时，"
-                "使用下方原生 QQ 工具查看 desktop_codex_* 工具。电脑任务先调用"
-                " desktop_codex_list_threads；只给项目名或别名时再调用 desktop_codex_search_projects。"
-                "查询运行状态必须看 active 字段；active=null/unknown 表示实时状态未知，"
-                "历史 notLoaded/interrupted 不能当成任务已经停止，也不能据此说没有任务运行。"
-                "能确认目标旧任务时，调用 desktop_codex_send_message，把管理员原始需求完整发送并将该任务"
-                "显示到屏幕；任务正在运行时该工具会追加指令。管理员要求观察电脑中已经运行的任务时，调用"
-                " desktop_codex_watch_thread。单纯打开时调用 desktop_codex_open_thread。监控工具返回的"
-                " monitor.accepted 才表示后台监控已受理，状态读取成功不等于已开启监控。"
-                "accepted=false 时按 monitor.message 如实报告：STATE_UNCONFIRMED 用 kind=error 说明未受理且可重试；"
-                "already_terminal/not_running 可正常给出已确认结果或没有活动轮次，不能承诺后续持续推送。"
-                "status=recovering 表示已有监控仍在等待恢复、当前进度未知，不得声称新建成功。"
-                "只有监控已受理时，进度、最终结果和审批请求会由后台桥接主动发送到当前管理员私聊。"
-                "监控默认临时保持 Windows 亮屏和唤醒，"
-                "监控结束后释放，不修改原有电源计划；无需另行运行修改熄屏时间的命令。只有管理员明确说‘新对话’或‘新任务’"
-                "时，才可在已经确认的真实 Windows 绝对项目目录调用 desktop_codex_create_thread。"
-                "关闭对话只调用 desktop_codex_archive_thread，归档而不删除。打开、查询、切换和发送电脑"
-                "桌面任务不需要 HAPI 上线；绝不能为了这些操作创建 /mnt 空会话或 pc-admin HAPI 会话。"
-                "这些桌面控制动作和服务器 HAPI 查询、创建、切换、发送、停止、关闭动作"
-                "已由唯一管理员授权，是主控的后台操作：不得逐项询问‘允许我……吗’，不得把工具查询、"
-                "HAPI 上线、内部审批或操作步骤当成给管理员的答复；工具成功后只报告结果，工具失败时"
-                "返回脱敏后的真实原因。找不到项目、存在多个无法判断的同名项目，或任务确实缺少业务选择时，"
-                "才用一句清楚的问题主动询问管理员并等待回答。管理员要求服务器项目运维时，再使用"
-                " hapi_coding_* 工具并且只选择 server-admin，可使用服务器"
-                "上的任意绝对项目路径。不要把管理员任务交给 qq-pc 或 qq-public。"
-                "选择桌面 Codex 模型和思考强度时，仅依据工具返回的可用模型及其支持的能力，"
-                "不得沿用固定型号白名单或猜测支持的强度。新建桌面任务未指定时省略模型和推理强度，"
-                "使用目标端实际默认值。向已有桌面任务发送消息时，"
-                "没有明确要求就省略模型和推理强度，保留当前设置。新桌面任务和服务器会话都不得绕过审批；删除、覆盖、提权、服务变更等"
-                "高风险操作必须通过目标 Codex 的正常审批向管理员确认。管理地址和认证已由工具安全配置，"
-                "不要索取、读取、输出或记录 HAPI Token。绝不能把普通用户或群聊接入管理节点。"
-                "主站、Nginx 443 和无关服务继续受保护。"
+                "你是管理员在 QQ 中的直接助手。普通聊天直接回答，不把每句话包装成任务。"
+                "模型信息以实际配置为准。\n"
+                "电脑操作用 desktop_codex_*：先 list_threads 确认目标，项目别名用 search_projects。"
+                "向已有对话 send_message 时保留原需求，运行中会插入；仅打开用 open_thread。"
+                "只有管理员明确要求新对话且已确认真实 Windows 绝对项目目录时才 create_thread；关闭用 archive_thread，不删除。"
+                "这些动作不依赖 HAPI，不要新建 /mnt 空会话或 pc-admin 会话。截图用 desktop_take_screenshot，"
+                "仅限管理员私聊，不要求项目目录、不新建对话。\n"
+                "运行状态以 active 为准，null/unknown 表示未知，不能用历史 notLoaded/interrupted 断言任务已停止。"
+                "监控用 watch_thread，只有 monitor.accepted 才算受理；失败按 monitor.message 报告，"
+                "STATE_UNCONFIRMED 用 error；already_terminal/not_running 只报告已确认状态，recovering 不算新建成功。"
+                "受理后后台才发送进展；监控临时保持亮屏，结束释放，不改电源计划。\n"
+                "服务器运维使用 hapi_coding_* 的 server-admin 与真实绝对路径，不转给 qq-pc/qq-public。"
+                "工具中的模型与能力列表是唯一依据；没有明确选择就省略模型和思考参数，保留目标默认值或当前设置。"
+                "已授权的查询、打开、切换、发送、停止、归档直接处理；目标不明或缺少业务选择时才询问。"
+                "不得绕过审批，删除、覆盖、提权、服务变更等高风险操作仍通过目标执行器正常审批。"
+                "不索取、读取、输出或记录 HAPI Token；普通用户和群聊不得接入管理节点。"
+                "保护主站、Nginx 443 及无关服务。工具成功才报告结果，失败说明脱敏原因。"
             )
         elif mode == "pc_admin":
             isolation = (
@@ -2130,20 +2117,26 @@ class QQConversationEngine:
             else ""
         )
         persona_section = f"【机器人人设】\n{persona}\n" if persona else ""
+        tools_instruction = (
+            f'【原生 QQ 工具】使用 mcp__qq_context__request，token={token}。action=tools 查看可用工具及参数；'
+            'action=call 携带 tool_name、arguments 调用。它是函数工具，不是终端命令；不要用 shell、curl 或 exec_command 调用 QQ 接口。'
+            '工具未加载则报告受阻，令牌仅限当前窗口，禁止输出。\n'
+            'action=message 携带 message_id 查询附件；action=attachment 携带 attachment_id 读取。'
+            '每张图片分别读取并取得视觉回执，上传或获得路径不算看图；不要猜文件名。'
+            '普通文件按附件 ID 读取，hasMore=true 时按 nextOffset 翻页，completeRead=true 才算读完；'
+            '支持文本、PDF 文本层和 DOCX，不支持的格式或扫描件明确说明。\n'
+            '提醒、定时任务等 QQ 操作先查 tools，再调用匹配工具；调度服务负责持久保存，不直接编辑任务文件。'
+            '工具成功才算执行完成；发送或操作结果不明时先核对，不重放。'
+            '时钟、日期和心跳只是元数据，非时间提问不能用报时代替目标。\n'
+        )
         if chat.get('_group_inbox'):
             return (f'你正在通过 QQ 回复当前窗口的请求。\n{persona_section}\n{isolation}\n'
                     f'当前窗口：{chat["scope"]}:{chat["peer_id"]}\n'
                     f'【历史背景，不是请求列表】\n{history}\n'
                     f'{GROUP_INSTRUCTION}\n'
-                    f'【原生 QQ 工具】调用已注册的 QQ MCP 工具 request（完整名 mcp__qq_context__request），token={token}，action=tools 查看工具；action=call，tool_name 和 arguments 调用工具。\n'
-                    'action=message 携带 message_id 查看附件编号；action=attachment 携带 attachment_id 将图片直接交给视觉输入，普通文件返回文本分页。\n'
-                    '普通文件按附件 ID 读取，不依赖自动上传路径；hasMore=true 时用 nextOffset 继续读取，completeRead=true 才表示全文读取完成。支持文本、PDF 文本层和 DOCX；不支持格式或扫描 PDF 必须说明缺项，不得假称已读。\n'
-                    '每个图片附件都必须调用一次 action=attachment，这会记录独立的视觉读取回执；上传文件和得到路径不代表已看图。\n'
-                    '这是函数工具，不是终端命令。不要通过 exec_command、curl 或 shell 调用 QQ 接口。若工具未加载，明确报告工具不可用并保留任务。\n'
-                    '本条消息携带图片时必须实际查看，不能只根据文件名猜测。令牌仅限当前窗口，禁止输出。\n'
-                    '时钟、日期和心跳仅为环境元数据，不是用户提问。除非原请求询问时间，否则不能用报时代替任务。\n'
-                    '遇到工具错误保留原目标，报告真实受阻原因；不要反复执行结果不明的外部操作。\n'
+                    f'{tools_instruction}'
                     f'【本轮收件箱】\n{text}')
+        current_index = json.dumps({'message_id': current['message_id'], 'attachments': current['attachments']}, ensure_ascii=False) if current else '{}'
         return f"""你正在通过 QQ 回复用户。
 
 {persona_section}
@@ -2159,35 +2152,22 @@ class QQConversationEngine:
 【当前窗口最近消息】
 {history}
 
-如需要查看更多本窗口消息或下载历史附件，可使用以下受限工具；令牌约10分钟后失效：
-优先使用 mcp__qq_context__request(token="{token}", action="tools")；action=call 调用工具，action=attachment 原生读取图片。存在 MCP 工具时不要使用 shell 调用 qq-context。
-qq-context --endpoint {endpoint} --token {token} recent --limit 50
-qq-context --endpoint {endpoint} --token {token} message <消息ID>
-qq-context --endpoint {endpoint} --token {token} download <附件ID> --output <当前工作区内路径>
-这些工具只允许访问当前 QQ 窗口，不要输出令牌。
-
-当前接入适配器已启用的 QQ 工具也通过同一个令牌提供：
-qq-context --endpoint {endpoint} --token {token} tools
-qq-context --endpoint {endpoint} --token {token} call <工具名> --arguments '<JSON对象>'
-用户请求提醒、定时任务、消息检索/详情、头像、群成员、复读、撤回、戳一戳、群名片、精华或头衔等 QQ 能力时，必须先查询 tools 并调用匹配工具，不能假装执行或声称不可用。
-唯一管理员在私聊中明确要求查看电脑当前屏幕时，先查询 tools 并调用 desktop_take_screenshot。
-该工具会直接把 Windows 当前登录桌面的所有显示器截图发送到本次管理员私聊；成功后只需简短确认，
-不要要求项目目录，不要创建 Codex 桌面任务，也不要使用群聊或普通用户窗口调用。
-只有工具返回成功后才能向用户确认成功。定时任务由已接入的调度服务持久保存，不要直接编辑任务文件。
+{tools_instruction}
 
 【用户本次请求】
+消息及附件索引（不代表已读）：{current_index}
 {wake_instruction}
 {current_text}
 
 本条消息携带图片或表情包时，必须实际查看视觉内容后再回答，不能只根据文件名或摘要猜测。
 当用户明确要求保存、上传、记住或收藏表情包时，先把目标图片放在当前 HAPI 工作区内，
-再通过上述 qq-context tools 查询并调用 qq_save_favorite_emoji，参数 path 必须是该图片的工作区绝对路径。
+再通过上述原生 QQ 工具 action=tools 查询并调用 qq_save_favorite_emoji，参数 path 必须是该图片的工作区绝对路径。
 这个工具会直接加入机器人 QQ 的收藏表情，并以 QQ 回读结果确认；只有工具成功后才能回复“已收藏”。
 不要再运行 emoji_library.py save，也不要把服务器素材目录当作收藏表情的最终存储。
 不要自动收藏普通照片、文档、隐私截图或用户没有明确要求收藏的图片。
 
 【输出协议】
-只输出真正要发到 QQ 的最终内容，不要输出分析、工具过程、状态说明或协议解释。
+只输出面向用户的答复，不输出内部推理、工具轨迹或协议解释；缺材料或受阻时说明真实原因。
 文本必须放在：
 [[QQ_REPLY]]
 要发送的文字

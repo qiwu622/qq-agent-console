@@ -19,6 +19,7 @@ from aiohttp.resolver import DefaultResolver
 
 from .integrations import PublicResolver, response_json, validate_url
 from .state import ApiFailure, PanelState
+from .client_identity import strip_client_identity
 
 
 def rewrite_model(value, route_id, expected_model=None):
@@ -102,6 +103,8 @@ def create_app(config):
         base = validate_url(route['baseUrl'], route.get('trustedLocalEndpoint', False))
         endpoint = base + ('' if urlsplit(base).path else '/v1') + '/responses'
         payload['model'] = route['modelId']
+        if config.get('filterClientIdentity', False):
+            payload = strip_client_identity(payload)
         # No upstream credential or routing header is taken from a model request.
         headers = {'Authorization': 'Bearer ' + route['apiKey'], 'Content-Type': 'application/json'}
         resolver = DefaultResolver() if route.get('trustedLocalEndpoint') else PublicResolver()
