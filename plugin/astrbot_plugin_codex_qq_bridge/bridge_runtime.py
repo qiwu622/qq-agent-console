@@ -806,16 +806,29 @@ class CodexBridgeRuntime:
         last_seen_seq = baseline
         saw_execution = False
         inactive_since = None
+        transport_lost_at = None
+
+        async def wait_for_read_connection(exc):
+            nonlocal transport_lost_at, inactive_since
+            # Only retry the two read-only polls below. A lost response to a
+            # submission or approval must never cause that operation to replay.
+            if isinstance(exc, aiohttp.ClientSSLError):
+                raise exc
+            now = monotonic()
+            if transport_lost_at is None:
+                transport_lost_at = now
+                await self._observe(phase='recovering', recoveryStartedAt=time.time())
+            inactive_since = None  # No offline inference while reads are unavailable.
+            if (now - transport_lost_at >= min(90, inactivity_timeout)
+                    or now - last_activity_at >= inactivity_timeout):
+                raise CodexTurnError('执行器连接中断，等待恢复超时；已有操作未重发，请先核对任务执行状态') from exc
+            await asyncio.sleep(1)
+
         while True:
             try:
                 detail = await session_ops.fetch_session_detail(client, sid)
-            except asyncio.TimeoutError:
-                now = monotonic()
-                if now - last_activity_at >= inactivity_timeout:
-                    raise TimeoutError(
-                        f"Codex produced no new output for {inactivity_timeout} seconds"
-                    )
-                await asyncio.sleep(1)
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
+                await wait_for_read_connection(exc)
                 continue
             thinking = bool(detail.get("thinking", False))
             saw_thinking = saw_thinking or thinking
@@ -834,14 +847,12 @@ class CodexBridgeRuntime:
 
             try:
                 messages = await session_ops.fetch_messages(client, sid, limit=100)
-            except asyncio.TimeoutError:
-                now = monotonic()
-                if now - last_activity_at >= inactivity_timeout:
-                    raise TimeoutError(
-                        f"Codex produced no new output for {inactivity_timeout} seconds"
-                    )
-                await asyncio.sleep(1)
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
+                await wait_for_read_connection(exc)
                 continue
+            if transport_lost_at is not None:
+                transport_lost_at = None
+                await self._observe(phase='executing', recoveryStartedAt=None)
             new_messages = [m for m in messages if int(m.get("seq", 0)) > baseline]
             # Remember execution even after its messages leave the 100-item page.
             if new_messages and min(int(m.get("seq", 0)) for m in new_messages) > last_seen_seq + 1:

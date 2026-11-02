@@ -33,6 +33,12 @@ astrbot.api = astrbot_api
 sys.modules["astrbot"] = astrbot
 sys.modules["astrbot.api"] = astrbot_api
 sys.modules["aiohttp"] = types.ModuleType("aiohttp")
+class ClientConnectionError(ConnectionError):
+    pass
+class ClientSSLError(ClientConnectionError):
+    pass
+sys.modules["aiohttp"].ClientConnectionError = ClientConnectionError
+sys.modules["aiohttp"].ClientSSLError = ClientSSLError
 
 connector = types.ModuleType("astrbot_plugin_hapi_connector")
 client_mod = types.ModuleType("astrbot_plugin_hapi_connector.hapi_client")
