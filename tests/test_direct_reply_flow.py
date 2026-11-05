@@ -13,7 +13,7 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
     submit = base.GroupConcurrencyTests.submit
     drain = base.GroupConcurrencyTests.drain
 
-    async def test_resumed_task_with_different_error_does_not_collide_with_previous_notice(self):
+    async def test_resumed_task_records_latest_error_without_automatic_chat_notices(self):
         self.plugin.config['group_live_inbox'] = True
         self.plugin._resume_preflight = AsyncMock(return_value=True)
         self.plugin.runtime.run = AsyncMock(side_effect=[RuntimeError('payload truncated'), RuntimeError('session unavailable')])
@@ -33,8 +33,34 @@ class DirectReplyFlow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('reply_id', current['error'])
         with state.db() as db:
             rows = db.execute('SELECT state FROM qq_reply_outbox WHERE task_id=?',(original['id'],)).fetchall()
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(all(r['state']=='sent' for r in rows))
+        self.assertEqual(len(rows), 0)
+        self.assertEqual(first.sent, [])
+
+    async def assert_empty_result_is_quiet(self, private):
+        self.plugin.config['group_live_inbox'] = True
+        self.plugin.config['private_live_inbox'] = True
+        event = base.Event(1, sender='admin' if private else 'alice',
+                           group='' if private else '123', text='整理这份工作资料')
+        if private:
+            event.unified_msg_origin = 'qq:FriendMessage:admin'
+            event.get_session_id = lambda: 'admin'
+        self.plugin.runtime.run = AsyncMock(return_value=base.runtime_mod.BridgeResult(
+            text='', session_id='quiet', terminal=True, turn_id='empty-result'))
+        self.submit(event); await self.drain()
+        state = self.plugin._conversation_state()
+        task = state.list(event.unified_msg_origin, include_conversations=True)[0]
+        self.assertEqual(task['status'], 'blocked')
+        self.assertIn('没有收到此任务的完整结果', task['error'])
+        self.assertEqual(event.sent, [])
+        with state.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM qq_reply_outbox').fetchone()[0], 0)
+        self.plugin.runtime.run.assert_awaited_once()
+
+    async def test_group_empty_result_is_recorded_without_boilerplate_notice(self):
+        await self.assert_empty_result_is_quiet(False)
+
+    async def test_private_empty_result_is_recorded_without_boilerplate_notice(self):
+        await self.assert_empty_result_is_quiet(True)
 
     async def start_direct_runtime(self):
         self.plugin.config['group_live_inbox'] = True

@@ -514,18 +514,12 @@ class QQConversationEngine:
                 if success is not None:
                     self._turn_queue.record_result(umo, success is True)
                 # A delivered request is never replayed after ambiguous tool/transport failure.
-                notified=set()
                 for item in inbox.pending():
                     if item['seen']:
                         reason=item.get('error') or '执行轮次结束，但没有收到此任务的完整结果'
                         inbox.mark(item, 'blocked',reason)
-                        if not item.get('proposed_final') and item['task_id'] not in notified:
-                            notified.add(item['task_id'])
-                            feedback = self._blocked_feedback(reason)
-                            await self._group_reply(umo, inbox, {
-                                'message_id':item['message_id'], 'reply_id':self._blocked_reply_id(item, feedback),
-                                'kind':'error', 'covered_message_ids':[item['message_id']],
-                                'text':feedback})
+                        # Keep failures in the task ledger; do not inject an
+                        # automatic operational notice into the conversation.
                 if inbox.pending():
                     pump=asyncio.create_task(self._pump_group_insertions(umo,inbox))
                 # No await between the empty check and removal: a late arrival starts a new owner.
@@ -617,22 +611,6 @@ class QQConversationEngine:
             else:
                 item['error']='插入消息是否被执行尚未确认；保留原请求，核对执行记录前不会重复提交'
                 if inbox.closed:inbox.mark(item,'blocked',item['error'])
-
-    @staticmethod
-    def _blocked_reply_id(item, feedback):
-        import hashlib
-        # Different failures of a restored origin are distinct notices. The
-        # same notice remains deduplicated, including across process restarts.
-        digest = hashlib.sha256(feedback.encode()).hexdigest()[:16]
-        return 'blocked:'+item['task_id']+':'+str(item['row_id'])+':'+digest
-
-    @staticmethod
-    def _blocked_feedback(reason):
-        if re.search(r'\b429\b|限流', reason):
-            return '模型接口刚才限流了，这次还没做完。目标和已完成的步骤都保留着；请稍后再试，连续发“继续”不会加快恢复。'
-        if '等待审批' in reason or '旧模型会话' in reason:
-            return '上一轮执行还没有释放，新的请求暂时接不进去。原目标已保留；需要先核对执行器和审批状态，不能靠重复发送“继续”解决。'
-        return '这件事还没完成：'+reason+'。已有进度已保留，后续会先核对执行结果，避免重复操作。'
 
     async def _resume_preflight(self, event, row_id):
         """Check known blockers before resuming a goal, without model/tool replay."""
