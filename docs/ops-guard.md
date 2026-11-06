@@ -32,6 +32,14 @@ NapCat 的唯一反向 WebSocket 指向本机守护入口；入口再连接原 A
 
 `gateway.json` 包含 primary_ws、primary_token、onebot_token、control_token、self_id、admin_id、providers、journal、snapshot、local_snapshot。`host.json` 指定本机的 units/http/state/name；`monitor.json` 指定状态文件和可选远端。生产配置部署前需单独生成并备份。
 
+### 主机迁移和通道变更
+
+更换主机公网 IP 时，除了业务入口，还必须核对跨主机巡检专用密钥的 `authorized_keys from=` 限制。只修改已验证指纹对应的来源地址，保留 `restrict` 和强制命令，备份原文件，不扩大成任意来源或普通 shell。验收必须从实际巡检主机执行，并确认合并报告成功发布、接收端报告更新时间持续刷新；本机 timer 显示成功不代表远端巡检成功。
+
+拆分控制、模型、结果回传通道后，`host.json` 的 `units` 也要同步加入实际安装的单元。例如当前部署的 `qq-work-return-aws.service` 和 `qq-workbuddy-aws.service` 均影响管理员及公共范围。健康入口与单元状态一起检测，不以 SSH 进程存活代替目标 HTTP 可用性。采样每轮读取配置，补充清单不需要重启聊天服务。
+
+Docker 模型服务由容器重启策略管理，不属于现有 systemd 自动修复清单。遇到 `hasBeenManuallyStopped=true` 或重启策略被改为 `no`，先核对停用意图；不能通过重启守护程序把明确停用的服务重新拉起。国际站和国内站只是同一 Hub 的不同上游账号范围，不构成独立服务容灾。
+
 ## 验收和回滚
 
 `python -m unittest discover -s tests -p test_ops_guard.py` 使用模拟 OneBot 与模型服务，包含实际 WebSocket 转发和主备切换，不发送真实 QQ 消息。上线后只以 get_status/get_login_info 等只读动作核对真实连接。
