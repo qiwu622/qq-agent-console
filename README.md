@@ -12,6 +12,16 @@ Send a request in QQ, add images or follow-up instructions while it runs, and in
 
 [Preview locally](#preview-locally) · [Features](#features) · [Harness support](#harness-support) · [Deployment](#deployment) · [Verification](#verification)
 
+## Follow one task from QQ to delivery
+
+Illustrative example using a group request to summarize an attachment.
+
+| In the QQ group | What to check |
+| --- | --- |
+| A member sends the request and a file. | The inbox records the message, attachment and sender before a harness runs. |
+| The same member adds a correction while the task runs. | A follow-up watch can collect the correction for the running task. |
+| The member checks `/bot task <id>` after execution. | Check the saved task outcome and the final QQ delivery receipt separately. |
+
 ## Features
 
 ### Conversations that can continue while an agent works
